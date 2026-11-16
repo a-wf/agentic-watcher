@@ -1,0 +1,49 @@
+// swift-tools-version:5.9
+//
+// Agentic Watcher — first production slice.
+//
+// Swift-only, single process: the SwiftUI menu-bar app embeds the collector
+// (architecture-proposal.md option L2). No credentials, hooks, telemetry
+// export, IPC, daemon, or CLI. Networking has one narrow exception: a single
+// HTTPS GET of the public models.dev price catalog, only when the user presses
+// "Refresh" on the Tokens tab's fallback-prices card (no automatic, startup or
+// background requests; no session/model IDs, prompts or usage data are sent; see
+// Sources/CAMCore/Pricing/ModelPricingService.swift). No third-party code
+// dependencies: only Apple system frameworks/libraries (Foundation, Darwin, CryptoKit,
+// CoreServices/FSEvents, SQLite3, SwiftUI, AppKit).
+//
+// Tests: `Tests/CAMCoreTests` (synthetic fixtures only); run with `swift test`.
+
+import PackageDescription
+
+let package = Package(
+    name: "CopilotAgentsMonitoring",
+    platforms: [
+        // The SwiftUI front end targets macOS 13. Minimum supported OS for release is
+        // still an open decision (see README "Release-distribution unknowns").
+        .macOS(.v13)
+    ],
+    products: [
+        .library(name: "CAMCore", targets: ["CAMCore"]),
+        .executable(name: "CopilotAgentsMonitoring", targets: ["CopilotAgentsMonitoring"])
+    ],
+    targets: [
+        // Foundation-only collector core: path guard, discovery, bounded
+        // incremental reader, candidate adapters, aggregate store, snapshot,
+        // fallback pricing (bundled table, user-triggered catalog refresh).
+        .target(
+            name: "CAMCore",
+            linkerSettings: [.linkedLibrary("sqlite3")]
+        ),
+        // AppKit status item/popover with SwiftUI content. Renders snapshots only; never parses
+        // or opens source files.
+        .executableTarget(
+            name: "CopilotAgentsMonitoring",
+            dependencies: ["CAMCore"]
+        ),
+        .testTarget(
+            name: "CAMCoreTests",
+            dependencies: ["CAMCore"]
+        )
+    ]
+)

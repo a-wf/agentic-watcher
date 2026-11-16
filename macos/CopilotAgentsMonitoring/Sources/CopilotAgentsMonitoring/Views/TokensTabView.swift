@@ -1,0 +1,428 @@
+import CAMCore
+import Charts
+import SwiftUI
+
+/// Tokens tab: usage-record basis only (`session.usage_record`). Renders
+/// `TokenUsageSnapshot`s; never opens sources or mixes accounting bases.
+struct TokensTabView: View {
+    @ObservedObject var model: AppModel
+    let openSettings: () -> Void
+    // Keep destinations, not copied rows: every render resolves against the
+    // latest snapshot, including after a period change or retention expiry.
+    @State private var details: [TokenDetailDestination] = []
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topBar
+            TokensSubTabs(selection: $model.tokensView)
+            Divider().overlay(Theme.stroke)
+            ZStack {
+                // Keep the overview mounted at the same size while details
+                // cover it, preserving its native macOS 13 scroll offset.
+                usageScrollView()
+                    .opacity(details.isEmpty ? 1 : 0)
+                    .disabled(!details.isEmpty)
+                    .allowsHitTesting(details.isEmpty)
+                    .accessibilityHidden(!details.isEmpty)
+                if let destination = details.last {
+                    VStack(spacing: 0) {
+                        HStack {
+                            Button {
+                                details.removeLast()
+                            } label: {
+                                Label("Back", systemImage: "chevron.left")
+                            }
+                            .buttonStyle(.plain)
+                            .keyboardShortcut("[", modifiers: .command)
+                            .accessibilityLabel("Back to previous Tokens view")
+                            Spacer()
+                            Text(verbatim: destination.title)
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        usageScrollView(destination: destination)
+                            // Only detail navigation starts a fresh scroll
+                            // view at the top; never recreate the overview.
+                            .id(details.count)
+                    }
+                }
+            }
+            .onChange(of: model.tokensView) { _ in details.removeAll() }
+            Divider().overlay(Theme.stroke)
+            TokensBottomBar(model: model, openSettings: openSettings)
+        }
+    }
+
+    private func usageScrollView(destination: TokenDetailDestination? = nil) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                if let usage = model.tokenUsage {
+                    // The shown data may belong to the previous period
+                    // until the new response arrives: dim it and say so.
+                    let stale = usage.period != model.tokenPeriod
+                    if stale {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text(verbatim: "Loading \(TokenFormat.periodTitle(model.tokenPeriod))…")
+                                .font(.system(size: 10.5, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let destination {
+                            TokensDetailView(usage: usage, destination: destination)
+                        } else {
+                            content(usage)
+                        }
+                    }
+                    .environment(\.openTokenDetail, { details.append($0) })
+                    .opacity(stale ? 0.4 : 1)
+                    .allowsHitTesting(!stale)
+                    .accessibilityHidden(stale)
+                } else {
+                    Card {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Loading token usage…").foregroundStyle(Theme.textSecondary)
+                        }
+                    }
+                }
+                // Outside the usage/loading/no-data states: prices can be
+                // refreshed whatever the data state. Cost views only.
+                if destination == nil, model.tokensView == .home || model.tokensView == .models {
+                    ModelPricingCard(model: model)
+                }
+            }
+            .padding(14)
+        }
+    }
+
+    private var topBar: some View {
+        HStack {
+            Label(TokensViewInfo.title(model.tokensView), systemImage: TokensViewInfo.symbol(model.tokensView))
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .foregroundStyle(Theme.textSecondary)
+            Spacer()
+            Picker("Period", selection: $model.tokenPeriod) {
+                ForEach(TokenPeriod.allCases, id: \.self) { period in
+                    Text(TokenFormat.periodTitle(period)).tag(period)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 190)
+            .accessibilityLabel("Period")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+    }
+
+    @ViewBuilder
+    private func content(_ usage: TokenUsageSnapshot) -> some View {
+        TokensLaneBanner(usage: usage)
+        if !usage.hasAnyData {
+            TokensEmptyCard(usage: usage)
+            if model.tokensView == .home { LimitsCard(quotas: usage.quotas, now: usage.generatedAt) }
+        } else {
+            switch model.tokensView {
+            case .home: TokensHomeView(usage: usage)
+            case .models: TokensModelsView(usage: usage)
+            case .sessions: TokensSessionsView(usage: usage)
+            case .tools: TokensToolsView(usage: usage)
+            }
+        }
+    }
+}
+
+/// Titles/symbols for the Tokens sub-tabs.
+enum TokensViewInfo {
+    static func title(_ view: TokensView) -> String {
+        switch view {
+        case .home: return "Home"
+        case .models: return "Models"
+        case .sessions: return "Sessions"
+        case .tools: return "Tools"
+        }
+    }
+
+    static func symbol(_ view: TokensView) -> String {
+        switch view {
+        case .home: return "house"
+        case .models: return "cpu"
+        case .sessions: return "list.bullet.rectangle"
+        case .tools: return "wrench.and.screwdriver"
+        }
+    }
+}
+
+// MARK: - Sub-tabs
+
+/// Always-visible view switcher (replaces the former bottom-bar menu).
+/// Each tab is a button exposing the selected trait; ⌘1–⌘4 select.
+private struct TokensSubTabs: View {
+    @Binding var selection: TokensView
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(Array(TokensView.allCases.enumerated()), id: \.element) { index, view in
+                let selected = selection == view
+                Button {
+                    selection = view
+                } label: {
+                    Label(TokensViewInfo.title(view), systemImage: TokensViewInfo.symbol(view))
+                        .font(.system(size: 11, weight: selected ? .semibold : .regular, design: .rounded))
+                        .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .frame(maxWidth: .infinity)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(selected ? Color.white.opacity(0.1) : Color.clear)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
+                .help("\(TokensViewInfo.title(view)) (⌘\(index + 1))")
+                .accessibilityLabel(TokensViewInfo.title(view))
+                .accessibilityAddTraits(selected ? [.isSelected] : [])
+                .accessibilityHint("Tokens view \(index + 1) of \(TokensView.allCases.count)")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Tokens views")
+    }
+}
+
+// MARK: - Bottom bar
+
+private struct TokensBottomBar: View {
+    @ObservedObject var model: AppModel
+    let openSettings: () -> Void
+
+    var body: some View {
+        HStack {
+            Spacer()
+            // Keeps the panel-wide ⌘Q shortcut available in this tab.
+            Button("Quit", action: model.quit)
+                .keyboardShortcut("q")
+                .frame(width: 0, height: 0)
+                .opacity(0)
+                .accessibilityHidden(true)
+            Button(action: openSettings) {
+                Image(systemName: "gearshape")
+            }
+            .buttonStyle(.borderless)
+            .help("Settings (opens the Agents tab settings)")
+            .accessibilityLabel("Settings")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+    }
+}
+
+// MARK: - Shared pieces
+
+/// "TOTAL TOKENS" headline used by every view.
+struct TokenTotalHeader: View {
+    let usage: TokenUsageSnapshot
+    var caption = "Total tokens"
+
+    var body: some View {
+        let calendar = Calendar.autoupdatingCurrent
+        VStack(alignment: .leading, spacing: 3) {
+            SectionTitle(text: caption, trailing: TokenFormat.periodCaption(
+                usage.period, earliest: usage.earliestObservation, now: usage.generatedAt, calendar: calendar
+            ))
+            Text(verbatim: TokenFormat.grouped(usage.totals.displayedTokens))
+                .font(.system(size: 34, weight: .semibold, design: .monospaced))
+                .minimumScaleFactor(0.5)
+                .lineLimit(1)
+                .accessibilityLabel("\(TokenFormat.grouped(usage.totals.displayedTokens)) tokens")
+                .tokenDrillDown(.tokens)
+            HStack(spacing: 6) {
+                Text(verbatim: TokenFormat.cost(usage.cost))
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+                    .help(costHelp)
+                    .accessibilityLabel(TokenFormat.costAccessibility(usage.cost))
+                if usage.cost.billedCalls > 0 {
+                    // Secondary unit: GitHub AI credits of the billed part.
+                    Text(verbatim: TokenFormat.aiCredits(usage.cost))
+                        .font(.system(size: 10.5, design: .rounded))
+                        .foregroundStyle(Theme.textTertiary)
+                        .help(costHelp)
+                }
+                if usage.lane.isUpdatingBilling && !usage.cost.isExact {
+                    Chip(text: "Updating billing…", symbol: "arrow.triangle.2.circlepath", tint: Theme.open)
+                        .help("Older usage records are being re-read for Copilot billed amounts; until then they are estimated.")
+                }
+                if usage.totals.calls > 0 && !usage.totals.isComplete {
+                    Chip(text: "Partial", symbol: "circle.lefthalf.filled", tint: Theme.warning)
+                        .help("Some usage records did not report input or output tokens; those calls add only what they reported.")
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .tokenDrillDown(.cost)
+            HStack(spacing: 12) {
+                Label(TokenFormat.calls(usage.totals.calls), systemImage: "arrow.triangle.2.circlepath")
+                    .tokenDrillDown(.calls)
+                Label("Cache details", systemImage: "tray.2")
+                    .tokenDrillDown(.cache)
+            }
+            .font(.system(size: 10.5, design: .rounded))
+            .foregroundStyle(Theme.textSecondary)
+        }
+    }
+
+    private var costHelp: String {
+        (TokenFormat.costDetails(usage.cost, updatingBilling: usage.lane.isUpdatingBilling)
+            + [TokenFormat.costNote(usage.cost, billingNote: usage.billingNote, pricingNote: usage.pricingNote)])
+            .joined(separator: "\n")
+    }
+}
+
+/// Thin proportion bar (`fraction` 0…1). Decorative: rows carry the text.
+struct ShareBar: View {
+    let fraction: Double
+    var tint: Color = Theme.measured
+    var height: CGFloat = 4
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.07))
+                Capsule().fill(tint.opacity(0.85))
+                    .frame(width: max(fraction > 0 ? 2 : 0, proxy.size.width * CGFloat(min(max(fraction, 0), 1))))
+            }
+        }
+        .frame(height: height)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Small family glyph for a model ID.
+struct ModelGlyph: View {
+    let model: String
+
+    var body: some View {
+        let family = TokenFormat.family(of: model)
+        ZStack {
+            Circle().fill(Self.tint(family).opacity(0.2))
+            Image(systemName: Self.symbol(family))
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(Self.tint(family))
+        }
+        .frame(width: 18, height: 18)
+        .accessibilityHidden(true)
+    }
+
+    static func symbol(_ family: TokenFormat.ModelFamily) -> String {
+        switch family {
+        case .anthropic: return "asterisk"
+        case .openai: return "circle.hexagongrid"
+        case .google: return "sparkle"
+        case .xai: return "xmark"
+        case .other: return "cpu"
+        }
+    }
+
+    static func tint(_ family: TokenFormat.ModelFamily) -> Color {
+        switch family {
+        case .anthropic: return Theme.reported
+        case .openai: return Theme.measured
+        case .google: return Theme.open
+        case .xai: return Theme.textSecondary
+        case .other: return Theme.textTertiary
+        }
+    }
+}
+
+/// Lane progress/health; shown only when not simply caught up.
+private struct TokensLaneBanner: View {
+    let usage: TokenUsageSnapshot
+
+    var body: some View {
+        if let message {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: message.symbol).foregroundStyle(message.tint)
+                Text(verbatim: message.text)
+                    .font(.system(size: 10.5, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .combine)
+            .tokenDrillDown(.availability)
+        }
+    }
+
+    private var message: (text: String, symbol: String, tint: Color)? {
+        let lane = usage.lane
+        let billing = lane.isUpdatingBilling
+            ? "Updating billing: re-reading \(lane.billingBackfillFiles) session log\(lane.billingBackfillFiles == 1 ? "" : "s") for Copilot billed amounts (\(Format.bytes(lane.billingBackfillPendingBytes)) left); older calls are estimated until then."
+            : nil
+        switch lane.state {
+        case .replaying:
+            return ("Reading usage records from retained session logs… \(Format.bytes(lane.pendingBytes)) left. Totals grow as history is replayed." + (billing.map { " " + $0 } ?? ""),
+                    "arrow.triangle.2.circlepath", Theme.open)
+        case .pausedAtDedupeBound:
+            return ("Usage-record ingestion paused: the de-duplication bound (\(TokenFormat.grouped(Int64(lane.receiptCapacity))) records) is full. Shown totals may be incomplete; ingestion resumes when retention frees space.",
+                    "pause.circle", Theme.warning)
+        case .writeFailed:
+            return ("Usage-record history could not be written; retrying.", "exclamationmark.triangle", Theme.warning)
+        case .rootUnavailable:
+            return ("Session logs unavailable; showing stored usage only.", "slash.circle", Theme.textTertiary)
+        case .notStarted:
+            return ("Waiting for the first collection pass…", "hourglass", Theme.textTertiary)
+        case .caughtUp:
+            if let billing { return (billing, "arrow.triangle.2.circlepath", Theme.open) }
+            if lane.listingIncomplete {
+                return ("Session listing incomplete this pass; some logs were not read.", "circle.lefthalf.filled", Theme.warning)
+            }
+            return nil
+        }
+    }
+}
+
+private struct TokensEmptyCard: View {
+    let usage: TokenUsageSnapshot
+
+    var body: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("No usage-record data", systemImage: "tray")
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                Text(verbatim: detail)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Theme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .tokenDrillDown(.availability)
+        }
+    }
+
+    private var detail: String {
+        switch usage.lane.state {
+        case .replaying, .notStarted:
+            return "Retained session logs are still being read for session.usage_record events."
+        default:
+            return "No session.usage_record events were found in session logs modified within the last \(usage.retentionDays) days. This tab uses only that source; other usage bases stay on the Agents tab."
+        }
+    }
+}
+
+/// Empty-period placeholder inside a card.
+struct EmptyPeriodText: View {
+    var text = "No usage in this period"
+
+    var body: some View {
+        Text(verbatim: text)
+            .font(.system(size: 11, design: .rounded))
+            .foregroundStyle(Theme.textTertiary)
+    }
+}

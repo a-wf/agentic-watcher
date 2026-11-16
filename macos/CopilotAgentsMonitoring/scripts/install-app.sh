@@ -1,0 +1,101 @@
+#!/bin/bash
+set -euo pipefail
+
+package_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+app_name="Agentic Watcher.app"
+app="$package_dir/build/$app_name"
+destination=""
+install=true
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dest)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "Error: --dest requires a directory." >&2
+                exit 1
+            fi
+            destination="$2"
+            shift 2
+            ;;
+        --no-install)
+            install=false
+            shift
+            ;;
+        *)
+            echo "Usage: $0 [--dest DIR] [--no-install]" >&2
+            exit 1
+            ;;
+    esac
+done
+
+cd "$package_dir"
+# Required license notice (models.dev catalog data, MIT); shipped in the app.
+notice="$package_dir/THIRD_PARTY_NOTICES.md"
+if [[ ! -f "$notice" ]]; then
+    echo "Error: required license notice not found: $notice" >&2
+    exit 1
+fi
+license="$package_dir/../../LICENSE"
+if [[ ! -f "$license" ]]; then
+    echo "Error: project license not found: $license" >&2
+    exit 1
+fi
+swift build -c release --product CopilotAgentsMonitoring
+bin_path="$(swift build -c release --show-bin-path)"
+
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$bin_path/CopilotAgentsMonitoring" "$app/Contents/MacOS/"
+# Remove debug symbols/debug-map records (including absolute object paths) only
+# from the bundled copy. Keep non-debug symbols; sign the modified binary below.
+/usr/bin/strip -S "$app/Contents/MacOS/CopilotAgentsMonitoring"
+for bundle in "$bin_path"/*.bundle; do
+    [[ -e "$bundle" ]] || continue
+    ditto "$bundle" "$app/Contents/Resources/$(basename "$bundle")"
+done
+cp "$notice" "$app/Contents/Resources/THIRD_PARTY_NOTICES.md"
+cp "$license" "$app/Contents/Resources/LICENSE"
+
+/usr/libexec/PlistBuddy -c "Add :CFBundleName string Agentic Watcher" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Agentic Watcher" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string com.a-wf.CopilotAgentsMonitoring" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleExecutable string CopilotAgentsMonitoring" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundlePackageType string APPL" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 0.1.0" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 1" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 13.0" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "$app/Contents/Info.plist"
+codesign --force --sign - "$app"
+
+if "$install"; then
+    if [[ -z "$destination" ]]; then
+        if [[ -w /Applications ]]; then
+            destination="/Applications"
+        else
+            destination="$HOME/Applications"
+        fi
+    fi
+    mkdir -p "$destination"
+    destination="$(cd "$destination" && pwd)"
+    installed_app="$destination/$app_name"
+    if [[ "$installed_app" == "$app" ]]; then
+        echo "Error: destination is the bundle build directory." >&2
+        exit 1
+    fi
+    executable="$installed_app/Contents/MacOS/CopilotAgentsMonitoring"
+    if ps ax -o command= | awk -v exe="$executable" \
+        '$0 == exe || index($0, exe " ") == 1 { found = 1 } END { exit !found }'; then
+        echo "Note: quit the running installed app before launching the replacement."
+    fi
+    rm -rf "$installed_app"
+    ditto "$app" "$installed_app"
+    lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    if [[ -x "$lsregister" ]]; then
+        "$lsregister" -f "$installed_app" || true
+    fi
+    app="$installed_app"
+fi
+
+echo "App: $app"
+echo "Open with Spotlight or run: open \"$app\""
