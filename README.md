@@ -24,7 +24,7 @@ Release packaging produces `Agentic-Watcher-v0.1.0-beta.1-macos-arm64.zip` and `
 2. Expand the ZIP and move **Agentic Watcher.app** into Applications.
 3. Open the app. This beta is **ad-hoc signed, not Developer ID signed or notarized**. If Gatekeeper blocks it, use **System Settings → Privacy & Security → Open Anyway** only if you trust the release and its source. If that option is unavailable, stop rather than disabling security protections.
 
-Downloaded-app installation and Gatekeeper behavior still require manual verification. See the [beta release notes](docs/releases/v0.1.0-beta.1.md).
+Fresh downloaded-app installation and Gatekeeper behavior on other Macs have not been independently verified. See the [beta release notes](docs/releases/v0.1.0-beta.1.md).
 
 ## Build from source
 
@@ -60,7 +60,7 @@ See the [package README](macos/CopilotAgentsMonitoring/README.md) for exact sour
 
 Log activity is **not proof of a live process**. State and usage reflect observed records, not a process inspector or live billing/quota API. Some event mappings remain candidate/unverified; missing fields remain unknown, and source coverage can be incomplete. Fallback prices are estimates, not official Copilot pricing.
 
-Native popup pinning, multi-monitor/full-screen placement, nested popovers, accessibility, and downloaded-app installation still need manual GUI verification. Performance measurements and complete validation against real CLI log schemas are also pending. See the [package limitations](macos/CopilotAgentsMonitoring/README.md#known-limitations-and-open-unknowns).
+The maintainer reports functional UI testing of popup pinning, multi-monitor/full-screen placement, and nested popovers; these are not covered by the core automated tests. Comprehensive keyboard and VoiceOver accessibility testing is not established, and fresh downloaded-app installation on other Macs has not been independently verified. No formal CPU, memory, or large-history benchmarks have been completed. Tests use synthetic fixtures and selected real logs have been inspected, but not every CLI version or event format has been validated. See the [package limitations](macos/CopilotAgentsMonitoring/README.md#known-limitations-and-open-unknowns).
 
 ## License
 

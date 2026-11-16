@@ -115,13 +115,13 @@ The source is kept as `SessionSnapshot.titleSource` (`savedName`, `workspaceName
 
 The status icon toggles one AppKit popover anchored below the menu-bar button, hosting the existing fixed 468 × 660 panel and its scrolling content. There is no separate movable window, title bar, or detachable panel. The header's **pin** button (⇧⌘P) changes this same open popup in place: pinned, outside clicks do not dismiss it; unpinned, normal AppKit transient outside-click dismissal applies. Unpinning leaves it open until the next dismissal action.
 
-While pinned, the popup stays on the display where it opened; it does not follow the mouse or the focused display. Monitor disconnects or rearrangements adapt its placement to the available visible screens, without introducing a visible movable window. Runtime multi-monitor behavior has not been verified.
+While pinned, the popup stays on the display where it opened; it does not follow the mouse or the focused display. Monitor disconnects or rearrangements adapt its placement to the available visible screens, without introducing a visible movable window. The maintainer reports functional multi-monitor UI testing; this does not establish coverage of every display configuration.
 
 Clicking the status icon again or pressing unmodified **Escape** while the popup has keyboard focus closes it even when pinned. A focused Tokens metric detail popover receives Escape first; dismissing that child should not dismiss the parent. Pinning does not replace the hosted content. Closing resets the pin, so the next icon click opens unpinned. Pinning is not persisted, and nothing opens automatically at launch. One model/collector continues updating while the popup is hidden; **Quit** still stops the collector and exits the whole app.
 
 The status button keeps the live session text, icon-only preference, help, and accessibility count/coverage description. AppKit's public `.transient` / `.applicationDefined` behaviors handle outside clicks; no global mouse or keyboard monitors, accessibility permissions, private view introspection, or extra dependencies are used. A local Escape monitor exists only while the popup is shown and is removed on close/quit; it consumes only unmodified Escape directed to the main popup's key window.
 
-**Runtime validation required:** The build and regression tests pass, but native pinning, multi-monitor, and nested popover interactions remain manually unverified. Behavior changes while shown, activation/keyboard focus, status-icon toggle after outside dismissal, nested SwiftUI metric popovers (including context menus), retained scroll/disclosure state, and positioning on multiple displays/full-screen Spaces still need a real macOS UI check; these are not covered by the core tests.
+**Runtime validation:** The maintainer reports functional UI testing of native pinning, multi-monitor/full-screen placement, and nested popovers. These interactions are not covered by the core tests, and comprehensive keyboard/focus and VoiceOver accessibility coverage is not established.
 
 ### Sessions and sub-agents
 
@@ -306,26 +306,26 @@ Follow-up and header seams (pure, deterministic): `SubagentFollowUpState` (`obse
 
 ## Known limitations and open unknowns
 
-- **Schemas:** the on-disk envelope and field names for both roots are unverified (contract §12–13). Fields that are absent appear as unknown or "not reported".
+- **Schemas:** fixtures and selected real-log inspection do not validate every CLI version or event format; some on-disk envelope and field mappings remain unverified (contract §12–13). Fields that are absent appear as unknown or "not reported".
 - **Joins:** J3 (`agentId` to invocation) is implemented only for follow-up evidence (via `subagent.started.toolCallId` or `parentToolCallId`); J4 (chat span to `invoke_agent`), and J5 (span to session event) are not implemented. Measured usage is attributed to sessions only through the exact-key rule above, and never to individual sub-agent rows.
 - **Lifecycle:** no running, idle, stale, or cancelled state is derived. "Active (follow-up)" is a timed overlay derived from resume/activity evidence (see [Follow-up sub-agents](#follow-up-resumed-background-sub-agents)), not a running state.
 - **File identity:** a same-size, same-inode rewrite confined to the middle of a file larger than the 4 KiB head and tail windows is not detected. Generation resets can double count, and coverage warns when that may have happened.
 - **Detail text:** only text observed during the current app run is available.
 - **Session names:** deliberately conservative scalar-only metadata support; unsupported YAML falls back to the next source or the ID. The toolkit's working-directory fallback is not implemented. The saved-name row format, root `summary` and `user.message.data.content` are candidate mappings from the toolkit, not verified against local files. The first-message excerpt is unavailable for sessions whose log start was read before this app run. Names hydrate independently after restart, but larger eligible sets take multiple passes and discovery limits still apply (see [Session names](#session-names-bounded-memory-only-metadata)).
 - **Flush, rotation, and record-size behavior** of the real sources, and whether FSEvents fires promptly for them, are unmeasured. The polling fallback bounds staleness.
-- **Performance:** the PLAN §10 measurements (append-to-visible p95, idle CPU, memory) have not been taken.
+- **Performance:** the PLAN §10 measurements (append-to-visible p95, idle CPU, memory) and formal large-history benchmarks have not been taken.
 - **VoiceOver and keyboard navigation:** labels and non-color state symbols exist, but this has not been tested.
 - **Tokens tab:** `session.usage_record` / `model.model_call_success` field types are unverified (numbers and decimal strings accepted; `remainingPercentage` assumed 0–100). Copilot billed amounts are exact only where usage records carry `totalNanoAiu`; fallback prices are bundled estimates and can be stale. History older than retention, or in logs deleted before the replay reached them, cannot be shown. Quota snapshots are only as fresh as the latest logged call.
 
 ## Release distribution and remaining unknowns
 
-The v0.1.0-beta.1 release preparation fixes the target and license, but does not establish completed distribution or GUI verification:
+The v0.1.0-beta.1 release preparation fixes the target and license; maintainer-reported functional GUI testing does not establish independent verification of distribution:
 
-- **App bundle:** the install script builds an ad-hoc signed bundle (not Developer ID signed or notarized), so copying it to another Mac triggers a Gatekeeper warning; notarized distribution remains out of scope.
+- **App bundle:** the install script builds an ad-hoc signed bundle (not Developer ID signed or notarized), which may trigger a Gatekeeper warning on another Mac; notarized distribution remains out of scope.
 - **Code signing and notarization:** this beta defaults to ad-hoc signing. No Developer ID identity is confirmed or consumed; notarization is not performed, and credentials stay outside source control.
 - **App Sandbox:** sandboxing would block direct reads of `~/.copilot/…`. It would need user-selected security-scoped bookmarks or a temporary-exception entitlement, and the current design assumes no sandbox.
 - **Platforms:** macOS 13+ on Apple Silicon only for this beta; Intel and universal releases are not supported.
 - **Login item:** launch at login is not implemented and needs consent.
 - **Lifecycle:** uninstall data handling is undecided. Schema version 4 (this revision) upgrades a version 3 store in place, in one transaction, keeping all existing aggregates and cursors and adding the usage-record tables (which then replay retained logs). Any other stored version (older or unknown/newer) is rebuilt, so its history is re-backfilled within the window.
-- **Distribution:** the local release script prepares a direct-download ZIP and checksums; it does not publish them. Downloaded-app/Gatekeeper behavior still needs manual verification. Homebrew distribution is not implemented.
+- **Distribution:** the local release script prepares a direct-download ZIP and checksums; it does not publish them. Fresh downloaded-app installation and Gatekeeper behavior on other Macs have not been independently verified. Homebrew distribution is not implemented.
 - **License:** original project source/documentation use the root [MIT License](../../LICENSE). Both it and [third-party notices](THIRD_PARTY_NOTICES.md) are copied into the app before signing.

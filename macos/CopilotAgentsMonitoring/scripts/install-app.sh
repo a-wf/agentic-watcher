@@ -40,6 +40,11 @@ if [[ ! -f "$license" ]]; then
     echo "Error: project license not found: $license" >&2
     exit 1
 fi
+icon="$package_dir/Assets/AppIcon.icns"
+if [[ ! -s "$icon" ]]; then
+    echo "Error: required app icon missing or empty: $icon" >&2
+    exit 1
+fi
 swift build -c release --product CopilotAgentsMonitoring
 bin_path="$(swift build -c release --show-bin-path)"
 
@@ -55,11 +60,13 @@ for bundle in "$bin_path"/*.bundle; do
 done
 cp "$notice" "$app/Contents/Resources/THIRD_PARTY_NOTICES.md"
 cp "$license" "$app/Contents/Resources/LICENSE"
+cp "$icon" "$app/Contents/Resources/AppIcon.icns"
 
 /usr/libexec/PlistBuddy -c "Add :CFBundleName string Agentic Watcher" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Agentic Watcher" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string com.a-wf.CopilotAgentsMonitoring" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleExecutable string CopilotAgentsMonitoring" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string AppIcon.icns" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundlePackageType string APPL" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 0.1.0" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 1" "$app/Contents/Info.plist"
