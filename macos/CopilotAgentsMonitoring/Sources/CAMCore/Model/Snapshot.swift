@@ -170,7 +170,9 @@ public struct InvocationSnapshot: Identifiable, Sendable {
     public let ordinal: Int
     public let agentName: String?
     public let agentDisplayName: String?
-    /// Model named in the sub-agent's terminal record (self-report).
+    /// Valid model named in the sub-agent's terminal record (self-report),
+    /// or the first reported start model until a terminal model is available.
+    /// Never inferred from the parent session or requested task configuration.
     public let model: String?
     public let state: InvocationState
     /// Open, and a session shutdown record with a later timestamp exists.

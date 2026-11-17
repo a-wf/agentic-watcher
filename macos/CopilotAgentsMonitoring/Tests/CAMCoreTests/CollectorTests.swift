@@ -88,6 +88,186 @@ final class CollectorTests: XCTestCase {
         XCTAssertEqual(session.subagentSelfReportedTotal, TokenStat(sum: 30, known: 1))
     }
 
+    func testOpenSubagentsExposeOnlyTheirOwnReportedStartModelAcrossRestart() throws {
+        let home = try SyntheticHome()
+        try home.events("session-a", [
+            event("session.start", ["selectedModel": "parent-model"]),
+            event("subagent.started", [
+                "toolCallId": "reported", "agentName": "reported", "model": "  child-model \n"
+            ]),
+            event("tool.execution_start", [
+                "toolCallId": "unknown", "arguments": ["model": "requested-model", "prompt": "Synthetic task"]
+            ]),
+            event("subagent.started", ["toolCallId": "unknown", "agentName": "unknown"])
+        ])
+        let first = home.collector(persistent: true).runPass(now: home.now)
+        XCTAssertEqual(first.snapshot.store, .persistent)
+        XCTAssertEqual(first.snapshot.sessions.first?.latestSelectedModel, "parent-model")
+        XCTAssertEqual(first.snapshot.openInvocations, 2)
+        XCTAssertEqual(try modelInvocation(first, named: "reported").model, "child-model")
+        XCTAssertNil(try modelInvocation(first, named: "unknown").model,
+                     "Neither the parent selection nor the task's requested model reports what this child used")
+        let store = try AggregateStore(location: .directory(home.storeURL))
+        let cursors = try store.loadCursors()
+
+        let restarted = home.collector(persistent: true).runPass(now: home.now.addingTimeInterval(1))
+        XCTAssertFalse(restarted.committedNewData, "Known models must survive without replaying historical events")
+        XCTAssertEqual(restarted.snapshot.sessions.first?.records, 4)
+        XCTAssertEqual(restarted.snapshot.openInvocations, 2)
+        XCTAssertEqual(try modelInvocation(restarted, named: "reported").model, "child-model")
+        XCTAssertNil(try modelInvocation(restarted, named: "unknown").model)
+        XCTAssertEqual(try store.loadCursors(), cursors)
+    }
+
+    func testTerminalSubagentModelWinsWithinBatchInEitherRecordOrder() throws {
+        for terminalType in ["subagent.completed", "subagent.failed"] {
+            for terminalFirst in [false, true] {
+                let home = try SyntheticHome()
+                let start = event("subagent.started", [
+                    "toolCallId": "call", "agentName": "tester", "model": "start-model"
+                ])
+                let terminal = event(terminalType, [
+                    "toolCallId": "call", "agentName": "tester", "model": "  terminal-model \n"
+                ])
+                try home.events("session-a", terminalFirst ? [terminal, start] : [start, terminal])
+                let result = home.collector().runPass(now: home.now)
+                let invocation = try modelInvocation(result, named: "tester")
+                XCTAssertFalse(result.moreWorkPending)
+                XCTAssertEqual(result.snapshot.sessions.first?.records, 2)
+                XCTAssertEqual(invocation.model, "terminal-model", "\(terminalType), terminalFirst=\(terminalFirst)")
+                XCTAssertEqual(invocation.state, terminalType == "subagent.completed" ? .completed : .failed)
+            }
+        }
+    }
+
+    func testTerminalSubagentModelWinsAcrossPersistedBatchesAndLateReplayedStarts() throws {
+        for terminalType in ["subagent.completed", "subagent.failed"] {
+            for terminalFirst in [false, true] {
+                let home = try SyntheticHome()
+                let start = event("subagent.started", [
+                    "toolCallId": "call", "agentName": "tester", "model": "start-model"
+                ])
+                let terminal = event(terminalType, [
+                    "toolCallId": "call", "agentName": "tester", "model": "terminal-model"
+                ])
+                let source = try home.events("session-a", [terminalFirst ? terminal : start])
+                let first = home.collector(persistent: true).runPass(now: home.now)
+                XCTAssertEqual(first.snapshot.store, .persistent)
+                XCTAssertEqual(try modelInvocation(first, named: "tester").model,
+                               terminalFirst ? "terminal-model" : "start-model")
+
+                try home.append(source, jsonLines([terminalFirst ? start : terminal]))
+                let second = home.collector(persistent: true).runPass(now: home.now.addingTimeInterval(1))
+                XCTAssertEqual(try modelInvocation(second, named: "tester").model, "terminal-model",
+                               "\(terminalType), terminalFirst=\(terminalFirst)")
+                XCTAssertEqual(second.snapshot.sessions.first?.records, 2)
+
+                try home.append(source, jsonLines([
+                    start,
+                    event("subagent.started", [
+                        "toolCallId": "call", "agentName": "tester", "model": "late-conflicting-start-model"
+                    ])
+                ]))
+                let late = home.collector(persistent: true).runPass(now: home.now.addingTimeInterval(2))
+                XCTAssertEqual(try modelInvocation(late, named: "tester").model, "terminal-model")
+                XCTAssertTrue(try modelInvocation(late, named: "tester").repeatedLifecycleRecords)
+                XCTAssertEqual(late.snapshot.sessions.first?.records, 4)
+
+                let restarted = home.collector(persistent: true).runPass(now: home.now.addingTimeInterval(3))
+                XCTAssertFalse(restarted.committedNewData)
+                XCTAssertEqual(try modelInvocation(restarted, named: "tester").model, "terminal-model")
+                XCTAssertEqual(restarted.snapshot.sessions.first?.records, 4)
+                XCTAssertEqual(try coverage(restarted.snapshot, .sessionEvents).generationResets, 0)
+                let store = try AggregateStore(location: .directory(home.storeURL))
+                XCTAssertEqual(try store.loadCursors()[syntheticCursorKey]?.offset,
+                               Int64(try Data(contentsOf: source).count))
+            }
+        }
+    }
+
+    func testModelLessTerminalAndConflictingStartCannotReplaceStoredModel() throws {
+        for initiallyTerminal in [false, true] {
+            for terminalType in ["subagent.completed", "subagent.failed"] {
+                for terminalFirst in [false, true] {
+                    let home = try SyntheticHome()
+                    let source = try home.events("session-a", [
+                        event(initiallyTerminal ? "subagent.completed" : "subagent.started", [
+                            "toolCallId": "call", "agentName": "tester", "model": "stored-model"
+                        ])
+                    ])
+                    let first = home.collector(persistent: true).runPass(now: home.now)
+                    XCTAssertEqual(first.snapshot.store, .persistent)
+                    XCTAssertEqual(try modelInvocation(first, named: "tester").model, "stored-model")
+                    let start = event("subagent.started", [
+                        "toolCallId": "call", "agentName": "tester", "model": "conflicting-start-model"
+                    ])
+                    let terminal = event(terminalType, ["toolCallId": "call", "agentName": "tester"])
+                    try home.append(source, jsonLines(terminalFirst ? [terminal, start] : [start, terminal]))
+                    let result = home.collector(persistent: true).runPass(now: home.now.addingTimeInterval(1))
+                    XCTAssertEqual(try modelInvocation(result, named: "tester").model, "stored-model",
+                                   "initiallyTerminal=\(initiallyTerminal), \(terminalType), terminalFirst=\(terminalFirst)")
+
+                    try home.append(source, jsonLines([
+                        event(terminalType, [
+                            "toolCallId": "call", "agentName": "tester", "model": "replacement-terminal-model"
+                        ])
+                    ]))
+                    let replacement = home.collector(persistent: true).runPass(now: home.now.addingTimeInterval(2))
+                    XCTAssertEqual(try modelInvocation(replacement, named: "tester").model, "replacement-terminal-model",
+                                   "A model-less terminal must not promote a start fallback over later terminal evidence")
+                }
+            }
+        }
+    }
+
+    func testInvalidSubagentModelsStayUnknownAndCannotEraseReportedModels() throws {
+        let home = try SyntheticHome()
+        let invalidModels: [(name: String, value: Any?)] = [
+            ("missing", nil), ("null", NSNull()), ("number", 42), ("boolean", true),
+            ("object", ["model": "not-a-label"]), ("array", ["not-a-label"]),
+            ("empty", ""), ("whitespace", " \n\t "), ("controls", "\0\u{1b}")
+        ]
+        func lifecycle(_ type: String, _ name: String, model: Any?) -> [String: Any] {
+            var data: [String: Any] = ["toolCallId": name, "agentName": name]
+            if let model { data["model"] = model }
+            return event(type, data)
+        }
+        var records = [event("session.start", ["selectedModel": "parent-model"])]
+        for (name, value) in invalidModels {
+            records += [
+                event("tool.execution_start", [
+                    "toolCallId": "unknown-\(name)", "arguments": ["model": "requested-model"]
+                ]),
+                lifecycle("subagent.started", "unknown-\(name)", model: value),
+                lifecycle("subagent.started", "start-\(name)", model: "start-model"),
+                lifecycle("subagent.completed", "terminal-\(name)", model: "terminal-model")
+            ]
+        }
+        let source = try home.events("session-a", records)
+        let first = home.collector(persistent: true).runPass(now: home.now)
+        XCTAssertEqual(first.snapshot.store, .persistent)
+        for (name, _) in invalidModels {
+            XCTAssertNil(try modelInvocation(first, named: "unknown-\(name)").model, name)
+        }
+
+        var terminals: [[String: Any]] = []
+        for (name, value) in invalidModels {
+            terminals += [
+                lifecycle("subagent.completed", "unknown-\(name)", model: value),
+                lifecycle("subagent.completed", "start-\(name)", model: value),
+                lifecycle("subagent.failed", "terminal-\(name)", model: value)
+            ]
+        }
+        try home.append(source, jsonLines(terminals))
+        let result = home.collector(persistent: true).runPass(now: home.now.addingTimeInterval(1))
+        XCTAssertEqual(result.snapshot.sessions.first?.records, Int64(records.count + terminals.count))
+        for (name, _) in invalidModels {
+            XCTAssertNil(try modelInvocation(result, named: "unknown-\(name)").model, name)
+            XCTAssertEqual(try modelInvocation(result, named: "start-\(name)").model, "start-model", name)
+            XCTAssertEqual(try modelInvocation(result, named: "terminal-\(name)").model, "terminal-model", name)
+        }
+    }
+
     func testRepeatedPollingPassesAndAppendAreIdempotentAndLeaveSourcesUntouched() throws {
         let home = try SyntheticHome()
         let source = try home.events("session-a", [
@@ -395,5 +575,9 @@ final class CollectorTests: XCTestCase {
         XCTAssertTrue(result.snapshot.todayPerCall.isEmpty)
         XCTAssertEqual(try coverage(result.snapshot, .otel).rootStatus, .rejected(.symbolicLink))
         XCTAssertEqual(result.snapshot.overallCoverage, .partial)
+    }
+
+    private func modelInvocation(_ result: PassResult, named name: String) throws -> InvocationSnapshot {
+        try XCTUnwrap(result.snapshot.sessions.first?.invocations.first { $0.agentName == name })
     }
 }

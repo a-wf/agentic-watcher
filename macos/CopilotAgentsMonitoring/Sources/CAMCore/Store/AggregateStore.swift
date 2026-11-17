@@ -386,7 +386,7 @@ final class AggregateStore {
         ON CONFLICT(session_key, call_digest) DO UPDATE SET
             agent_name = COALESCE(agent_name, excluded.agent_name),
             display_name = COALESCE(display_name, excluded.display_name),
-            model = COALESCE(excluded.model, model),
+            model = COALESCE(?, model, excluded.model),
             starts = starts + excluded.starts,
             completions = completions + excluded.completions,
             failures = failures + excluded.failures,
@@ -398,14 +398,19 @@ final class AggregateStore {
         """)
         // `InvocationDelta.spawnObserved` is per-run evidence and is
         // deliberately not persisted (see TransientDetailCache).
+        // INSERT prefers a valid terminal model to the start fallback.
+        // On conflict, only a valid terminal model can replace a known model;
+        // starts merely fill NULL, even when late/replayed. A model-less
+        // terminal therefore neither clears nor promotes a start fallback.
         for (key, invocation) in delta.invocations {
             try upsert.run([
                 .text(key.sessionKey), .text(key.callDigest),
-                .optional(invocation.agentName), .optional(invocation.displayName), .optional(invocation.model),
+                .optional(invocation.agentName), .optional(invocation.displayName),
+                .optional(invocation.model ?? invocation.startedModel),
                 .int(Int64(invocation.starts)), .int(Int64(invocation.completions)), .int(Int64(invocation.failures)),
                 .optional(invocation.startedAt), .optional(invocation.endedAt),
                 .optional(invocation.selfReportedTotalTokens), .optional(invocation.durationMs),
-                .double(now.timeIntervalSince1970)
+                .double(now.timeIntervalSince1970), .optional(invocation.model)
             ])
         }
     }

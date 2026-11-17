@@ -601,6 +601,7 @@ struct InvocationRow: View {
             TreeConnector(isLast: isLast)
             VStack(alignment: .leading, spacing: 4) {
                 titleLine
+                Chip(text: modelLabel, symbol: "cpu", tint: Theme.textSecondary)
                 metaLine
                 if case .observed(let title) = invocation.taskTitle {
                     Text(verbatim: title.text)
@@ -675,9 +676,15 @@ struct InvocationRow: View {
         return "Background sub-agent \(evidence), after its completion record, and no idle or completed notification has been read since. Shown for up to \(minutes) min after the latest evidence, until a notification closes it, or until a session shutdown is recorded; this is record evidence, not proof it is still running. Original lifecycle: \(invocation.state.displayName)."
     }
 
+    private var modelLabel: String {
+        guard let model = invocation.model.map({ TextSanitizer.singleLine($0) }), !model.isEmpty else {
+            return "model not reported"
+        }
+        return model
+    }
+
     private var metaLine: some View {
         var parts: [String] = []
-        if let model = invocation.model { parts.append(model) }
         if let tokens = invocation.selfReportedTotalTokens { parts.append("\(Format.tokens(tokens)) tok (self-report)") }
         if let duration = invocation.selfReportedDurationMs { parts.append("\(Format.duration(milliseconds: duration)) (self-report)") }
         if invocation.state == .open {
@@ -688,7 +695,7 @@ struct InvocationRow: View {
         } else if let ended = invocation.endedAt {
             parts.append("ended \(Format.relative(ended, now: now))")
         }
-        return Text(verbatim: parts.isEmpty ? "No model or usage reported" : parts.joined(separator: " · "))
+        return Text(verbatim: parts.isEmpty ? "No usage reported" : parts.joined(separator: " · "))
             .font(.system(size: 10.5, design: .rounded))
             .foregroundStyle(Theme.textSecondary)
             .lineLimit(2)

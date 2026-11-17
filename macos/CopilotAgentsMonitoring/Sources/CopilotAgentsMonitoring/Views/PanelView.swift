@@ -1,3 +1,4 @@
+import AppKit
 import CAMCore
 import SwiftUI
 
@@ -103,13 +104,9 @@ private struct HeaderView: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             HStack(alignment: .center, spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(LinearGradient(colors: [Theme.measured.opacity(0.9), Theme.open.opacity(0.8)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    Image(systemName: "rectangle.stack")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.black.opacity(0.75))
-                }
+                Image(nsImage: NSApplication.shared.applicationIconImage)
+                .resizable()
+                .scaledToFit()
                 .frame(width: 28, height: 28)
                 .accessibilityHidden(true)
 

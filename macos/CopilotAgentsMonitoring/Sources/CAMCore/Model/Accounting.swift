@@ -253,7 +253,10 @@ struct ModelEvidenceKey: Hashable {
 struct InvocationDelta {
     var agentName: String?
     var displayName: String?
+    /// Valid terminal self-report; always takes precedence over a start model.
     var model: String?
+    /// Start-record fallback only. Never replaces an already stored model.
+    var startedModel: String?
     var starts = 0
     var completions = 0
     var failures = 0

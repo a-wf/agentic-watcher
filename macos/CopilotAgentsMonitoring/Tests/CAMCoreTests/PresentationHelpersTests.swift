@@ -27,6 +27,66 @@ final class PresentationHelpersTests: XCTestCase {
         try runPresentationChecks(groups: ["tokens-detail-chart-midpoints"])
     }
 
+    func testInvocationModelChipUsesReportedModelOrHonestFallbackForEveryLifecycleState() throws {
+        let home = try SyntheticHome(createRoots: false)
+        let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: package.appendingPathComponent(
+            "Sources/CopilotAgentsMonitoring/Views/SessionViews.swift"
+        ))
+        let treeStart = try XCTUnwrap(source.range(of: "struct TreeConnector: View {"))
+        let treeEnd = try XCTUnwrap(source.range(of: "/// The main session itself", range: treeStart.upperBound..<source.endIndex))
+        let rowStart = try XCTUnwrap(source.range(of: "struct InvocationRow: View {"))
+        let titleStart = try XCTUnwrap(source.range(of: "    private var titleLine:", range: rowStart.upperBound..<source.endIndex))
+        let body = source[rowStart.upperBound..<titleStart.lowerBound].filter { !$0.isWhitespace }
+        // Bounded source integration check: the same CPU chip is unconditional,
+        // including open/unknown agents, and is not buried inside the meta line.
+        XCTAssertTrue(body.contains("titleLineChip(text:modelLabel,symbol:\"cpu\",tint:Theme.textSecondary)metaLine"))
+        let metaStart = try XCTUnwrap(source.range(of: "    private var metaLine:", range: rowStart.upperBound..<source.endIndex))
+        let metaEnd = try XCTUnwrap(source.range(of: "    @ViewBuilder", range: metaStart.upperBound..<source.endIndex))
+        XCTAssertFalse(source[metaStart.lowerBound..<metaEnd.lowerBound].contains("invocation.model"),
+                       "The model must not be duplicated in the usage/timing metadata")
+        let probe = home.path("InvocationRow.swift")
+        // Compile the actual complete row and its connector, exposing only the
+        // pure model formatter. Do not initialize AppModel or render a window.
+        try ("""
+        import SwiftUI
+        import CAMCore
+
+        """ + source[treeStart.lowerBound..<treeEnd.lowerBound] + source[rowStart.lowerBound...] + """
+
+        extension InvocationRow {
+            func checkedModelLabel() -> String { modelLabel }
+        }
+
+        """).write(to: probe, atomically: true, encoding: .utf8)
+        let build = Bundle(for: PresentationHelpersTests.self).bundleURL.deletingLastPathComponent()
+        let objects = try FileManager.default.contentsOfDirectory(
+            at: build.appendingPathComponent("CAMCore.build"), includingPropertiesForKeys: nil
+        ).filter { $0.pathExtension == "o" }.sorted { $0.path < $1.path }
+        XCTAssertFalse(objects.isEmpty)
+        guard !objects.isEmpty else { return }
+        let binary = home.path("invocation-model-checks")
+        let compiler = Process()
+        compiler.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        compiler.arguments = [
+            "swiftc", "-Onone", "-I", build.appendingPathComponent("Modules").path,
+            package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views/Format.swift").path,
+            package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views/Theme.swift").path,
+            probe.path,
+            package.appendingPathComponent("Tests/AppSourceHarness/InvocationModelChecks.swift").path
+        ] + objects.map(\.path) + ["-lsqlite3", "-o", binary.path]
+        try compiler.run()
+        compiler.waitUntilExit()
+        XCTAssertEqual(compiler.terminationStatus, 0, "Production InvocationRow must compile in the existing source harness")
+        guard compiler.terminationStatus == 0 else { return }
+        let checks = Process()
+        checks.executableURL = binary
+        try checks.run()
+        checks.waitUntilExit()
+        XCTAssertEqual(checks.terminationStatus, 0, "InvocationRow model checks failed; see assertion output")
+    }
+
     private func runPresentationChecks(groups: [String]) throws {
         let home = try SyntheticHome(createRoots: false)
         let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()

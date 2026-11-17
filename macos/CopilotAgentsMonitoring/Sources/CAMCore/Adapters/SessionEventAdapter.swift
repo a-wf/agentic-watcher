@@ -123,6 +123,7 @@ enum SessionEventAdapter {
             invocation.starts += 1
             invocation.agentName = invocation.agentName ?? JSONFields.label(data["agentName"])
             invocation.displayName = invocation.displayName ?? JSONFields.label(data["agentDisplayName"])
+            invocation.startedModel = invocation.startedModel ?? JSONFields.label(data["model"])
             if let timestamp, invocation.startedAt.map({ timestamp < $0 }) ?? true { invocation.startedAt = timestamp }
             invocation.spawnObserved = invocation.spawnObserved || spawnObserved
             delta.invocations[key] = invocation
