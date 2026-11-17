@@ -56,9 +56,19 @@ struct SessionsSection: View {
                 expanded: model.isExpanded(session),
                 now: now,
                 toggle: { model.toggle(session) },
-                completedSort: $model.completedSubagentSort
+                completedSort: $model.completedSubagentSort,
+                todayUsage: model.todayUsage(forSession: session.key, now: now),
+                accountingState: accountingState(now: now),
+                updatingBilling: model.displayedAccounting(now: now)?.lane.isUpdatingBilling ?? false
             )
         }
+    }
+
+    /// Shared usage-record frame state for per-session Today lookups, with
+    /// the same currentness filter as the header and Today card.
+    private func accountingState(now: Date) -> SessionAccountingState {
+        if model.displayedAccounting(now: now) != nil { return .available }
+        return model.accountingUnavailable ? .unavailable : .loading
     }
 
     private var sectionTrailing: String {
@@ -91,6 +101,11 @@ struct SessionCard: View {
     let toggle: () -> Void
     /// Global completed sub-agent order (presentation preference).
     @Binding var completedSort: CompletedSubagentSort
+    /// This session's Today usage records from the shared frame (exact key,
+    /// uncapped); `nil` when none today or no frame (`accountingState`).
+    let todayUsage: SessionTokenUsage?
+    let accountingState: SessionAccountingState
+    let updatingBilling: Bool
     @State private var showCompleted = false
     @State private var showDetails = false
 
@@ -213,6 +228,7 @@ struct SessionCard: View {
                 HStack(spacing: 6) {
                     subagentSummary
                     readStateChip
+                    todayUsageSummary
                 }
                 if let model = session.latestSelectedModel ?? session.models.first?.model {
                     Chip(text: model, symbol: "cpu", tint: Theme.textSecondary)
@@ -247,6 +263,20 @@ struct SessionCard: View {
         }
     }
 
+    /// Compact Today usage-record figures (same frame and formatters as the
+    /// Tokens tab); nothing when the session has no usage records today.
+    @ViewBuilder
+    private var todayUsageSummary: some View {
+        if let usage = todayUsage, usage.counts.calls > 0 {
+            Text(verbatim: "Today \(TokenFormat.compact(usage.counts.displayedTokens)) tok · \(TokenFormat.costShort(usage.cost))")
+                .font(.system(size: 10.5, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(Theme.measured)
+                .lineLimit(1)
+                .help("Today's usage records for this session: \(TokenFormat.grouped(usage.counts.displayedTokens)) tokens, \(TokenFormat.calls(usage.counts.calls)), \(TokenFormat.cost(usage.cost))")
+        }
+    }
+
     @ViewBuilder
     private var readStateChip: some View {
         switch session.readState {
@@ -277,6 +307,14 @@ struct SessionCard: View {
                 .foregroundStyle(Theme.textTertiary)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
+            SessionTodayUsageView(usage: todayUsage, frameState: accountingState, updatingBilling: updatingBilling)
+                .padding(.bottom, 2)
+            if hasDiagnosticUsage {
+                Text("Diagnostics · other sources (not in totals)")
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.textTertiary)
+                    .help("Per-call assistant.usage or OpenTelemetry records, the latest shutdown summary and sub-agent self-reports. Shown for comparison only; never added to usage-record totals.")
+            }
             ForEach(session.perCallUsage) { line in
                 ModelUsageRow(line: line)
             }
@@ -293,8 +331,8 @@ struct SessionCard: View {
                         .foregroundStyle(Theme.textSecondary)
                 }
             }
-            if session.perCallUsage.isEmpty && session.summaryUsage.isEmpty && session.subagentSelfReportedTotal.isUnknown && session.records > 0 {
-                Text("No token usage reported for this session in the records read.")
+            if !hasDiagnosticUsage && session.records > 0 {
+                Text("No diagnostic usage from other sources in the records read.")
                     .font(.system(size: 10.5, design: .rounded))
                     .foregroundStyle(Theme.textTertiary)
             }
@@ -309,6 +347,11 @@ struct SessionCard: View {
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    /// Any non-usage-record (diagnostic) usage for this session.
+    private var hasDiagnosticUsage: Bool {
+        !session.perCallUsage.isEmpty || !session.summaryUsage.isEmpty || !session.subagentSelfReportedTotal.isUnknown
     }
 
     private var metaLine: String {

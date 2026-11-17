@@ -140,6 +140,31 @@ public final class CollectorService: @unchecked Sendable {
         }
     }
 
+    /// Builds the shared `AccountingFrame` on the collector queue (serialized
+    /// with passes, so every projection comes from one consistent read).
+    /// `periods` are always built (`.day` is implied); `selected` is the
+    /// Tokens-tab period, `nil` when that tab is hidden. `nil` result: the
+    /// service is not running or stored aggregates could not be read.
+    /// `calendar` fixes the local day/month bounds and time zone of every
+    /// projection; `pricing` is echoed as `AccountingFrame.pricingRevision`.
+    public func requestAccountingFrame(
+        periods: Set<TokenPeriod>,
+        selected: TokenPeriod?,
+        calendar: Calendar = .autoupdatingCurrent,
+        pricing: ModelPricingSnapshot = .bundled,
+        completion: @escaping @Sendable (AccountingFrame?) -> Void
+    ) {
+        queue.async { [self] in
+            guard started, let collector else {
+                completion(nil)
+                return
+            }
+            completion(collector.accountingFrame(
+                periods: periods, selected: selected, now: Date(), calendar: calendar, pricing: pricing
+            ))
+        }
+    }
+
     /// Deletes stored aggregates/cursors and transient details, then re-scans.
     public func resetHistory() {
         queue.async { [self] in

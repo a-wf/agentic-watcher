@@ -74,6 +74,26 @@ struct TokenUsageBuilder {
         retentionDays: Int,
         title: (String) -> (text: String, source: SessionTitleSource)?
     ) -> TokenUsageSnapshot {
+        rollUp(
+            rows: rows, tools: toolRows, quotas: quotas, earliestQuarter: earliestQuarter, hasAnyData: hasAnyData,
+            lane: lane, retentionDays: retentionDays, includeSessionLookup: false, title: title
+        ).snapshot
+    }
+
+    /// `build`, plus (when `includeSessionLookup`) every session's sums for
+    /// the period keyed by exact session key, taken before the
+    /// `maxSessionRows` presentation cap.
+    func rollUp(
+        rows: [StoredRecordUsage],
+        tools toolRows: [(quarter: Int64, tool: String, calls: Int64)],
+        quotas: [QuotaCategorySnapshot],
+        earliestQuarter: Int64?,
+        hasAnyData: Bool,
+        lane: TokenLaneStatus,
+        retentionDays: Int,
+        includeSessionLookup: Bool,
+        title: (String) -> (text: String, source: SessionTitleSource)?
+    ) -> (snapshot: TokenUsageSnapshot, sessions: [String: SessionTokenUsage]) {
         let periodQuarter = periodStart.map(QuarterBucket.of)
         let endQuarter = periodEnd.map(QuarterBucket.of)
         func inPeriod(_ quarter: Int64) -> Bool {
@@ -89,33 +109,15 @@ struct TokenUsageBuilder {
             return value
         }
 
-        struct ModelKey: Hashable {
-            let provider: String
-            let model: String
-        }
+        typealias ModelKey = RowPricer.ModelKey
         struct SessionAccumulator {
             var counts = TokenCounts()
             var byModel: [ModelKey: TokenCounts] = [:]
+            var modelCosts: [ModelKey: CostEstimate] = [:]
             var cost = CostEstimate()
             var latest: Date?
         }
-        // Cost is computed per stored row (quarter hour × session × provider
-        // × model) and merged, so Copilot billed amounts stay exact and the
-        // fallback estimate for unbilled calls is scaled within one row
-        // only (see `CostEstimate`). Rates are resolved per (provider,
-        // model): a refreshed catalog snapshot depends on the provider label.
-        var prices: [ModelKey: ModelPrice?] = [:]
-        func rowCost(_ row: StoredRecordUsage) -> CostEstimate {
-            let key = ModelKey(provider: row.provider, model: row.model)
-            let price: ModelPrice?
-            if let cached = prices[key] {
-                price = cached
-            } else {
-                price = pricing.price(provider: row.provider, model: row.model)
-                prices[key] = .some(price)
-            }
-            return CostEstimate.estimate(price: price, counts: row.counts)
-        }
+        var pricer = RowPricer(pricing: pricing)
 
         var totals = TokenCounts()
         var byModel: [ModelKey: TokenCounts] = [:]
@@ -135,12 +137,13 @@ struct TokenUsageBuilder {
             guard inPeriod(row.quarter) else { continue }
             totals.merge(row.counts)
             let key = ModelKey(provider: row.provider, model: row.model)
-            let cost = rowCost(row)
+            let cost = pricer.cost(row)
             byModel[key, default: TokenCounts()].merge(row.counts)
             modelCosts[key, default: CostEstimate()].merge(cost)
             var session = sessions[row.sessionKey] ?? SessionAccumulator()
             session.counts.merge(row.counts)
             session.byModel[key, default: TokenCounts()].merge(row.counts)
+            if includeSessionLookup { session.modelCosts[key, default: CostEstimate()].merge(cost) }
             session.cost.merge(cost)
             if let latest = row.latestAt, session.latest.map({ latest > $0 }) ?? true { session.latest = latest }
             sessions[row.sessionKey] = session
@@ -154,10 +157,7 @@ struct TokenUsageBuilder {
         }
 
         // Models and providers.
-        let modelRows = byModel.map { key, counts in
-            TokenModelRow(provider: key.provider, model: key.model, counts: counts,
-                          cost: modelCosts[key] ?? CostEstimate())
-        }.sorted(by: Self.modelOrder)
+        let modelRows = Self.modelRows(byModel, costs: modelCosts)
         var cost = CostEstimate()
         for row in modelRows { cost.merge(row.cost) }
         let providers = Dictionary(grouping: modelRows, by: \.provider).map { provider, models in
@@ -250,7 +250,18 @@ struct TokenUsageBuilder {
             }
         }
 
-        return TokenUsageSnapshot(
+        var sessionLookup: [String: SessionTokenUsage] = [:]
+        if includeSessionLookup {
+            sessionLookup.reserveCapacity(sessions.count)
+            for (key, session) in sessions {
+                sessionLookup[key] = SessionTokenUsage(
+                    counts: session.counts, cost: session.cost,
+                    models: Self.modelRows(session.byModel, costs: session.modelCosts), latestAt: session.latest
+                )
+            }
+        }
+
+        let snapshot = TokenUsageSnapshot(
             period: period,
             generatedAt: now,
             periodStart: periodStart,
@@ -277,6 +288,7 @@ struct TokenUsageBuilder {
             pricingNote: pricing.note,
             pricingProvenance: pricing.provenance
         )
+        return (snapshot, sessionLookup)
     }
 
     /// Local days `[from, through]`, both local starts of day. Bounded by
@@ -294,6 +306,14 @@ struct TokenUsageBuilder {
         return out
     }
 
+    private static func modelRows(
+        _ counts: [RowPricer.ModelKey: TokenCounts], costs: [RowPricer.ModelKey: CostEstimate]
+    ) -> [TokenModelRow] {
+        counts.map { key, counts in
+            TokenModelRow(provider: key.provider, model: key.model, counts: counts, cost: costs[key] ?? CostEstimate())
+        }.sorted(by: modelOrder)
+    }
+
     private static func modelOrder(_ lhs: TokenModelRow, _ rhs: TokenModelRow) -> Bool {
         if lhs.counts.displayedTokens != rhs.counts.displayedTokens {
             return lhs.counts.displayedTokens > rhs.counts.displayedTokens
@@ -307,5 +327,173 @@ struct TokenUsageBuilder {
 
     private static func quotaOrder(_ category: String) -> Int {
         SessionEventAdapter.quotaCategories.firstIndex(of: category) ?? Int.max
+    }
+}
+
+/// Per-row cost with a per-(provider, model) rate cache. Cost is computed
+/// per stored row (quarter hour × session × provider × model) and merged,
+/// so Copilot billed amounts stay exact and the fallback estimate for
+/// unbilled calls is scaled within one row only (see `CostEstimate`). Rates
+/// are resolved per (provider, model): a refreshed catalog snapshot depends
+/// on the provider label.
+struct RowPricer {
+    struct ModelKey: Hashable {
+        let provider: String
+        let model: String
+    }
+
+    let pricing: ModelPricingSnapshot
+    private var prices: [ModelKey: ModelPrice?] = [:]
+
+    init(pricing: ModelPricingSnapshot) {
+        self.pricing = pricing
+    }
+
+    mutating func cost(_ row: StoredRecordUsage) -> CostEstimate {
+        let key = ModelKey(provider: row.provider, model: row.model)
+        let price: ModelPrice?
+        if let cached = prices[key] {
+            price = cached
+        } else {
+            price = pricing.price(provider: row.provider, model: row.model)
+            prices[key] = .some(price)
+        }
+        return CostEstimate.estimate(price: price, counts: row.counts)
+    }
+}
+
+// MARK: - Shared accounting frame
+
+extension TokenUsageBuilder {
+    /// Earliest quarter a frame needs for usage rows and for tool rows:
+    /// the union of the requested periods' windows (each includes the
+    /// heatmap window, which covers the 14-day history). `nil` = all
+    /// retained rows, only when Total is requested.
+    static func frameWindow(
+        periods: Set<TokenPeriod>, calendar: Calendar, now: Date
+    ) -> (rowsSinceQuarter: Int64?, toolsSinceQuarter: Int64?) {
+        var rows: Int64? = .max
+        var tools: Int64? = .max
+        for period in periods.union([.day]) {
+            let builder = TokenUsageBuilder(calendar: calendar, now: now, period: period)
+            rows = rows.flatMap { current in builder.rowsSinceQuarter.map { min(current, $0) } }
+            tools = tools.flatMap { current in builder.toolsSinceQuarter.map { min(current, $0) } }
+        }
+        return (rows, tools)
+    }
+
+    /// Builds every requested projection, Today's uncapped session lookup
+    /// and the 14-day history from one set of rows, one `now`, calendar and
+    /// pricing snapshot. `rows`/`tools` must cover `frameWindow(periods:)`.
+    static func accountingFrame(
+        periods: Set<TokenPeriod>,
+        selected: TokenPeriod?,
+        calendar: Calendar,
+        now: Date,
+        pricing: ModelPricingSnapshot,
+        rows: [StoredRecordUsage],
+        tools: [(quarter: Int64, tool: String, calls: Int64)],
+        quotas: [QuotaCategorySnapshot],
+        earliestQuarter: Int64?,
+        hasAnyData: Bool,
+        lane: TokenLaneStatus,
+        retentionDays: Int,
+        title: (String) -> (text: String, source: SessionTitleSource)?
+    ) -> AccountingFrame {
+        func builder(_ period: TokenPeriod) -> TokenUsageBuilder {
+            TokenUsageBuilder(calendar: calendar, now: now, period: period, pricing: pricing)
+        }
+        // Keep input order for per-row cost merging. Only allocate a subset
+        // after finding an excluded row; already-windowed inputs stay shared.
+        func windowed<Row>(
+            _ input: [Row], since: Int64?, before: Int64? = nil,
+            quarter: (Row) -> Int64
+        ) -> [Row] {
+            func includes(_ row: Row) -> Bool {
+                let value = quarter(row)
+                if let since, value < since { return false }
+                if let before, value >= before { return false }
+                return true
+            }
+            guard let firstExcluded = input.firstIndex(where: { !includes($0) }) else { return input }
+            var result = Array(input[..<firstExcluded])
+            for row in input.dropFirst(firstExcluded + 1) where includes(row) {
+                result.append(row)
+            }
+            return result
+        }
+        let day = builder(.day)
+        let dayRowsSince = day.rowsSinceQuarter
+        let dayToolsSince = day.toolsSinceQuarter
+        let dayRows = windowed(rows, since: dayRowsSince, quarter: { $0.quarter })
+        let dayTools = windowed(tools, since: dayToolsSince, quarter: { $0.quarter })
+        let today = day.rollUp(
+            rows: dayRows, tools: dayTools, quotas: quotas, earliestQuarter: earliestQuarter, hasAnyData: hasAnyData,
+            lane: lane, retentionDays: retentionDays, includeSessionLookup: true, title: title
+        )
+        var projections: [TokenPeriod: TokenUsageSnapshot] = [.day: today.snapshot]
+        for period in periods.union(selected.map { [$0] } ?? []) where period != .day {
+            let projection = builder(period)
+            let projectionRows = period == .total ? rows : (
+                projection.rowsSinceQuarter == dayRowsSince ? dayRows :
+                    windowed(rows, since: projection.rowsSinceQuarter, quarter: { $0.quarter })
+            )
+            let projectionTools = period == .total ? tools : (
+                projection.toolsSinceQuarter == dayToolsSince ? dayTools :
+                    windowed(tools, since: projection.toolsSinceQuarter, quarter: { $0.quarter })
+            )
+            projections[period] = projection.build(
+                rows: projectionRows, tools: projectionTools, quotas: quotas, earliestQuarter: earliestQuarter, hasAnyData: hasAnyData,
+                lane: lane, retentionDays: retentionDays, title: title
+            )
+        }
+        let historyRows = windowed(
+            dayRows,
+            since: day.dayStart(offset: -(AccountingFrame.historyDays - 1), from: day.today).map(QuarterBucket.of),
+            before: day.dayStart(offset: 1, from: day.today).map(QuarterBucket.of),
+            quarter: { $0.quarter }
+        )
+        return AccountingFrame(
+            generatedAt: now,
+            timeZoneIdentifier: calendar.timeZone.identifier,
+            pricingRevision: pricing.revision,
+            today: today.snapshot,
+            projections: projections,
+            selectedPeriod: selected,
+            history: day.history(rows: historyRows, days: AccountingFrame.historyDays),
+            todaySessions: today.sessions
+        )
+    }
+
+    /// The last `days` local days ending today, oldest first. Day bounds
+    /// use the same quarter rule as the Day period (`periodStart` …
+    /// `periodEnd`), so the last day equals the Day projection exactly.
+    func history(rows: [StoredRecordUsage], days: Int) -> [AccountingDay] {
+        guard days > 0 else { return [] }
+        let starts = (-(days - 1)...1).compactMap { dayStart(offset: $0, from: today) }
+        guard starts.count == days + 1 else { return [] }
+        let bounds = starts.map(QuarterBucket.of)
+        typealias ModelKey = RowPricer.ModelKey
+        var counts = [TokenCounts](repeating: TokenCounts(), count: days)
+        var models = [[ModelKey: TokenCounts]](repeating: [:], count: days)
+        var modelCosts = [[ModelKey: CostEstimate]](repeating: [:], count: days)
+        var pricer = RowPricer(pricing: pricing)
+        for row in rows {
+            guard row.quarter >= bounds[0], row.quarter < bounds[days],
+                  let index = (0..<days).last(where: { bounds[$0] <= row.quarter }) else { continue }
+            let key = ModelKey(provider: row.provider, model: row.model)
+            let cost = pricer.cost(row)
+            counts[index].merge(row.counts)
+            models[index][key, default: TokenCounts()].merge(row.counts)
+            modelCosts[index][key, default: CostEstimate()].merge(cost)
+        }
+        return (0..<days).map { index in
+            let rows = Self.modelRows(models[index], costs: modelCosts[index])
+            // Merged in model-row order, exactly like a period's `cost`, so
+            // the last day's USD equals the Day projection's bit for bit.
+            var cost = CostEstimate()
+            for row in rows { cost.merge(row.cost) }
+            return AccountingDay(day: starts[index], counts: counts[index], cost: cost, models: rows)
+        }
     }
 }

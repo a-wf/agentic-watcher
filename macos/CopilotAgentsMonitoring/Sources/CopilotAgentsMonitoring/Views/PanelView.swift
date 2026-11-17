@@ -3,7 +3,9 @@ import SwiftUI
 
 /// Anchored menu-bar popover root. Two tabs toggled from the header: Agents (all observed
 /// sessions, each with its observed sub-agent invocations nested beneath it)
-/// and Tokens (usage-record basis only; see `TokensTabView`).
+/// and Tokens (see `TokensTabView`). Every primary usage figure (Agents
+/// Today/history/session usage, header, Tokens) is a projection of the one
+/// shared usage-record frame (`AppModel.accounting`).
 struct PanelView: View {
     static let contentWidth: CGFloat = 468
     static let contentHeight: CGFloat = 660
@@ -49,11 +51,23 @@ struct PanelView: View {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     if let snapshot = model.snapshot {
                         SessionsSection(model: model, snapshot: snapshot)
-                        TodayCard(snapshot: snapshot)
-                        HistoryStrip(days: snapshot.daily)
-                        if !snapshot.unmatchedMeasuredUsage.isEmpty {
-                            UnmatchedUsageCard(lines: snapshot.unmatchedMeasuredUsage)
+                        // Usage-record accounting: projections of the same
+                        // frame as the header and the Tokens tab.
+                        // Re-filtered on the header's 1 s clock, so a
+                        // previous day's frame disappears here exactly
+                        // when it does in the header.
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            let frame = model.displayedAccounting(now: context.date)
+                            VStack(alignment: .leading, spacing: 12) {
+                                TodayUsageCard(
+                                    frame: frame, unavailable: model.accountingUnavailable,
+                                    listedSessionKeys: Set(snapshot.sessions.map(\.key))
+                                )
+                                AccountingHistoryStrip(frame: frame, unavailable: model.accountingUnavailable)
+                            }
                         }
+                        // Other usage sources: diagnostics only, never added.
+                        UsageDiagnosticsCard(snapshot: snapshot)
                         CoverageCard(snapshot: snapshot, expanded: $showCoverage)
                     } else {
                         Card {
@@ -160,11 +174,10 @@ private struct HeaderView: View {
     /// never shown (checked against the 1 s timeline as well as by the model).
     private func headerSummary(now: Date) -> some View {
         let period = model.headerTokenPeriod
-        let summary = model.headerSummary.flatMap { summary -> HeaderTokenSummary? in
-            guard summary.period == period,
-                  period.isCurrent(periodStart: summary.periodStart, now: now, calendar: model.headerCalendar) else { return nil }
-            return summary
-        }
+        // Same currentness filter as the Agents tab's usage views.
+        let summary = model.displayedAccounting(now: now)
+            .flatMap { $0.projection(period.tokenPeriod) }
+            .map { HeaderTokenSummary($0, period: period) }
         let details = headerSummaryDetails(summary, period: period)
         return Button {
             model.toggleHeaderTokenPeriod()

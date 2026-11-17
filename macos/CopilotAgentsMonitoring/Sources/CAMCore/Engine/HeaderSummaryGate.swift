@@ -126,7 +126,11 @@ public struct HeaderSummaryGate: Sendable, Equatable {
     }
 
     /// Update-driven refresh request (collection pass, wake, refetch).
-    public mutating func refreshRequested(now: Date) -> RefreshDecision {
+    /// `interval` overrides `refreshInterval` for this decision (the app
+    /// spaces shared accounting refreshes more tightly while the Tokens tab
+    /// is visible).
+    public mutating func refreshRequested(now: Date, interval: TimeInterval? = nil) -> RefreshDecision {
+        let spacing = interval ?? refreshInterval
         if inFlight {
             pending = true
             return .queued
@@ -139,10 +143,10 @@ public struct HeaderSummaryGate: Sendable, Equatable {
             // A negative elapsed time (clock moved backward) counts as ready:
             // waiting for the clock to catch up could stall for hours.
             let elapsed = now.timeIntervalSince(last)
-            if elapsed >= 0, elapsed < refreshInterval {
+            if elapsed >= 0, elapsed < spacing {
                 pending = true
                 delayScheduled = true
-                return .scheduleAfter(max(0.1, refreshInterval - elapsed), generation: generation)
+                return .scheduleAfter(max(0.1, spacing - elapsed), generation: generation)
             }
         }
         return .requestNow

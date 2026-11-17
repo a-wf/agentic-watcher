@@ -862,14 +862,47 @@ public final class Collector {
             earliestQuarter: earliest,
             hasAnyData: earliest != nil,
             lane: usageLaneStatus,
-            retentionDays: settings.retentionDays
-        ) { [self] key in
-            if let metadata = metadataTitle(for: key) { return (metadata.title.text, metadata.source) }
-            if case .observed(let excerpt) = details.mainExcerpt(for: key, recordsRead: 1) {
-                return (excerpt.text, .firstMessage)
-            }
+            retentionDays: settings.retentionDays,
+            title: tokenSessionTitle
+        )
+    }
+
+    /// Builds the shared accounting frame (Agents Today/history/per-session
+    /// Today, header and Tokens-tab projections) from **one** read of
+    /// usage-record rows covering the union of the requested windows (all
+    /// retained rows only when Total is requested). Must be called on the
+    /// collector's serial queue (see `CollectorService.requestAccountingFrame`).
+    ///
+    /// - Returns: `nil` when stored aggregates could not be read (shown as
+    ///   unavailable, never as an empty successful result).
+    public func accountingFrame(
+        periods: Set<TokenPeriod>, selected: TokenPeriod?, now: Date = Date(),
+        calendar: Calendar = .autoupdatingCurrent, pricing: ModelPricingSnapshot = .bundled
+    ) -> AccountingFrame? {
+        let wanted = periods.union(selected.map { [$0] } ?? [])
+        let window = TokenUsageBuilder.frameWindow(periods: wanted, calendar: calendar, now: now)
+        do {
+            let earliest = try store.earliestRecordQuarter()
+            let rows = try store.recordUsage(sinceQuarter: window.rowsSinceQuarter)
+            let tools = try store.recordTools(sinceQuarter: window.toolsSinceQuarter)
+            let quotas = try store.latestQuotas()
+            return TokenUsageBuilder.accountingFrame(
+                periods: wanted, selected: selected, calendar: calendar, now: now, pricing: pricing,
+                rows: rows, tools: tools, quotas: quotas, earliestQuarter: earliest, hasAnyData: earliest != nil,
+                lane: usageLaneStatus, retentionDays: settings.retentionDays, title: tokenSessionTitle
+            )
+        } catch {
             return nil
         }
+    }
+
+    /// Memory-only display title for a usage-record session row.
+    private func tokenSessionTitle(_ key: String) -> (text: String, source: SessionTitleSource)? {
+        if let metadata = metadataTitle(for: key) { return (metadata.title.text, metadata.source) }
+        if case .observed(let excerpt) = details.mainExcerpt(for: key, recordsRead: 1) {
+            return (excerpt.text, .firstMessage)
+        }
+        return nil
     }
 
     // MARK: - One file

@@ -97,6 +97,32 @@ final class HeaderSummaryGateTests: XCTestCase {
         XCTAssertEqual(gate.refreshRequested(now: now.addingTimeInterval(20)), .requestNow)
     }
 
+    func testSharedAccountingUsesVisibleTabSpacingAndPreservesPendingPublication() {
+        var gate = HeaderSummaryGate(period: .day)
+        let first = gate.begin(now: now)
+        for offset in [0.1, 0.2, 0.3] {
+            XCTAssertEqual(gate.refreshRequested(now: now.addingTimeInterval(offset), interval: 2), .queued)
+        }
+        XCTAssertEqual(gate.complete(
+            first, responsePeriod: .day, responsePeriodStart: calendar.startOfDay(for: now),
+            now: now.addingTimeInterval(1), calendar: calendar
+        ), .accepted(refetch: true), "Pending collector updates must not starve publication")
+        var hidden = gate
+        XCTAssertEqual(hidden.refreshRequested(now: now.addingTimeInterval(1), interval: 10),
+                       .scheduleAfter(9, generation: first.generation))
+        XCTAssertEqual(gate.refreshRequested(now: now.addingTimeInterval(1), interval: 2),
+                       .scheduleAfter(1, generation: first.generation))
+        XCTAssertEqual(gate.refreshRequested(now: now.addingTimeInterval(1.5), interval: 2), .alreadyScheduled)
+        XCTAssertTrue(gate.delayedRefreshFired(generation: first.generation))
+        XCTAssertEqual(gate.refreshRequested(now: now.addingTimeInterval(2), interval: 2), .requestNow)
+        let second = gate.begin(now: now.addingTimeInterval(2))
+        XCTAssertEqual(second.serial, first.serial + 1)
+        XCTAssertEqual(gate.complete(
+            second, responsePeriod: .day, responsePeriodStart: calendar.startOfDay(for: now),
+            now: now.addingTimeInterval(2), calendar: calendar
+        ), .accepted(refetch: false))
+    }
+
     func testResetSamePeriodStartsImmediatelyAndInvalidatesPreviouslyScheduledWork() {
         var gate = HeaderSummaryGate(period: .month)
         let old = gate.begin(now: now)

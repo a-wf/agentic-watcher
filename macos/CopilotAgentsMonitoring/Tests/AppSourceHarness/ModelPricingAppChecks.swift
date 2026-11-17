@@ -1,18 +1,32 @@
 import Foundation
 @testable import CAMCore
 
+enum AccountingProbeClock {
+    private static let lock = NSLock()
+    private static var value: Date?
+    static var override: Date? {
+        get { lock.lock(); defer { lock.unlock() }; return value }
+        set { lock.lock(); value = newValue; lock.unlock() }
+    }
+    static func current() -> Date { override ?? Date() }
+}
+
 @MainActor
 final class PricingRecordingService {
     struct Request {
-        let period: TokenPeriod
+        let periods: Set<TokenPeriod>
+        let selected: TokenPeriod?
+        let calendar: Calendar
         let pricing: ModelPricingSnapshot
-        let completion: @Sendable (TokenUsageSnapshot?) -> Void
+        let completion: @Sendable (AccountingFrame?) -> Void
     }
     var requests: [Request] = []
     var resets = 0
-    func requestTokenUsage(period: TokenPeriod, pricing: ModelPricingSnapshot,
-                           completion: @escaping @Sendable (TokenUsageSnapshot?) -> Void) {
-        requests.append(Request(period: period, pricing: pricing, completion: completion))
+    func requestAccountingFrame(periods: Set<TokenPeriod>, selected: TokenPeriod?, calendar: Calendar,
+                                pricing: ModelPricingSnapshot,
+                                completion: @escaping @Sendable (AccountingFrame?) -> Void) {
+        requests.append(Request(periods: periods, selected: selected, calendar: calendar,
+                                pricing: pricing, completion: completion))
     }
     func resetHistory() { resets += 1 }
 }
@@ -55,17 +69,22 @@ enum ModelPricingAppChecks {
         let refreshed = ModelPricingSnapshot(revision: 1, source: .modelsDev, fetchedAt: now,
                                              coverage: ModelsDevCatalog.Coverage(), entries: [:])
         func usage(_ request: PricingRecordingService.Request, pricing: ModelPricingSnapshot? = nil,
-                   tokens: Int64 = 10) -> TokenUsageSnapshot {
+                   tokens: Int64 = 10, at date: Date? = nil, calendar: Calendar? = nil,
+                   lane: TokenLaneStatus = TokenLaneStatus(), partial: Bool = false) -> AccountingFrame {
+            let date = date ?? AccountingProbeClock.current()
             var counts = TokenCounts()
-            counts.calls = 1
+            counts.calls = tokens == 0 ? 0 : 1
             counts.input = TokenStat(sum: tokens, known: 1)
-            counts.output = TokenStat(sum: 0, known: 1)
-            return TokenUsageBuilder(calendar: app.headerCalendar, now: now,
-                                     period: request.period, pricing: pricing ?? request.pricing).build(
-                rows: [StoredRecordUsage(quarter: QuarterBucket.of(now), sessionKey: "fixture",
-                                         provider: "", model: "", counts: counts, latestAt: now)],
-                tools: [], quotas: [], earliestQuarter: QuarterBucket.of(now),
-                hasAnyData: true, lane: TokenLaneStatus(), retentionDays: 180, title: { _ in nil }
+            counts.output = TokenStat(sum: 0, known: partial ? 0 : 1)
+            return TokenUsageBuilder.accountingFrame(
+                periods: request.periods, selected: request.selected,
+                calendar: calendar ?? request.calendar, now: date, pricing: pricing ?? request.pricing,
+                rows: tokens == 0 ? [] : [
+                    StoredRecordUsage(quarter: QuarterBucket.of(date), sessionKey: "fixture",
+                                      provider: "", model: "", counts: counts, latestAt: date)
+                ],
+                tools: [], quotas: [], earliestQuarter: tokens == 0 ? nil : QuarterBucket.of(date),
+                hasAnyData: tokens != 0, lane: lane, retentionDays: 180, title: { _ in nil }
             )
         }
         func settle() async { try? await Task.sleep(nanoseconds: 20_000_000) }
@@ -74,42 +93,293 @@ enum ModelPricingAppChecks {
             while !condition(), Date() < deadline { await settle() }
             assert(condition(), "Timed out waiting for fixture callback")
         }
+        if CommandLine.arguments.contains("--missing-total-read") {
+            AccountingProbeClock.override = now
+            app.checkedHeaderRequest()
+            let initial = transport.requests.last!
+            initial.completion(usage(initial, tokens: 10))
+            await settle()
+            let kept = app.accounting!
+            let keptHeader = app.headerSummary
+            assert(kept.projection(.total) == nil, "This must start without an already-published Total")
+            assert(kept.projection(.day) != nil && kept.projection(.month) != nil)
+            app.tokenPeriod = .total
+            assert(transport.requests.count == 2 && transport.requests.last!.selected == .total)
+            assert(app.tokenPeriodUnavailable == nil, "The first Total read is loading, not failed")
+            transport.requests.last!.completion(nil)
+            await settle()
+            assert(app.tokenPeriodUnavailable == .total,
+                   "A failed missing-period read must stop being indistinguishable from loading")
+            assert(!app.accountingUnavailable && !app.headerSummaryUnavailable,
+                   "A failed Total read must not make compatible Day/Month accounting globally unavailable")
+            assert(app.headerSummary == keptHeader)
+            let agents = app.displayedAccounting(now: AccountingProbeClock.current())!
+            assert(agents.generatedAt == kept.generatedAt && agents.today.totals == kept.today.totals)
+            assert(agents.today.cost == kept.today.cost && agents.history.last?.counts == kept.history.last?.counts)
+            assert(agents.today.models.map(\.model) == kept.today.models.map(\.model))
+            assert(app.todayUsage(forSession: "fixture", now: AccountingProbeClock.current())?.counts
+                   == kept.todaySessions["fixture"]?.counts)
+            assert(app.tokenUsage?.period == .day && app.tokenPeriod == .total,
+                   "The kept projection is a different period; Tokens must select its period-error branch")
+
+            app.checkedRestart()
+            assert(app.tokenPeriodUnavailable == nil && app.headerSummary == keptHeader,
+                   "Restart must return the failed selection to loading without clearing the compatible frame")
+            transport.requests.last!.completion(nil)
+            await settle()
+            assert(app.tokenPeriodUnavailable == .total)
+            // An ordinary update does not restart the generation or clear
+            // the error first: the successful response itself must clear it.
+            AccountingProbeClock.override = now.addingTimeInterval(3)
+            app.checkedHeaderRequest()
+            assert(transport.requests.count == 4 && app.tokenPeriodUnavailable == .total)
+            let recovered = transport.requests.last!
+            recovered.completion(usage(recovered, tokens: 20))
+            await settle()
+            assert(app.tokenPeriodUnavailable == nil && app.tokenUsage?.period == .total)
+            assert(app.tokenUsage?.totals.displayedTokens == 20 && app.headerSummary?.tokens == 20)
+            assert(app.displayedAccounting(now: AccountingProbeClock.current())?.today.totals.displayedTokens == 20)
+            assert(!app.accountingUnavailable && !app.headerSummaryUnavailable)
+            print("PASS accounting selected-period failure: fresh missing Total, retained Day/Month, explicit unavailable, restart loading, successful recovery")
+            return
+        }
+        if CommandLine.arguments.contains("--manual-refresh-accounting") {
+            AccountingProbeClock.override = now
+            app.panelTab = .agents // Exercise the normal 10-second spacing.
+            app.checkedHeaderRequest()
+            let initial = transport.requests.last!
+            initial.completion(usage(initial, tokens: 10))
+            await settle()
+            let keptHeader = app.headerSummary
+            let kept = app.accounting!
+            app.checkedRestart()
+            let oldInFlight = transport.requests.last!
+            assert(transport.requests.count == 2)
+            AccountingProbeClock.override = now.addingTimeInterval(0.1)
+            app.requestAccountingAfterManualRefresh()
+            assert(transport.requests.count == 3,
+                   "Completed manual refresh must re-query immediately inside 10 seconds, even with an older read in flight")
+            assert(app.headerSummary == keptHeader && app.accounting?.generatedAt == kept.generatedAt,
+                   "Immediate re-query must preserve the compatible frame")
+            let manual = transport.requests.last!
+            oldInFlight.completion(usage(oldInFlight, tokens: 999))
+            initial.completion(nil)
+            await settle()
+            assert(app.headerSummary == keptHeader && transport.requests.count == 3)
+            assert(!app.accountingUnavailable && app.tokenPeriodUnavailable == nil,
+                   "Superseded callbacks may neither replace nor mark the retained frame unavailable")
+            manual.completion(usage(manual, tokens: 20))
+            await settle()
+            assert(app.headerSummary?.tokens == 20 && app.tokenUsage?.totals.displayedTokens == 20)
+            assert(app.displayedAccounting(now: AccountingProbeClock.current())?.today.totals.displayedTokens == 20)
+            oldInFlight.completion(usage(oldInFlight, tokens: 888))
+            await settle()
+            assert(app.headerSummary?.tokens == 20, "A late old callback cannot overwrite manual-refresh accounting")
+            let beforeTicks = transport.requests.count
+            for offset in 0..<60 {
+                let tick = AccountingProbeClock.current().addingTimeInterval(Double(offset))
+                _ = app.displayedAccounting(now: tick)
+                _ = app.checkedDisplayedHeader(now: tick)
+                _ = app.todayUsage(forSession: "fixture", now: tick)
+                _ = app.tokenUsage
+            }
+            await settle()
+            assert(transport.requests.count == beforeTicks, "Current display ticks must not turn into manual re-queries")
+
+            let tomorrow = app.headerCalendar.date(byAdding: .day, value: 1, to: now)!
+            AccountingProbeClock.override = tomorrow
+            app.requestAccountingAfterManualRefresh()
+            assert(transport.requests.count == beforeTicks + 1 && app.accounting == nil,
+                   "Manual refresh across a boundary must clear the incompatible frame and request immediately")
+            manual.completion(usage(manual, tokens: 777))
+            await settle()
+            assert(app.accounting == nil, "A pre-boundary manual-refresh callback cannot resurrect accounting")
+            let current = transport.requests.last!
+            current.completion(usage(current, tokens: 30))
+            await settle()
+            assert(app.tokenUsage?.totals.displayedTokens == 30)
+            app.service = nil
+            let stoppedCount = transport.requests.count
+            app.requestAccountingAfterManualRefresh()
+            assert(transport.requests.count == stoppedCount && app.tokenUsage?.totals.displayedTokens == 30,
+                   "Without a service the helper must neither query nor discard compatible accounting")
+            print("PASS accounting manual refresh: immediate 10s-spacing bypass, retained frame, superseded callbacks, no per-tick queries, rollover, absent service")
+            return
+        }
+        if CommandLine.arguments.contains("--midnight") {
+            var failures: [String] = []
+            func check(_ condition: Bool, _ message: String) {
+                if !condition {
+                    failures.append(message)
+                    print("FAIL accounting midnight coherence: \(message)")
+                }
+            }
+            let start = app.headerCalendar.startOfDay(for: Date())
+            let beforeMidnight = app.headerCalendar.date(byAdding: .day, value: 1, to: start)!
+                .addingTimeInterval(-3_600)
+            let nextDay = app.headerCalendar.date(byAdding: .day, value: 1, to: start)!
+            AccountingProbeClock.override = beforeMidnight
+            // Build all three periods so checking any primary Tokens
+            // projection cannot itself trigger a missing-period restart.
+            app.tokenPeriod = .total
+            let request = transport.requests.last!
+            request.completion(usage(request, tokens: 55))
+            await settle()
+            assert(app.displayedAccounting(now: beforeMidnight)?.today.totals.displayedTokens == 55)
+            assert(app.todayUsage(forSession: "fixture", now: beforeMidnight)?.counts.displayedTokens == 55)
+            let beforeTicks = transport.requests.count
+            for offset in 0..<60 {
+                let tick = beforeMidnight.addingTimeInterval(Double(offset))
+                _ = app.displayedAccounting(now: tick)
+                _ = app.todayUsage(forSession: "fixture", now: tick)
+                _ = app.checkedDisplayedHeader(now: tick)
+                _ = app.tokenUsage
+            }
+            await settle()
+            check(transport.requests.count == beforeTicks, "Same-day display ticks issued an accounting query")
+            app.checkedRestart()
+            let preRollover = transport.requests.last!
+            let beforeRollover = transport.requests.count
+            AccountingProbeClock.override = nextDay
+
+            // Raw storage may remain until the queued main-actor rollover.
+            // Validate actual display projections rather than requiring
+            // synchronous mutation of that implementation detail.
+            for _ in 0..<20 {
+                check(app.displayedAccounting(now: nextDay) == nil,
+                      "Agents Today/history still exposes the previous day's frame")
+                check(app.todayUsage(forSession: "fixture", now: nextDay) == nil,
+                      "Session Today still exposes yesterday's usage")
+                check(app.checkedDisplayedHeader(now: nextDay) == nil,
+                      "Header still exposes yesterday's frame")
+            }
+            for period in TokenPeriod.allCases {
+                app.tokenPeriod = period
+                check(app.tokenUsage == nil,
+                      "Tokens \(period.rawValue) still exposes 55 previous-day tokens while header/Agents hide the frame")
+            }
+            check(transport.requests.count == beforeRollover,
+                  "Display reads synchronously issued a query during a view update")
+            await until { transport.requests.count == beforeRollover + 1 }
+            check(app.accounting == nil && app.tokenUsage == nil,
+                  "Queued rollover failed to clear every page")
+            // Even a current-day payload cannot resurrect a superseded
+            // ticket; the old-day payload is discarded as well.
+            request.completion(usage(request, tokens: 999))
+            preRollover.completion(usage(preRollover, tokens: 888, at: beforeMidnight))
+            await settle()
+            check(app.accounting == nil && transport.requests.count == beforeRollover + 1,
+                  "Pre-rollover callbacks published or disturbed the new request")
+            let current = transport.requests.last!
+            current.completion(usage(current, tokens: 66))
+            await settle()
+            check(app.displayedAccounting(now: nextDay)?.today.totals.displayedTokens == 66,
+                  "A valid next-day frame failed to resolve Agents Today")
+            check(app.displayedAccounting(now: nextDay)?.history.last?.counts.displayedTokens == 66,
+                  "A valid next-day frame failed to resolve history")
+            check(app.todayUsage(forSession: "fixture", now: nextDay)?.counts.displayedTokens == 66,
+                  "A valid next-day frame failed to resolve Session Today")
+            check(app.checkedDisplayedHeader(now: nextDay)?.tokens == 66,
+                  "A valid next-day frame failed to resolve the header")
+            for period in TokenPeriod.allCases {
+                app.tokenPeriod = period
+                check(app.tokenUsage?.totals.displayedTokens == 66,
+                      "A valid next-day frame failed to resolve Tokens \(period.rawValue)")
+            }
+            print("CHECKED accounting midnight: Agents/header/session filters, queued rollover, stale callbacks, next-day resolution")
+
+            // Exercise the actual midnight task without any display tick,
+            // collection or day-change notification to initiate rollover.
+            let timerTransport = PricingRecordingService()
+            let timerApp = PricingAppProbe(timerTransport, pricingService: pricingService)
+            AccountingProbeClock.override = nextDay.addingTimeInterval(-0.05)
+            timerApp.checkedHeaderRequest()
+            let timerRequest = timerTransport.requests.last!
+            timerRequest.completion(usage(timerRequest, tokens: 77))
+            await settle()
+            assert(timerApp.accounting?.today.totals.displayedTokens == 77)
+            AccountingProbeClock.override = nextDay
+            await until { timerTransport.requests.count == 2 }
+            check(timerApp.accounting == nil && timerApp.tokenUsage == nil,
+                  "Midnight timer failed to clear accounting without a display/collector update")
+            timerRequest.completion(usage(timerRequest, tokens: 777))
+            await settle()
+            check(timerApp.accounting == nil, "Pre-timer callback resurrected old accounting")
+            let postTimer = timerTransport.requests.last!
+            postTimer.completion(usage(postTimer, tokens: 88))
+            await settle()
+            check(timerApp.tokenUsage?.totals.displayedTokens == 88,
+                  "Post-timer frame failed to publish")
+            let afterTimer = timerTransport.requests.count
+            for _ in 0..<20 { _ = timerApp.displayedAccounting(now: nextDay) }
+            await settle()
+            check(timerTransport.requests.count == afterTimer, "Current frame ticks caused repeated queries")
+            print("CHECKED accounting midnight: timer-only rollover, callback invalidation and resolution; no per-tick queries")
+
+            // Same display contract when an accepted frame's zone becomes
+            // incompatible. Inject the old-zone frame instead of changing
+            // the machine's actual system time-zone preference.
+            var oldZone = timerApp.headerCalendar
+            oldZone.timeZone = TimeZone(
+                secondsFromGMT: timerApp.headerCalendar.timeZone.secondsFromGMT() == 0 ? 3_600 : 0
+            )!
+            timerApp.accounting = usage(postTimer, tokens: 88, calendar: oldZone)
+            let beforeZone = timerTransport.requests.count
+            check(timerApp.displayedAccounting(now: nextDay) == nil,
+                  "Agents Today/history displays a frame from another time zone")
+            check(timerApp.todayUsage(forSession: "fixture", now: nextDay) == nil,
+                  "Session Today displays a frame from another time zone")
+            check(timerApp.checkedDisplayedHeader(now: nextDay) == nil,
+                  "Header displays a frame from another time zone")
+            check(timerApp.tokenUsage == nil,
+                  "Tokens still displays 88 old-zone tokens while header/Agents hide the frame")
+            await until { timerTransport.requests.count == beforeZone + 1 }
+            check(timerApp.accounting == nil, "Time-zone rollover failed to clear all pages")
+            let afterZone = timerTransport.requests.last!
+            afterZone.completion(usage(afterZone, tokens: 99))
+            await settle()
+            check(timerApp.tokenUsage?.totals.displayedTokens == 99,
+                  "Current-zone response failed to publish")
+            print("CHECKED accounting midnight: time-zone display invalidation and resolution")
+            if !failures.isEmpty { exit(1) }
+            return
+        }
         assert(AppPricingHTTPStub.count == 0)
         app.checkedHeaderRequest()
-        app.requestTokenUsage()
-        assert(transport.requests.count == 2)
-        let oldHeader = transport.requests[0]
-        let oldTokens = transport.requests[1]
-        oldHeader.completion(usage(oldHeader))
-        oldTokens.completion(usage(oldTokens))
+        assert(transport.requests.count == 1, "Header and Tokens must share one batch")
+        let old = transport.requests[0]
+        old.completion(usage(old))
         await settle()
         assert(app.headerSummary?.tokens == 10)
         assert(app.tokenUsage?.pricingRevision == 0)
 
         app.checkedActivate(refreshed)
         assert(app.headerSummary == nil)
-        assert(transport.requests.count == 4, "Visible tab and header re-query immediately")
-        let newHeader = transport.requests[2]
-        let newTokens = transport.requests[3]
-        assert(newHeader.pricing.revision == 1 && newTokens.pricing.revision == 1)
-        oldHeader.completion(usage(oldHeader, tokens: 999))
-        oldTokens.completion(usage(oldTokens, tokens: 999))
+        assert(app.tokenUsage == nil, "No page may retain old-priced accounting")
+        assert(transport.requests.count == 2, "All visible accounting re-queries in one immediate batch")
+        let new = transport.requests[1]
+        assert(new.pricing.revision == 1)
+        old.completion(usage(old, tokens: 999))
         await settle()
         assert(app.headerSummary == nil, "Old-generation header response must not reappear")
         assert(app.tokenUsage?.totals.input.sum != 999, "Superseded token ticket must not apply")
         // Even a current ticket is unusable if its pricing revision is old.
-        newHeader.completion(usage(newHeader, pricing: .bundled, tokens: 888))
-        newTokens.completion(usage(newTokens, pricing: .bundled, tokens: 888))
+        new.completion(usage(new, pricing: .bundled, tokens: 888))
         await settle()
         assert(app.headerSummary == nil && !app.headerSummaryUnavailable)
-        assert(app.tokenUsage?.pricingRevision == 0 && app.tokenUsage?.totals.input.sum == 10,
-               "Wrong-priced response must leave the prior display untouched, not apply its 888 tokens")
-        app.requestTokenUsage()
+        assert(app.tokenUsage == nil,
+               "Wrong-priced response must not restore either old or newly returned wrong-priced data")
+        app.checkedRestart()
         let accepted = transport.requests.last!
         accepted.completion(usage(accepted, tokens: 20))
         await settle()
         assert(app.tokenUsage?.pricingRevision == 1 && app.headerSummary?.tokens == 20,
                "Current Tokens response also supplies the matching header")
+        old.completion(usage(old, tokens: 999))
+        new.completion(usage(new, tokens: 888))
+        await settle()
+        assert(app.headerSummary?.tokens == 20 && app.tokenUsage?.totals.input.sum == 20,
+               "Reversed callbacks must not replace the accepted newer generation")
 
         app.panelTab = .agents
         let beforeHidden = transport.requests.count
@@ -120,6 +390,7 @@ enum ModelPricingAppChecks {
         assert(transport.requests.count == beforeHidden + 1, "Hidden tab still refreshes header only")
         let hidden = transport.requests.last!
         assert(hidden.pricing.revision == 2)
+        assert(hidden.selected == nil && hidden.periods == [.day, .month])
         hidden.completion(usage(hidden, tokens: 30))
         await settle()
         assert(app.headerSummary?.tokens == 30)
@@ -128,7 +399,6 @@ enum ModelPricingAppChecks {
                "Older activation must do nothing")
 
         app.panelTab = .tokens
-        app.requestTokenUsage()
         let preReset = transport.requests.last!
         app.resetHistory()
         assert(transport.resets == 1 && app.headerSummary == nil && app.tokenUsage == nil)
@@ -137,9 +407,134 @@ enum ModelPricingAppChecks {
         hidden.completion(usage(hidden, tokens: 777))
         await settle()
         assert(app.headerSummary == nil && app.tokenUsage == nil, "Pre-reset callbacks must be discarded")
-        for request in transport.requests.suffix(2) { request.completion(usage(request, tokens: 40)) }
+        transport.requests.last!.completion(usage(transport.requests.last!, tokens: 40))
         await settle()
         assert(app.headerSummary?.tokens == 40 && app.tokenUsage?.totals.input.sum == 40)
+
+        let beforeSelection = transport.requests.count
+        app.tokenPeriod = .month
+        app.toggleHeaderTokenPeriod()
+        assert(app.tokenUsage?.period == .month && app.headerSummary?.period == .month)
+        assert(app.headerSummary?.cost == app.tokenUsage?.cost)
+        assert(transport.requests.count == beforeSelection, "Covered period changes must not query")
+        app.tokenPeriod = .total
+        assert(transport.requests.count == beforeSelection + 1, "Missing Total bypasses refresh spacing")
+        assert(app.accounting != nil, "Compatible frame stays visible while Total loads")
+        let total = transport.requests.last!
+        assert(total.selected == .total)
+        app.tokenPeriod = .day
+        total.completion(usage(total, tokens: 40))
+        await settle()
+        app.tokenPeriod = .total
+        assert(transport.requests.count == beforeSelection + 1, "Already-built Total only re-projects")
+        assert(app.tokenUsage?.period == .total)
+        app.panelTab = .agents
+        app.panelTab = .tokens
+        assert(transport.requests.count == beforeSelection + 2, "Showing Tokens starts one immediate request")
+        transport.requests.last!.completion(nil)
+        await settle()
+        assert(app.accounting != nil && app.headerSummary?.tokens == 40 && !app.headerSummaryUnavailable,
+               "An unavailable read retains the last compatible frame on every page")
+
+        // A collector update arriving during a read must not starve that
+        // response; it publishes first, followed by one spaced batch.
+        let coalescedTransport = PricingRecordingService()
+        let coalesced = PricingAppProbe(coalescedTransport, pricingService: pricingService)
+        coalesced.checkedHeaderRequest()
+        for _ in 0..<20 { coalesced.checkedHeaderRequest() }
+        assert(coalescedTransport.requests.count == 1)
+        let first = coalescedTransport.requests[0]
+        first.completion(usage(first, tokens: 123))
+        await settle()
+        assert(coalesced.headerSummary?.tokens == 123 && coalesced.tokenUsage?.totals.input.sum == 123,
+               "An in-flight update must publish even when more collection updates are pending")
+        assert(coalescedTransport.requests.count == 1)
+        await until { coalescedTransport.requests.count == 2 }
+        let followup = coalescedTransport.requests[1]
+        for _ in 0..<20 { coalesced.checkedHeaderRequest() }
+        followup.completion(usage(followup, tokens: 124))
+        await settle()
+        assert(coalesced.headerSummary?.tokens == 124)
+        assert(coalescedTransport.requests.count == 2)
+        coalesced.resetHistory()
+        let afterReset = coalescedTransport.requests.last!
+        afterReset.completion(usage(afterReset, tokens: 0))
+        await settle()
+        assert(coalescedTransport.requests.count == 3 && coalesced.headerSummary?.tokens == 0)
+        print("PASS accounting-app: single batch, covered/missing periods, reversed callbacks, inflight publication and follow-up")
+
+        let unavailableTransport = PricingRecordingService()
+        let unavailable = PricingAppProbe(unavailableTransport, pricingService: pricingService)
+        unavailable.checkedHeaderRequest()
+        unavailableTransport.requests.last!.completion(nil)
+        await settle()
+        assert(unavailable.accounting == nil && unavailable.headerSummaryUnavailable && unavailable.accountingUnavailable)
+        unavailable.checkedRestart()
+        let empty = unavailableTransport.requests.last!
+        empty.completion(usage(empty, tokens: 0))
+        await settle()
+        assert(unavailable.accounting != nil && !unavailable.headerSummaryUnavailable)
+        assert(unavailable.headerSummary?.tokens == 0 && unavailable.tokenUsage?.hasAnyData == false)
+        unavailable.checkedRestart()
+        let partialRequest = unavailableTransport.requests.last!
+        var partialLane = TokenLaneStatus()
+        partialLane.state = .replaying
+        partialLane.pendingBytes = 99
+        partialLane.billingBackfillFiles = 1
+        partialRequest.completion(usage(partialRequest, tokens: 7, lane: partialLane, partial: true))
+        await settle()
+        assert(unavailable.accounting?.lane == partialLane && !unavailable.headerSummaryUnavailable)
+        assert(unavailable.headerSummary?.billingUpdating == true && unavailable.tokenUsage?.totals.isComplete == false)
+        assert(unavailable.todayUsage(forSession: "fixture", now: Date())?.counts.displayedTokens == 7)
+        assert(unavailable.todayUsage(forSession: "Fixture", now: Date()) == nil)
+
+        // Simulate day/time-zone changes at the model's real rollover entry
+        // point. Responses from before either invalidation cannot reappear.
+        let currentDate = Date()
+        let tomorrow = unavailable.headerCalendar.date(byAdding: .day, value: 1, to: currentDate)!
+        assert(unavailable.checkedRollover(now: tomorrow))
+        assert(unavailable.accounting == nil && !unavailable.accountingUnavailable)
+        partialRequest.completion(usage(partialRequest, tokens: 999))
+        await settle()
+        assert(unavailable.accounting == nil)
+        let afterDay = unavailableTransport.requests.last!
+        afterDay.completion(usage(afterDay, tokens: 8))
+        await settle()
+        assert(unavailable.headerSummary?.tokens == 8)
+        var differentZone = unavailable.headerCalendar
+        differentZone.timeZone = TimeZone(secondsFromGMT: unavailable.headerCalendar.timeZone.secondsFromGMT() == 0 ? 3_600 : 0)!
+        unavailable.accounting = usage(afterDay, tokens: 8, calendar: differentZone)
+        assert(unavailable.checkedRollover(now: Date()))
+        assert(unavailable.accounting == nil)
+        afterDay.completion(usage(afterDay, tokens: 999))
+        await settle()
+        assert(unavailable.accounting == nil)
+        let afterZone = unavailableTransport.requests.last!
+        afterZone.completion(usage(afterZone, tokens: 9))
+        await settle()
+        assert(unavailable.headerSummary?.tokens == 9)
+        // Past-interval callbacks of the *current* ticket are also rejected
+        // and refetched, not published as either empty or unavailable.
+        unavailable.checkedRestart()
+        let staleDay = unavailableTransport.requests.last!
+        let beforeStaleDay = unavailableTransport.requests.count
+        let yesterday = unavailable.headerCalendar.date(byAdding: .day, value: -1, to: Date())!
+        staleDay.completion(usage(staleDay, tokens: 999, at: yesterday))
+        await settle()
+        assert(unavailable.headerSummary?.tokens == 9 && !unavailable.headerSummaryUnavailable)
+        await until { unavailableTransport.requests.count == beforeStaleDay + 1 }
+        let freshDay = unavailableTransport.requests.last!
+        freshDay.completion(usage(freshDay, tokens: 10))
+        await settle()
+        assert(unavailable.headerSummary?.tokens == 10)
+        let beforeTicks = unavailableTransport.requests.count
+        for offset in 0..<60 {
+            _ = unavailable.checkedDisplayedHeader(now: Date().addingTimeInterval(Double(offset)))
+            _ = unavailable.todayUsage(forSession: "fixture", now: Date().addingTimeInterval(Double(offset)))
+        }
+        assert(unavailableTransport.requests.count == beforeTicks, "Display clock ticks must not query")
+        assert(coalescedTransport.requests.count == 3, "Pre-reset delayed follow-up must stay invalid")
+        print("PASS accounting-app: nil vs empty, compatible retention, partial/backfill, day/zone invalidation, no query per tick")
 
         // Exercise the real async manual-refresh and shutdown suppression.
         app.refreshModelPricing()
@@ -159,5 +554,6 @@ enum ModelPricingAppChecks {
         assert(app.pricingRefreshError == nil && app.pricing.revision == 2,
                "Late cancellation completion must publish neither error nor prices")
         print("PASS pricing-app: visible/hidden requery, revision gates, reset, manual failure, shutdown")
+
     }
 }

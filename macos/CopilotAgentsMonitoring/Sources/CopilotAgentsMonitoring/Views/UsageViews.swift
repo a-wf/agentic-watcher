@@ -1,8 +1,11 @@
 import CAMCore
 import SwiftUI
 
-/// Today's usage, one block per basis. Bases are never summed together.
-struct TodayCard: View {
+/// Diagnostics: today's usage from the other (non-usage-record) sources,
+/// one block per basis. Bases are never summed together and never added to
+/// the shared usage-record accounting (`TodayUsageCard`). Shown inside
+/// `UsageDiagnosticsCard`.
+struct LegacyBasesDiagnostics: View {
     let snapshot: MonitorSnapshot
 
     private var measured: [UsageLine] { snapshot.todayPerCall.filter { $0.basis == .otelChatSpan } }
@@ -12,54 +15,53 @@ struct TodayCard: View {
     }
 
     var body: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    SectionTitle(text: "Today")
-                    CoverageBadge(level: snapshot.overallCoverage)
-                }
-                HStack(alignment: .top, spacing: 10) {
-                    BasisBlock(
-                        title: "Measured",
-                        subtitle: "chat spans",
-                        tint: Theme.measured,
-                        totals: merged(measured),
-                        emptyText: otelRootAvailable ? "No measured usage today" : "Telemetry root not present · unavailable"
-                    )
-                    .help("Measured basis: OpenTelemetry chat span source; never added to source-reported bases.")
-                    BasisBlock(
-                        title: "Event log",
-                        subtitle: "per-call records",
-                        tint: Theme.reported,
-                        totals: merged(eventCalls),
-                        emptyText: "No per-call usage records today"
-                    )
-                }
-                HStack(spacing: 6) {
-                    Image(systemName: "person.2.wave.2").foregroundStyle(Theme.reported)
-                    Text("Sub-agent self-reports today:")
-                        .foregroundStyle(Theme.textSecondary)
-                    Text(verbatim: snapshot.todaySubagentSelfReported.isUnknown
-                         ? "none reported"
-                         : "\(Format.tokens(snapshot.todaySubagentSelfReported.sum)) tokens · \(Format.counted(snapshot.todaySubagentSelfReported.known, "agent run"))")
-                        .monospacedDigit()
-                }
-                .font(.system(size: 11, design: .rounded))
-                .accessibilityElement(children: .combine)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                SectionTitle(text: "Today · diagnostic sources")
+                CoverageBadge(level: snapshot.overallCoverage)
+            }
+            HStack(alignment: .top, spacing: 10) {
+                BasisBlock(
+                    title: "Measured",
+                    subtitle: "chat spans",
+                    tint: Theme.measured,
+                    totals: merged(measured),
+                    emptyText: otelRootAvailable ? "No measured usage today" : "Telemetry root not present · unavailable"
+                )
+                .help("Measured basis: OpenTelemetry chat span source; never added to source-reported bases.")
+                BasisBlock(
+                    title: "Event log",
+                    subtitle: "assistant.usage",
+                    tint: Theme.reported,
+                    totals: merged(eventCalls),
+                    emptyText: "No assistant.usage events today"
+                )
+                .help("Event-log basis: assistant.usage events; diagnostic only, not the usage-record accounting.")
+            }
+            HStack(spacing: 6) {
+                Image(systemName: "person.2.wave.2").foregroundStyle(Theme.reported)
+                Text("Sub-agent self-reports today:")
+                    .foregroundStyle(Theme.textSecondary)
+                Text(verbatim: snapshot.todaySubagentSelfReported.isUnknown
+                     ? "none reported"
+                     : "\(Format.tokens(snapshot.todaySubagentSelfReported.sum)) tokens · \(Format.counted(snapshot.todaySubagentSelfReported.known, "agent run"))")
+                    .monospacedDigit()
+            }
+            .font(.system(size: 11, design: .rounded))
+            .accessibilityElement(children: .combine)
 
-                let models = (measured + eventCalls).filter { $0.model != nil || $0.totals.facts > 0 }
-                if !models.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(models) { line in
-                            ModelUsageRow(line: line)
-                        }
+            let models = (measured + eventCalls).filter { $0.model != nil || $0.totals.facts > 0 }
+            if !models.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(models) { line in
+                        ModelUsageRow(line: line)
                     }
                 }
-                Text("Totals per basis are shown separately and never added together. “—” means not reported; * means only some records reported the field. Cache and reasoning are shown as reported, not added to input/output.")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(Theme.textTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
+            Text("Diagnostic totals per basis are shown separately, never added together or to the usage-record totals. “—” means not reported; * means only some records reported the field. Cache and reasoning are shown as reported, not added to input/output.")
+                .font(.system(size: 9.5))
+                .foregroundStyle(Theme.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -166,7 +168,8 @@ struct CoverageBadge: View {
     }
 }
 
-/// 14-day measured usage (OTel input + output where reported).
+/// Diagnostics: 14-day measured usage (OTel input + output where reported).
+/// Not the usage-record history (`AccountingHistoryStrip`).
 struct HistoryStrip: View {
     let days: [DailyUsage]
     @State private var selectedDay: Date?
@@ -176,9 +179,9 @@ struct HistoryStrip: View {
         let values = days.map { HistoryDayPresentation(totals: $0.measured).knownValue }
         let peak = max(values.max() ?? 0, 1)
         let anyMeasured = days.contains { $0.measured.facts > 0 }
-        Card {
+        Group {
             VStack(alignment: .leading, spacing: 8) {
-                SectionTitle(text: "Measured · last 14 days", trailing: anyMeasured ? "in + out, local days" : nil)
+                SectionTitle(text: "OTel measured · last 14 days (diagnostic)", trailing: anyMeasured ? "in + out, local days" : nil)
                 if anyMeasured {
                     HStack(alignment: .bottom, spacing: 4) {
                         ForEach(Array(days.enumerated()), id: \.element.id) { index, day in
@@ -229,7 +232,7 @@ struct HistoryStrip: View {
                             .accessibilityAddTraits(.updatesFrequently)
                     }
                 } else {
-                    Text("No measured usage recorded in this window. Event-log usage is shown per session.")
+                    Text("No OpenTelemetry measured usage recorded in this window.")
                         .font(.system(size: 11, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -246,15 +249,15 @@ struct HistoryStrip: View {
     }
 }
 
-/// Measured usage that cannot be placed under a listed session.
+/// Diagnostics: measured usage that cannot be placed under a listed session.
 struct UnmatchedUsageCard: View {
     let lines: [UsageLine]
     @State private var expanded = false
 
     var body: some View {
-        Card {
+        Group {
             VStack(alignment: .leading, spacing: 6) {
-                Text("These measured calls have no session ID, or an ID that does not match a listed session. They cannot safely be assigned to a session; totals remain separate.")
+                Text("These OpenTelemetry measured calls (diagnostic) have no session ID, or an ID that does not match a listed session. They cannot safely be assigned to a session; totals remain separate.")
                     .font(.system(size: 9.5))
                     .foregroundStyle(Theme.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -269,7 +272,7 @@ struct UnmatchedUsageCard: View {
                         }
                     }
                 } label: {
-                    Text(verbatim: "Unmatched measured usage · \(Format.counted(lines.count, "group"))")
+                    Text(verbatim: "Unmatched OTel measured usage · \(Format.counted(lines.count, "group"))")
                         .font(.system(size: 11, weight: .medium, design: .rounded))
                         .help("OpenTelemetry chat span source; these groups remain separate from session usage.")
                 }

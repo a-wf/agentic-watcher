@@ -209,6 +209,9 @@ final class UsageLaneCollectorRegressionTests: XCTestCase {
         XCTAssertGreaterThan(snapshot.lane.pendingBytes, 0)
         XCTAssertGreaterThan(snapshot.totals.calls, 0)
         XCTAssertLessThan(snapshot.totals.calls, Int64(count))
+        let partialFrame = try XCTUnwrap(collector.accountingFrame(periods: [.day, .month], selected: .total, now: home.now))
+        XCTAssertEqual(partialFrame.lane, snapshot.lane)
+        XCTAssertEqual(partialFrame.projection(.total)?.totals, snapshot.totals)
         var previousCalls = snapshot.totals.calls
         for step in 1...20 where result.moreWorkPending {
             result = collector.runPass(now: home.now.addingTimeInterval(TimeInterval(step)))
@@ -219,6 +222,9 @@ final class UsageLaneCollectorRegressionTests: XCTestCase {
         XCTAssertFalse(result.moreWorkPending, "Bounded replay must finish, not stall at a partial record")
         XCTAssertEqual(snapshot.lane.state, .caughtUp)
         XCTAssertEqual(snapshot.lane.pendingBytes, 0)
+        let completedFrame = try XCTUnwrap(collector.accountingFrame(periods: [.day, .month], selected: .total, now: home.now))
+        XCTAssertEqual(completedFrame.lane, snapshot.lane)
+        XCTAssertEqual(completedFrame.projection(.total)?.totals, snapshot.totals)
         XCTAssertEqual(snapshot.totals.calls, Int64(count))
         XCTAssertEqual(snapshot.totals.displayedTokens, Int64(count * (count + 1) / 2 + 2 * count))
         XCTAssertEqual(snapshot.toolCalls, Int64(count))

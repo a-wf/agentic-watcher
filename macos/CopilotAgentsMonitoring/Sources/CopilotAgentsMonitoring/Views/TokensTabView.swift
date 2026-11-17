@@ -1,5 +1,6 @@
 import CAMCore
 import Charts
+import Combine
 import SwiftUI
 
 /// Tokens tab: usage-record basis only (`session.usage_record`). Renders
@@ -10,6 +11,11 @@ struct TokensTabView: View {
     // Keep destinations, not copied rows: every render resolves against the
     // latest snapshot, including after a period change or retention expiry.
     @State private var details: [TokenDetailDestination] = []
+    /// Currentness check on the header's 1 s cadence, without re-rendering
+    /// the tab each second: a previous day's/zone's frame queues the shared
+    /// rollover (clear + one request), whose publication re-renders the tab.
+    /// Every render also filters through `model.tokenUsage`. No query per tick.
+    private let currentnessClock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -53,6 +59,9 @@ struct TokensTabView: View {
             Divider().overlay(Theme.stroke)
             TokensBottomBar(model: model, openSettings: openSettings)
         }
+        .onReceive(currentnessClock) { now in
+            _ = model.displayedAccounting(now: now)
+        }
     }
 
     private func usageScrollView(destination: TokenDetailDestination? = nil) -> some View {
@@ -62,26 +71,47 @@ struct TokensTabView: View {
                     // The shown data may belong to the previous period
                     // until the new response arrives: dim it and say so.
                     let stale = usage.period != model.tokenPeriod
-                    if stale {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text(verbatim: "Loading \(TokenFormat.periodTitle(model.tokenPeriod))…")
-                                .font(.system(size: 10.5, design: .rounded))
+                    if stale && model.tokenPeriodUnavailable == model.tokenPeriod {
+                        // The selected period's read failed: say so (never
+                        // zero, never endless loading) and show no other
+                        // period's numbers as if they were this one.
+                        Card {
+                            Label("\(TokenFormat.periodTitle(model.tokenPeriod)) unavailable: stored usage records could not be read. Retrying with the next update.",
+                                  systemImage: "exclamationmark.triangle")
+                                .font(.system(size: 11, design: .rounded))
                                 .foregroundStyle(Theme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        .accessibilityElement(children: .combine)
-                    }
-                    VStack(alignment: .leading, spacing: 12) {
-                        if let destination {
-                            TokensDetailView(usage: usage, destination: destination)
-                        } else {
-                            content(usage)
+                    } else {
+                        if stale {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text(verbatim: "Loading \(TokenFormat.periodTitle(model.tokenPeriod))…")
+                                    .font(.system(size: 10.5, design: .rounded))
+                                    .foregroundStyle(Theme.textSecondary)
+                            }
+                            .accessibilityElement(children: .combine)
                         }
+                        VStack(alignment: .leading, spacing: 12) {
+                            if let destination {
+                                TokensDetailView(usage: usage, destination: destination)
+                            } else {
+                                content(usage)
+                            }
+                        }
+                        .environment(\.openTokenDetail, { details.append($0) })
+                        .opacity(stale ? 0.4 : 1)
+                        .allowsHitTesting(!stale)
+                        .accessibilityHidden(stale)
                     }
-                    .environment(\.openTokenDetail, { details.append($0) })
-                    .opacity(stale ? 0.4 : 1)
-                    .allowsHitTesting(!stale)
-                    .accessibilityHidden(stale)
+                } else if model.accountingUnavailable {
+                    Card {
+                        Label("Token usage unavailable: stored usage records could not be read.",
+                              systemImage: "exclamationmark.triangle")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 } else {
                     Card {
                         HStack(spacing: 8) {
@@ -343,12 +373,14 @@ struct ModelGlyph: View {
     }
 }
 
-/// Lane progress/health; shown only when not simply caught up.
-private struct TokensLaneBanner: View {
+/// Lane progress/health; shown only when not simply caught up. The same
+/// wording is used on the Agents tab (`TokensLaneBanner.message(for:)`), so
+/// both pages describe the shared accounting state identically.
+struct TokensLaneBanner: View {
     let usage: TokenUsageSnapshot
 
     var body: some View {
-        if let message {
+        if let message = Self.message(for: usage.lane) {
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: message.symbol).foregroundStyle(message.tint)
                 Text(verbatim: message.text)
@@ -361,8 +393,7 @@ private struct TokensLaneBanner: View {
         }
     }
 
-    private var message: (text: String, symbol: String, tint: Color)? {
-        let lane = usage.lane
+    static func message(for lane: TokenLaneStatus) -> (text: String, symbol: String, tint: Color)? {
         let billing = lane.isUpdatingBilling
             ? "Updating billing: re-reading \(lane.billingBackfillFiles) session log\(lane.billingBackfillFiles == 1 ? "" : "s") for Copilot billed amounts (\(Format.bytes(lane.billingBackfillPendingBytes)) left); older calls are estimated until then."
             : nil
@@ -411,7 +442,7 @@ private struct TokensEmptyCard: View {
         case .replaying, .notStarted:
             return "Retained session logs are still being read for session.usage_record events."
         default:
-            return "No session.usage_record events were found in session logs modified within the last \(usage.retentionDays) days. This tab uses only that source; other usage bases stay on the Agents tab."
+            return "No session.usage_record events were found in session logs modified within the last \(usage.retentionDays) days. This tab, the header and the Agents tab's Today, history and session usage all use only that source; other usage sources appear only as Agents-tab diagnostics."
         }
     }
 }

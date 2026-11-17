@@ -26,7 +26,9 @@ final class AppModel: ObservableObject {
         didSet {
             guard panelTab != oldValue else { return }
             PresentationPreferences.saveChoice(panelTab, key: PresentationPreferences.panelTabKey)
-            if panelTab == .tokens { requestTokenUsage() }
+            // Shown: fetch a fresh frame (including the selected period) now,
+            // keeping the compatible current frame visible meanwhile.
+            if panelTab == .tokens { restartAccounting(clear: false) }
         }
     }
     @Published var tokensView: TokensView {
@@ -39,40 +41,93 @@ final class AppModel: ObservableObject {
         didSet {
             guard tokenPeriod != oldValue else { return }
             PresentationPreferences.saveChoice(tokenPeriod, key: PresentationPreferences.tokensPeriodKey)
-            requestTokenUsage()
+            // Day and Month are in every frame; only a period the accepted
+            // frame lacks (Total) needs a new one. The old frame stays
+            // visible (dimmed by the tab as another period) until then.
+            if panelTab == .tokens, accounting?.projection(tokenPeriod) == nil { restartAccounting(clear: false) }
         }
     }
-    /// Latest response matching `tokenPeriod`; stale responses are dropped.
-    @Published private(set) var tokenUsage: TokenUsageSnapshot?
 
-    /// Pure serial/period/in-flight/spacing decisions (CAMCore, testable);
-    /// this model only performs the side effects it returns. Update-driven
-    /// refreshes are spaced `TokenRequestGate.defaultRefreshInterval` apart
-    /// so bounded backfill passes are not slowed by repeated queries.
-    private var tokenGate = TokenRequestGate()
+    // MARK: Shared usage-record accounting
 
-    /// Header token summary (tokens + cost) for `headerTokenPeriod`,
-    /// fetched independently of the Tokens tab (and `tokenGate`) with its own
-    /// 10 s spacing (`HeaderSummaryGate`). Accepted Tokens-tab responses for
-    /// the same period and current calendar interval are reused. `nil` while
-    /// loading, after a period change/reset/rollover, or when unavailable.
-    @Published private(set) var headerSummary: HeaderTokenSummary?
-    /// The latest usable-generation header response was missing (service not
-    /// running) and nothing is displayed.
-    @Published private(set) var headerSummaryUnavailable = false
+    /// The one accepted usage-record accounting frame. Agents-tab Today,
+    /// 14-day history and per-session Today usage, the header summary and
+    /// the Tokens tab are all projections of this single immutable value
+    /// (one read, one `now`, calendar and pricing snapshot), so the pages
+    /// always agree. `nil` while loading and after a history reset, pricing
+    /// change, local day rollover or time-zone change (an incompatible
+    /// frame is never shown as current).
+    @Published private(set) var accounting: AccountingFrame?
+    /// The latest usable-generation response was missing (service not
+    /// running or stored aggregates unreadable) and no frame is displayed.
+    @Published private(set) var accountingUnavailable = false
+    /// The Tokens-tab period whose latest read failed (stored aggregates
+    /// unreadable) while a compatible frame without that period (e.g. Day
+    /// and Month, Total selected) stays displayed for the header and the
+    /// Agents tab. Distinguishes "could not be read" from "loading"; reset
+    /// to `nil` (loading) by every new restart and cleared by a frame that
+    /// contains the period. Never shown as zero usage.
+    @Published private(set) var tokenPeriodUnavailable: TokenPeriod?
+    /// Pure serial/generation/in-flight/spacing decisions for frame requests
+    /// (CAMCore, testable); this model only performs the side effects it
+    /// returns. One coordinator for every page: update-driven refreshes are
+    /// spaced `HeaderSummaryGate.defaultRefreshInterval` apart (the tighter
+    /// `TokenRequestGate.defaultRefreshInterval` while the Tokens tab is
+    /// visible); refreshes arriving meanwhile are coalesced into one
+    /// follow-up and never block publication of the in-flight response.
+    /// Its period is always `.day`: Today is the strictest rollover check
+    /// (a month rollover is also a day rollover).
+    private var accountingGate = HeaderSummaryGate(period: .day)
+    /// Periods built into every frame: both header periods, so toggling the
+    /// header or switching the Tokens tab between them is instant.
+    static let framePeriods: Set<TokenPeriod> = [.day, .month]
+
+    /// Tokens-tab projection: the selected period from the frame displayable
+    /// now (same currentness filter as the header and Agents tab; a previous
+    /// day's or time zone's frame is never exposed); while a frame for a
+    /// newly selected period (Total) is loading, the frame's previous
+    /// selection (the tab dims it as another period).
+    var tokenUsage: TokenUsageSnapshot? {
+        guard let accounting = displayedAccounting(now: Date()) else { return nil }
+        return accounting.projection(tokenPeriod)
+            ?? accounting.selectedPeriod.flatMap(accounting.projection)
+            ?? accounting.today
+    }
+
+    /// Header token summary (tokens + cost) for `headerTokenPeriod`, from
+    /// the frame displayable now. `nil` while loading or unavailable.
+    var headerSummary: HeaderTokenSummary? {
+        displayedAccounting(now: Date())?.projection(headerTokenPeriod.tokenPeriod)
+            .map { HeaderTokenSummary($0, period: headerTokenPeriod) }
+    }
+    /// Nothing is displayed because the latest response was missing.
+    var headerSummaryUnavailable: Bool { accounting == nil && accountingUnavailable }
+
+    /// Today's usage-record sums for a listed session (exact session key,
+    /// uncapped) from the frame displayable at `now`. `nil` when the session
+    /// has no usage records today or no current frame is available.
+    func todayUsage(forSession key: String, now: Date) -> SessionTokenUsage? {
+        displayedAccounting(now: now)?.todaySessions[key]
+    }
+    /// A non-current frame was seen at a view tick; one rollover check is
+    /// queued (outside the view update).
+    private var rolloverCheckScheduled = false
+    /// Local start of the day after the accepted frame's day, and the task
+    /// that re-checks for rollover then (so every page clears at midnight,
+    /// not at the next collection pass).
+    private var dayRolloverBoundary: Date?
+    private var dayRolloverTask: Task<Void, Never>?
+
     /// Header period (Month or Today); persisted as `headerTokenPeriod.v1`.
-    /// Changing it clears the displayed summary, invalidates older callbacks
-    /// and delayed work, resets spacing and requests immediately.
+    /// Both periods are in every frame, so changing it only re-projects.
     @Published var headerTokenPeriod: HeaderTokenPeriod {
         didSet {
             guard headerTokenPeriod != oldValue else { return }
             PresentationPreferences.saveChoice(headerTokenPeriod, key: PresentationPreferences.headerTokenPeriodKey)
-            restartHeaderSummary()
         }
     }
-    /// Pure header request decisions (CAMCore, testable).
-    private var headerGate: HeaderSummaryGate
-    /// Local calendar used for header period bounds (follows system changes).
+    /// Local calendar used for day/month currency checks (follows system
+    /// changes). Each request passes a fixed `Calendar.current` copy.
     let headerCalendar = Calendar.autoupdatingCurrent
 
     // MARK: Agents tab presentation
@@ -88,8 +143,8 @@ final class AppModel: ObservableObject {
 
     // MARK: Fallback model pricing
 
-    /// The one active fallback-pricing snapshot. Every Tokens-tab and header
-    /// request carries it; responses built with another revision are dropped.
+    /// The one active fallback-pricing snapshot. Every accounting-frame
+    /// request carries it; frames built with another revision are dropped.
     @Published private(set) var pricing: ModelPricingSnapshot
     /// Cache state found at startup (offline load, no network).
     let pricingCacheState: ModelPricingCacheState
@@ -113,11 +168,9 @@ final class AppModel: ObservableObject {
         panelTab = PresentationPreferences.loadChoice(PresentationPreferences.panelTabKey, fallback: PanelTab.agents)
         tokensView = PresentationPreferences.loadChoice(PresentationPreferences.tokensViewKey, fallback: TokensView.home)
         tokenPeriod = PresentationPreferences.loadChoice(PresentationPreferences.tokensPeriodKey, fallback: TokenPeriod.day)
-        let headerPeriod = PresentationPreferences.loadChoice(
+        headerTokenPeriod = PresentationPreferences.loadChoice(
             PresentationPreferences.headerTokenPeriodKey, fallback: HeaderTokenPeriod.defaultValue
         )
-        headerTokenPeriod = headerPeriod
-        headerGate = HeaderSummaryGate(period: headerPeriod)
         completedSubagentSort = PresentationPreferences.loadChoice(
             PresentationPreferences.completedSubagentSortKey, fallback: CompletedSubagentSort.defaultValue
         )
@@ -132,8 +185,7 @@ final class AppModel: ObservableObject {
         }
         self.service = service
         service.start()
-        if panelTab == .tokens { requestTokenUsage() }
-        requestHeaderSummary()
+        requestAccounting()
         observeClockChanges()
     }
 
@@ -141,124 +193,143 @@ final class AppModel: ObservableObject {
         snapshot = update.snapshot
         watchMode = update.watchMode
         lastUpdateAt = Date()
-        scheduleTokenRefresh()
-        // Each pass (including idle polling) is also a rollover check.
-        requestHeaderSummary()
+        // Each pass (including idle polling) refreshes the shared frame at
+        // the gate's spacing and is also a rollover check.
+        requestAccounting()
     }
 
     // MARK: - Tokens tab data
 
-    /// User-driven request (tab shown, period changed, reset): issued now;
-    /// any older in-flight response will be discarded.
-    func requestTokenUsage() {
-        guard let service, let serial = tokenGate.begin(tabVisible: panelTab == .tokens, now: Date()) else { return }
-        let period = tokenPeriod
-        let headerGeneration = headerGate.generation
-        service.requestTokenUsage(period: period, pricing: pricing) { [weak self] result in
-            Task { @MainActor [weak self] in
-                self?.receiveTokenUsage(result, serial: serial, period: period, headerGeneration: headerGeneration)
-            }
+    /// The accepted frame if it still describes the local day (and time
+    /// zone) containing `now`, else `nil`. Every page renders through this
+    /// with its own clock date (header, Agents Today/history/session usage),
+    /// so none can show a previous day's frame as current while another
+    /// already hides it. Seeing a stale frame queues one rollover check
+    /// (clear + immediate request) on the next main-actor turn; nothing is
+    /// published during the view update.
+    func displayedAccounting(now: Date) -> AccountingFrame? {
+        guard let accounting else { return nil }
+        if accounting.isCurrent(now: now, calendar: headerCalendar) { return accounting }
+        scheduleRolloverCheck()
+        return nil
+    }
+
+    private func scheduleRolloverCheck() {
+        guard !rolloverCheckScheduled else { return }
+        rolloverCheckScheduled = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.rolloverCheckScheduled = false
+            self.requestAccounting()
         }
     }
 
-    private func receiveTokenUsage(_ response: TokenUsageSnapshot?, serial: Int, period: TokenPeriod, headerGeneration: Int) {
-        // A response priced with a superseded snapshot is unusable (handled
-        // like a missing one, so the gate's in-flight/queued state advances).
-        let result = currentPricing(response)
-        let decision = tokenGate.accept(
-            serial: serial, responsePeriod: result?.period, requestedPeriod: period, currentPeriod: tokenPeriod
-        )
-        switch decision {
-        case .discard, .ignore:
-            break
-        case .apply:
-            tokenUsage = result
-            adoptForHeader(result, generation: headerGeneration)
-        case .refetch:
-            scheduleTokenRefresh()
-        case .applyAndRefetch:
-            tokenUsage = result
-            adoptForHeader(result, generation: headerGeneration)
-            scheduleTokenRefresh()
+    /// Re-checks for rollover just after the next local midnight following
+    /// `frame`'s day (wake/clock/time-zone notifications cover sleep and
+    /// clock changes). Rescheduled only when the boundary changes.
+    private func scheduleDayRollover(after frame: AccountingFrame) {
+        guard let start = frame.today.periodStart,
+              let next = headerCalendar.date(byAdding: .day, value: 1, to: start) else { return }
+        let boundary = headerCalendar.startOfDay(for: next)
+        guard boundary != dayRolloverBoundary else { return }
+        dayRolloverBoundary = boundary
+        dayRolloverTask?.cancel()
+        let delay = max(0.5, boundary.timeIntervalSinceNow + 0.5)
+        dayRolloverTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.dayRolloverBoundary = nil
+            self.requestAccounting()
         }
     }
 
-    // MARK: - Header token summary
-
-    /// Adopts an accepted Tokens-tab response when it matches the header
-    /// period and the current calendar interval, was requested in the current
-    /// header generation (not before a period change or reset), and is not
-    /// older than the displayed summary, and was priced with the active
-    /// pricing snapshot.
-    private func adoptForHeader(_ result: TokenUsageSnapshot?, generation: Int) {
-        guard let result, result.pricingRevision == pricing.revision,
-              let period = HeaderTokenPeriod(tokenPeriod: result.period), period == headerTokenPeriod,
-              headerGate.shouldAdopt(
-                  responsePeriod: result.period, responsePeriodStart: result.periodStart,
-                  responseGeneratedAt: result.generatedAt, requestGeneration: generation,
-                  displayed: headerSummary.map { ($0.periodStart, $0.generatedAt) },
-                  now: Date(), calendar: headerCalendar
-              ) else { return }
-        headerSummary = HeaderTokenSummary(result, period: period)
-        headerSummaryUnavailable = false
-    }
-
-    /// Update-driven request (pass, wake, clock/day change, refetch). First
-    /// clears a summary that no longer describes the current local day or
-    /// month (and restarts immediately); otherwise at most one request is in
-    /// flight and requests are spaced `HeaderSummaryGate.defaultRefreshInterval`
-    /// apart, with one delayed request serving everything coalesced.
-    private func requestHeaderSummary() {
+    /// Update-driven request (collection pass, wake, clock/day/time-zone
+    /// change, coalesced follow-up). First clears a frame that no longer
+    /// describes the current local day or time zone (and restarts
+    /// immediately); otherwise at most one request is in flight and requests
+    /// are spaced by the gate, with one delayed request serving everything
+    /// coalesced. Never queried per view tick.
+    private func requestAccounting() {
         guard service != nil else { return }
         let now = Date()
-        if checkHeaderRollover(now: now) { return }
-        switch headerGate.refreshRequested(now: now) {
+        if checkAccountingRollover(now: now) { return }
+        let spacing = panelTab == .tokens
+            ? TokenRequestGate.defaultRefreshInterval : HeaderSummaryGate.defaultRefreshInterval
+        switch accountingGate.refreshRequested(now: now, interval: spacing) {
         case .queued, .alreadyScheduled:
             break
         case .requestNow:
-            startHeaderRequest(headerGate.begin(now: now))
+            startAccountingRequest(accountingGate.begin(now: now))
         case .scheduleAfter(let delay, let generation):
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 // A delayed request from an older generation is dropped.
-                guard let self, self.headerGate.delayedRefreshFired(generation: generation) else { return }
-                self.requestHeaderSummary()
+                guard let self, self.accountingGate.delayedRefreshFired(generation: generation) else { return }
+                self.requestAccounting()
             }
         }
     }
 
-    /// Period change, history reset or rollover: clear what is shown,
-    /// invalidate older callbacks/delayed work, reset spacing, request now.
-    private func restartHeaderSummary(now: Date = Date()) {
-        headerSummary = nil
-        headerSummaryUnavailable = false
-        let ticket = headerGate.restart(period: headerTokenPeriod, now: now)
-        startHeaderRequest(ticket)
+    /// Invalidates older callbacks and delayed work, resets spacing and
+    /// requests a frame now. `clear`: the displayed frame is incompatible
+    /// (history reset, pricing change, rollover) and is removed; otherwise
+    /// (Tokens tab shown, new selected period) it stays visible until the
+    /// new frame arrives.
+    private func restartAccounting(clear: Bool, now: Date = Date()) {
+        if clear {
+            accounting = nil
+            accountingUnavailable = false
+        }
+        // A new request is loading again, not failed.
+        tokenPeriodUnavailable = nil
+        startAccountingRequest(accountingGate.restart(period: .day, now: now))
     }
 
-    /// Returns whether a rollover was detected (and a restart issued).
+    /// A manual scan ("Scan now") completed: request a frame immediately,
+    /// bypassing the update spacing, so every page reflects the scan rather
+    /// than a frame up to one spacing interval old. Supersedes any in-flight
+    /// request (its late callback is stale) and keeps the compatible frame
+    /// visible meanwhile; a previous day's/zone's frame is cleared through
+    /// the rollover check instead. One request per completed scan (manual
+    /// refresh is single-flight); never per clock tick.
+    func requestAccountingAfterManualRefresh() {
+        guard service != nil else { return }
+        if checkAccountingRollover(now: Date()) { return }
+        restartAccounting(clear: false)
+    }
+
+    /// Returns whether a rollover (local day or time-zone change) was
+    /// detected (and a clearing restart issued).
     @discardableResult
-    private func checkHeaderRollover(now: Date) -> Bool {
-        guard let summary = headerSummary,
-              HeaderSummaryGate.needsRollover(
-                  displayedPeriodStart: summary.periodStart, period: headerTokenPeriod, now: now, calendar: headerCalendar
-              ) else { return false }
-        restartHeaderSummary(now: now)
+    private func checkAccountingRollover(now: Date) -> Bool {
+        guard let accounting, !accounting.isCurrent(now: now, calendar: headerCalendar) else { return false }
+        restartAccounting(clear: true, now: now)
         return true
     }
 
-    private func startHeaderRequest(_ ticket: HeaderSummaryGate.Ticket) {
+    private func startAccountingRequest(_ ticket: HeaderSummaryGate.Ticket) {
         guard let service else { return }
-        service.requestTokenUsage(period: ticket.period.tokenPeriod, pricing: pricing) { [weak self] result in
-            Task { @MainActor [weak self] in self?.receiveHeaderSummary(result, ticket: ticket) }
+        service.requestAccountingFrame(
+            periods: Self.framePeriods,
+            selected: panelTab == .tokens ? tokenPeriod : nil,
+            calendar: Calendar.current,
+            pricing: pricing
+        ) { [weak self] frame in
+            Task { @MainActor [weak self] in self?.receiveAccounting(frame, ticket: ticket) }
         }
     }
 
-    private func receiveHeaderSummary(_ response: TokenUsageSnapshot?, ticket: HeaderSummaryGate.Ticket) {
+    private func receiveAccounting(_ response: AccountingFrame?, ticket: HeaderSummaryGate.Ticket) {
         let now = Date()
-        let result = currentPricing(response)
-        let decision = headerGate.complete(
-            ticket, responsePeriod: result?.period, responsePeriodStart: result?.periodStart,
+        // A frame priced with a superseded snapshot, or built for another
+        // day/time zone, is unusable (handled like a missing one for
+        // display, so the gate's in-flight/queued state still advances).
+        let priced = response.flatMap { $0.pricingRevision == pricing.revision ? $0 : nil }
+        let frame = priced.flatMap { $0.isCurrent(now: now, calendar: headerCalendar) ? $0 : nil }
+        let decision = accountingGate.complete(
+            ticket,
+            responsePeriod: priced?.today.period,
+            responsePeriodStart: frame?.today.periodStart,
             now: now, calendar: headerCalendar
         )
         switch decision {
@@ -266,29 +337,42 @@ final class AppModel: ObservableObject {
             // Superseded (newer ticket or generation): touch nothing.
             return
         case .accepted(let refetch):
-            if let result {
-                let displayed = headerSummary.map { ($0.periodStart, $0.generatedAt) }
-                if headerGate.shouldAdopt(
-                    responsePeriod: result.period, responsePeriodStart: result.periodStart,
-                    responseGeneratedAt: result.generatedAt, requestGeneration: ticket.generation,
-                    displayed: displayed, now: now, calendar: headerCalendar
-                ) {
-                    headerSummary = HeaderTokenSummary(result, period: ticket.period)
-                }
-                headerSummaryUnavailable = false
+            guard let frame else { return }
+            accounting = frame
+            accountingUnavailable = false
+            if let failed = tokenPeriodUnavailable, frame.projection(failed) != nil { tokenPeriodUnavailable = nil }
+            scheduleDayRollover(after: frame)
+            // The Tokens tab was shown or its period changed after this
+            // request was issued without restarting (defensive): fetch the
+            // selected period now, keeping this frame visible.
+            if panelTab == .tokens, frame.projection(tokenPeriod) == nil, frame.selectedPeriod != tokenPeriod {
+                restartAccounting(clear: false)
+            } else if refetch {
+                requestAccounting()
             }
-            if refetch { requestHeaderSummary() }
         case .rejected(let refetch):
-            if headerSummary == nil { headerSummaryUnavailable = response == nil }
-            if refetch { requestHeaderSummary() }
+            // A compatible displayed frame is kept (shown as of its own
+            // time); "unavailable" only when nothing is shown.
+            if accounting == nil {
+                accountingUnavailable = response == nil
+            } else if response == nil, panelTab == .tokens, accounting?.projection(tokenPeriod) == nil {
+                // The read for a period the kept frame lacks (Total) failed:
+                // report it for that period instead of "Loading" forever;
+                // the header and Agents tab keep the compatible frame. A
+                // later successful frame with the period clears it.
+                tokenPeriodUnavailable = tokenPeriod
+            }
+            if refetch { requestAccounting() }
         }
     }
 
+    // MARK: - Header token summary
+
     /// Wake from sleep, local day change, time-zone or clock change: check
-    /// for a day/month rollover (calendar intervals, not fixed durations).
+    /// for a rollover (calendar intervals, not fixed durations).
     private func observeClockChanges() {
         let handler: @Sendable (Notification) -> Void = { [weak self] _ in
-            Task { @MainActor [weak self] in self?.requestHeaderSummary() }
+            Task { @MainActor [weak self] in self?.requestAccounting() }
         }
         clockObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main, using: handler
@@ -311,32 +395,7 @@ final class AppModel: ObservableObject {
         panelTab = .tokens
     }
 
-    /// Update-driven refresh: at most one request in flight and at most one
-    /// every `TokenRequestGate.refreshInterval` seconds; skipped while the tab
-    /// is hidden.
-    private func scheduleTokenRefresh() {
-        switch tokenGate.refreshRequested(tabVisible: panelTab == .tokens, now: Date()) {
-        case .skip, .queued, .alreadyScheduled:
-            break
-        case .requestNow:
-            requestTokenUsage()
-        case .scheduleAfter(let delay):
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                guard let self else { return }
-                self.tokenGate.delayedRefreshFired()
-                self.scheduleTokenRefresh()
-            }
-        }
-    }
-
     // MARK: - Fallback model pricing
-
-    /// `response` if it was priced with the active snapshot, else `nil`.
-    private func currentPricing(_ response: TokenUsageSnapshot?) -> TokenUsageSnapshot? {
-        guard let response, response.pricingRevision == pricing.revision else { return nil }
-        return response
-    }
 
     /// Manual refresh (the only network access): one models.dev GET via
     /// `ModelPricingService` (single flight, no retries). Success activates
@@ -362,23 +421,14 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Activates a newer snapshot, invalidates in-flight token/header work
-    /// priced with the old one and re-queries stored aggregates (read-only:
-    /// nothing is re-ingested or re-accounted). The Tokens tab is re-queried
-    /// when visible (otherwise its stale response is dropped and the tab
-    /// re-queries when opened); the header always restarts, through the same
-    /// gates as a period change.
+    /// Activates a newer snapshot: the displayed frame (priced with the old
+    /// one) is cleared, in-flight frame requests become stale and stored
+    /// aggregates are re-queried at once (read-only: nothing is re-ingested
+    /// or re-accounted), for every page together.
     private func activatePricing(_ snapshot: ModelPricingSnapshot) {
         guard snapshot.revision > pricing.revision else { return }
         pricing = snapshot
-        // Header first: the new generation lets the Tokens-tab response below
-        // be adopted by the header too.
-        restartHeaderSummary()
-        if panelTab == .tokens {
-            requestTokenUsage()
-        } else {
-            tokenUsage = nil
-        }
+        restartAccounting(clear: true)
     }
 
     /// Shutdown: cancels the request; a late completion publishes nothing.
@@ -440,6 +490,7 @@ final class AppModel: ObservableObject {
                 case .completed(let scannedAt):
                     self.lastManualRefreshAt = scannedAt
                     self.refreshStatus = "Refreshed"
+                    self.requestAccountingAfterManualRefresh()
                 case .notRunning:
                     self.refreshStatus = "Refresh unavailable"
                 case .cancelled:
@@ -462,13 +513,11 @@ final class AppModel: ObservableObject {
     func resetHistory() {
         expandedSessions.removeAll()
         collapsedSessions.removeAll()
-        tokenUsage = nil
         service?.resetHistory()
-        requestTokenUsage()
-        // New generation: pre-reset header responses (own or Tokens-tab) and
-        // any delayed request are dropped; the post-reset request starts
-        // immediately, after the reset on the collector queue.
-        restartHeaderSummary()
+        // New generation: pre-reset frames and any delayed request are
+        // dropped; the post-reset request starts immediately, after the
+        // reset on the collector queue.
+        restartAccounting(clear: true)
     }
 
     func quit() {

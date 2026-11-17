@@ -925,3 +925,90 @@ public struct TokenUsageSnapshot: Sendable {
     public var activeDays: Int { heatmap.filter { $0.tokens > 0 || $0.calls > 0 }.count }
     public var peakTrendPoint: TokenTrendPoint? { trend.max { $0.tokens < $1.tokens } }
 }
+
+// MARK: - Shared accounting frame (usage-record basis only)
+
+/// One session's usage-record sums for one period, keyed by its exact
+/// session directory key. Built before the Tokens-tab session-row cap, so a
+/// lookup never depends on how many sessions the period has.
+public struct SessionTokenUsage: Sendable {
+    public let counts: TokenCounts
+    public let cost: CostEstimate
+    /// (provider, model) rows, by displayed tokens descending.
+    public let models: [TokenModelRow]
+    public let latestAt: Date?
+}
+
+/// One local calendar day of usage-record sums (Agents-tab history).
+public struct AccountingDay: Identifiable, Sendable {
+    public var id: Date { day }
+    /// Local start of day.
+    public let day: Date
+    public let counts: TokenCounts
+    public let cost: CostEstimate
+    /// (provider, model) rows, by displayed tokens descending.
+    public let models: [TokenModelRow]
+}
+
+/// Immutable usage-record accounting shared by the Agents tab, the header
+/// and the Tokens tab. Every projection is rolled up from the **same**
+/// `record_usage` rows, read once on the collector queue, with one `now`,
+/// calendar and pricing snapshot, so Today, the header, the Tokens tab and
+/// the history's last day agree exactly (same counts, cost and models).
+///
+/// Legacy bases (OTel chat spans, `assistant.usage`, shutdown summaries,
+/// sub-agent self-reports) are never part of a frame.
+public struct AccountingFrame: Sendable {
+    public let generatedAt: Date
+    public let timeZoneIdentifier: String
+    /// Fallback pricing revision every projection was priced with.
+    public let pricingRevision: Int
+    /// Canonical Today (local calendar day containing `generatedAt`).
+    public let today: TokenUsageSnapshot
+    /// Projections built for this frame, keyed by period. Always contains
+    /// `.day` (identical to `today`).
+    public let projections: [TokenPeriod: TokenUsageSnapshot]
+    /// Tokens-tab period the frame was requested for; `nil` when the tab
+    /// was hidden.
+    public let selectedPeriod: TokenPeriod?
+    /// Last `historyDays` local days ending today, oldest first. The last
+    /// element covers exactly the same rows as `today`.
+    public let history: [AccountingDay]
+    /// Today's usage per exact session key (uncapped). Records whose
+    /// session is not listed on the Agents tab stay in `today` totals and
+    /// are never re-attributed.
+    public let todaySessions: [String: SessionTokenUsage]
+
+    public static let historyDays = 14
+
+    public init(
+        generatedAt: Date, timeZoneIdentifier: String, pricingRevision: Int, today: TokenUsageSnapshot,
+        projections: [TokenPeriod: TokenUsageSnapshot], selectedPeriod: TokenPeriod?,
+        history: [AccountingDay], todaySessions: [String: SessionTokenUsage]
+    ) {
+        self.generatedAt = generatedAt
+        self.timeZoneIdentifier = timeZoneIdentifier
+        self.pricingRevision = pricingRevision
+        self.today = today
+        var projections = projections
+        projections[.day] = today
+        self.projections = projections
+        self.selectedPeriod = selectedPeriod
+        self.history = history
+        self.todaySessions = todaySessions
+    }
+
+    /// The projection for `period`, if this frame built one.
+    public func projection(_ period: TokenPeriod) -> TokenUsageSnapshot? { projections[period] }
+
+    /// Lane progress/health as of the pass before the frame was built.
+    public var lane: TokenLaneStatus { today.lane }
+
+    /// Whether the frame still describes the local day containing `now`
+    /// in `calendar` (same time zone, same day start). A frame that does not
+    /// must never be shown as current.
+    public func isCurrent(now: Date, calendar: Calendar) -> Bool {
+        guard calendar.timeZone.identifier == timeZoneIdentifier, let start = today.periodStart else { return false }
+        return start == calendar.startOfDay(for: now)
+    }
+}
