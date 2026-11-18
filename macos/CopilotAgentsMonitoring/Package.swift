@@ -8,7 +8,10 @@
 // HTTPS GET of the public models.dev price catalog, only when the user presses
 // "Refresh" on the Tokens tab's fallback-prices card (no automatic, startup or
 // background requests; no session/model IDs, prompts or usage data are sent; see
-// Sources/CAMCore/Pricing/ModelPricingService.swift). No third-party code
+// Sources/CAMCore/Pricing/ModelPricingService.swift). Process execution has one
+// narrow, opt-in exception: the optional RTK diagnostics card runs a user-approved
+// `rtk gain --all --format json` once per explicit "Refresh RTK" press (no shell,
+// minimal environment, bounded; see Sources/CAMCore/Diagnostics/). No third-party code
 // dependencies: only Apple system frameworks/libraries (Foundation, Darwin, CryptoKit,
 // CoreServices/FSEvents, SQLite3, SwiftUI, AppKit).
 //

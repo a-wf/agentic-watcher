@@ -188,6 +188,9 @@ struct SettingsCard: View {
                     Toggle("Menu bar icon only", isOn: $model.iconOnly)
                         .font(.system(size: 11, design: .rounded))
                         .help("Hide the session count and coverage dot; details remain in the menu bar help and accessibility label.")
+                    Toggle("RTK diagnostics card (Tokens › Home)", isOn: $model.rtkDiagnosticsEnabled)
+                        .font(.system(size: 11, design: .rounded))
+                        .help("Optional card with RTK's global command-tracking summary. Off by default; enabling it runs nothing. RTK runs only when you approve it and press Refresh RTK on the card, and may then create or modify its own database. Agentic Watcher works without RTK.")
                     picker("Polling fallback", value: model.settings.pollIntervalSeconds, options: Self.polls, label: { "\($0) s" }) { v in
                         model.updateSettings { $0.pollIntervalSeconds = v }
                     }

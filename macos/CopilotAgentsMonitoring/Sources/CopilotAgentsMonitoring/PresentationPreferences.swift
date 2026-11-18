@@ -16,6 +16,25 @@ enum PresentationPreferences {
     /// Completed sub-agent order (CAMCore `CompletedSubagentSort`), one
     /// global choice; absent or unknown loads as newest first.
     static let completedSubagentSortKey = "completedSubagentSort.v1"
+    /// Optional global RTK diagnostics card (Tokens › Home), off by default.
+    /// Only this boolean is stored: no executable path, approval or RTK data
+    /// (the latest RTK snapshot lives in memory only).
+    static let rtkDiagnosticsEnabledKey = "rtkDiagnosticsEnabled.v1"
+
+    /// `true` only for a stored boolean `true`; absent or any other value
+    /// (including numeric 1/1.0, which `as? Bool` would bridge to `true`, and
+    /// strings) is off. Booleans are told apart from other numbers by their
+    /// CoreFoundation type ID (same check as CAMCore `JSONFields`). Loading
+    /// never persists anything.
+    static func loadRTKDiagnosticsEnabled(defaults: UserDefaults = .standard) -> Bool {
+        guard let number = defaults.object(forKey: rtkDiagnosticsEnabledKey) as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
+        return number.boolValue
+    }
+
+    static func saveRTKDiagnosticsEnabled(_ value: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(value, forKey: rtkDiagnosticsEnabledKey)
+    }
 
     static func loadIconOnly(defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: iconOnlyKey)
