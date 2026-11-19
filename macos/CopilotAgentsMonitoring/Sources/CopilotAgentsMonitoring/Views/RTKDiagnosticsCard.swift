@@ -10,33 +10,36 @@ import SwiftUI
 /// figure on the tab.
 struct RTKDiagnosticsCard: View {
     @ObservedObject var model: AppModel
+    @State private var isExpanded = false
 
     private typealias RTKText = RTKDiagnosticsPresentation
 
     var body: some View {
         Card {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    SectionTitle(text: RTKText.title)
+            DisclosureGroup(isExpanded: $isExpanded) {
+                VStack(alignment: .leading, spacing: 6) {
                     headerAction
-                }
-                Text(verbatim: RTKText.scopeText)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Theme.textTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let status = statusLine {
-                    Label(status, systemImage: model.rtkRefreshError == nil ? "info.circle" : "exclamationmark.triangle")
-                        .font(.system(size: 10.5, design: .rounded))
-                        .foregroundStyle(model.rtkRefreshError == nil ? Theme.textSecondary : Theme.warning)
+                    Text(verbatim: RTKText.scopeText)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Theme.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
+                    if let status = statusLine {
+                        Label(status, systemImage: model.rtkRefreshError == nil ? "info.circle" : "exclamationmark.triangle")
+                            .font(.system(size: 10.5, design: .rounded))
+                            .foregroundStyle(model.rtkRefreshError == nil ? Theme.textSecondary : Theme.warning)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let snapshot = model.rtkSnapshot {
+                        metrics(snapshot)
+                    }
+                    Text(verbatim: RTKText.perSessionNote)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Theme.textTertiary)
+                    executableSection
                 }
-                if let snapshot = model.rtkSnapshot {
-                    metrics(snapshot)
-                }
-                Text(verbatim: RTKText.perSessionNote)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Theme.textTertiary)
-                executableSection
+                .padding(.top, 4)
+            } label: {
+                SectionTitle(text: RTKText.title)
             }
         }
     }

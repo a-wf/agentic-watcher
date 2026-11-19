@@ -9,58 +9,63 @@ import SwiftUI
 /// RTK card and from every Copilot figure on the tab, and never summed.
 struct CopilotSRTKExportCard: View {
     @ObservedObject var model: AppModel
+    @State private var isExpanded = false
 
     private typealias ExportText = CopilotSRTKExportPresentation
 
     var body: some View {
         Card {
-            TimelineView(.periodic(from: .now, by: 15)) { context in
-                VStack(alignment: .leading, spacing: 6) {
-                    SectionTitle(text: ExportText.title)
-                    Text(verbatim: ExportText.scopeText)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Theme.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let status = statusLine {
-                        Label(status, systemImage: model.copilotSRTKExportError == nil ? "info.circle" : "exclamationmark.triangle")
-                            .font(.system(size: 10.5, design: .rounded))
-                            .foregroundStyle(model.copilotSRTKExportError == nil ? Theme.textSecondary : Theme.warning)
+            DisclosureGroup(isExpanded: $isExpanded) {
+                TimelineView(.periodic(from: .now, by: 15)) { context in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(verbatim: ExportText.scopeText)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Theme.textTertiary)
                             .fixedSize(horizontal: false, vertical: true)
-                    }
-                    if let snapshot = model.copilotSRTKExport, !snapshot.publications.isEmpty {
-                        publicationsSection(snapshot, now: context.date)
-                    }
-                    if let snapshot = model.copilotSRTKExport {
-                        Text(verbatim: ExportText.footerLine(
-                            checkedAt: snapshot.checkedAt.formatted(date: .omitted, time: .standard),
-                            lastReadAt: snapshot.lastFileReadAt?.formatted(date: .omitted, time: .standard)
-                        ))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Theme.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Text(verbatim: ExportText.updateText)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Theme.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    DisclosureGroup {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(verbatim: ExportText.howItWorks)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(Theme.textTertiary)
+                        if let status = statusLine {
+                            Label(status, systemImage: model.copilotSRTKExportError == nil ? "info.circle" : "exclamationmark.triangle")
+                                .font(.system(size: 10.5, design: .rounded))
+                                .foregroundStyle(model.copilotSRTKExportError == nil ? Theme.textSecondary : Theme.warning)
                                 .fixedSize(horizontal: false, vertical: true)
-                            if let url = URL(string: ExportText.toolkitURL) {
-                                Link("copilot-s toolkit (copilot-workbench)", destination: url)
-                                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                            }
                         }
-                        .padding(.top, 4)
-                    } label: {
-                        Text("How it works")
-                            .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                            .foregroundStyle(Theme.textSecondary)
+                        if let snapshot = model.copilotSRTKExport, !snapshot.publications.isEmpty {
+                            publicationsSection(snapshot, now: context.date)
+                        }
+                        if let snapshot = model.copilotSRTKExport {
+                            Text(verbatim: ExportText.footerLine(
+                                checkedAt: snapshot.checkedAt.formatted(date: .omitted, time: .standard),
+                                lastReadAt: snapshot.lastFileReadAt?.formatted(date: .omitted, time: .standard)
+                            ))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Theme.textTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Text(verbatim: ExportText.updateText)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Theme.textTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        DisclosureGroup {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: ExportText.howItWorks)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(Theme.textTertiary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if let url = URL(string: ExportText.toolkitURL) {
+                                    Link("copilot-s toolkit (copilot-workbench)", destination: url)
+                                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                                }
+                            }
+                            .padding(.top, 4)
+                        } label: {
+                            Text("How it works")
+                                .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
                     }
+                    .padding(.top, 4)
                 }
+            } label: {
+                SectionTitle(text: ExportText.title)
             }
         }
     }
