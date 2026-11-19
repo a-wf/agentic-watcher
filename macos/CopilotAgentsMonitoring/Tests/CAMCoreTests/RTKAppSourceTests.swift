@@ -31,6 +31,7 @@ final class RTKAppSourceTests: XCTestCase {
             .replacingOccurrences(of: "@Published ", with: "")
             .replacingOccurrences(of: "CollectorService", with: "RTKProbeCollector")
             .replacingOccurrences(of: "RTKDiagnosticsService", with: "RTKProbeService")
+            .replacingOccurrences(of: "CopilotSRTKExportMonitor", with: "RTKProbeExportMonitor")
             .replacingOccurrences(of: "RTKExecutableValidator", with: "RTKProbeValidator")
             .replacingOccurrences(of: "ModelPricingService()", with: "ModelPricingService(storeLocation: .inMemory)")
             .replacingOccurrences(of: "NSApp.terminate(nil)", with: "RTKProbeApplication.terminate(nil)")
@@ -41,10 +42,11 @@ final class RTKAppSourceTests: XCTestCase {
         probe.insert(contentsOf: """
 
             func checkedRTKService() -> RTKProbeService { rtkService }
+            func checkedExportMonitor() -> RTKProbeExportMonitor? { copilotSRTKMonitor }
             func checkedCollector() -> RTKProbeCollector { service! }
             func checkedFrame(_ frame: AccountingFrame) { accounting = frame }
             func checkedTick() { requestAccounting() }
-            func checkedCleanUp() { dayRolloverTask?.cancel() }
+            func checkedCleanUp() { dayRolloverTask?.cancel(); stopCopilotSRTKMonitor() }
         """, at: close.lowerBound)
         let draftStart = try XCTUnwrap(source.range(of: "struct SettingsDraft {"))
         let draftEnd = try XCTUnwrap(source.range(of: "/// Stores only the numeric settings"))
@@ -66,6 +68,8 @@ final class RTKAppSourceTests: XCTestCase {
             package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views/Format.swift"),
             package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views/TokenFormat.swift"),
             package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views/RTKDiagnosticsPresentation.swift"),
+            package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views/CopilotSRTKExportPresentation.swift"),
+            package.appendingPathComponent("Tests/AppSourceHarness/CopilotSRTKExportAppChecks.swift"),
             package.appendingPathComponent("Tests/AppSourceHarness/RTKAppChecks.swift")
         ], binary: home.path("rtk-app-checks"), linkCore: true)
     }
@@ -93,6 +97,26 @@ final class RTKAppSourceTests: XCTestCase {
         XCTAssertTrue(card.contains("RTKText.readLine(snapshot"))
         XCTAssertFalse(card.contains(".onAppear"))
         XCTAssertNil(card.range(of: #"\.task\s*(\(|\{)"#, options: .regularExpression))
+    }
+
+    func testExportCardUpdatesPassivelyWithoutManualActionAndHasNoChildInheritance() throws {
+        let views = packageURL.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views")
+        let card = try String(contentsOf: views.appendingPathComponent("CopilotSRTKExportCard.swift"))
+        XCTAssertFalse(card.contains("model.readCopilotSRTKExport()"))
+        XCTAssertFalse(card.contains("Button("), "automatic publication card needs no manual read action")
+        XCTAssertTrue(card.contains("snapshot.publications.prefix(ExportText.maxListedRuns)"))
+        XCTAssertTrue(card.contains("ExportText.omittedLine(totalRuns: snapshot.publications.count)"))
+        XCTAssertFalse(card.contains(".onAppear"))
+        XCTAssertNil(card.range(of: #"\.task\s*(\(|\{)"#, options: .regularExpression))
+        let sessions = try String(contentsOf: views.appendingPathComponent("SessionViews.swift"))
+        let child = try XCTUnwrap(sessions.range(of: "struct InvocationRow: View {"))
+        XCTAssertFalse(sessions[child.lowerBound...].contains("RTK"),
+                       "No child-to-launch proof exists: the complete child row must not reference RTK")
+        let reader = try String(contentsOf: packageURL.appendingPathComponent(
+            "Sources/CAMCore/Diagnostics/CopilotSRTKExportReader.swift"))
+        for forbidden in ["Process()", "RTKDiagnosticsService(", "history.db", "load_run("] {
+            XCTAssertFalse(reader.contains(forbidden), "Watcher must be a passive publication reader: \(forbidden)")
+        }
     }
 
     private var packageURL: URL {

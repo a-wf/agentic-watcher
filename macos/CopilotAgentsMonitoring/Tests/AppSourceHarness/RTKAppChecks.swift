@@ -141,6 +141,7 @@ enum RTKAppChecks {
             lane: TokenLaneStatus(), retentionDays: 180, title: { _ in nil }
         )
         app.checkedFrame(frame)
+        failures += await checkCopilotSRTKExport(app, now: now)
         let baselineHeader = app.headerSummary
         func unchangedAccounting(_ label: String) {
             check(app.accounting?.today.totals == frame.today.totals, "\(label): canonical totals changed")

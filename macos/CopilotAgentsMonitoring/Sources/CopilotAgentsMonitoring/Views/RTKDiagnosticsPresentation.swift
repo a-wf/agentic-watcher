@@ -22,11 +22,11 @@ enum RTKDiagnosticsPresentation {
     static let refreshTitle = "Refresh RTK"
     static let approveTitle = "Run RTK once"
 
-    static let scopeText = "Global RTK command history retained by RTK across all projects and sessions, not the selected Tokens period and not Copilot usage. Never added to, subtracted from or split across Copilot sessions, tokens or costs."
+    static let scopeText = "Global RTK command history retained by RTK across all projects and sessions, not the selected Tokens period and not Copilot usage. Never added to, subtracted from or split across Copilot sessions, tokens or costs. RTK's default history only: copilot-s --rtk launches keep theirs in private per-launch databases, which are not included here."
 
     static let estimateNote = "Token figures are RTK's own estimates from output size (about bytes ÷ 4), not tokenizer counts, billed tokens or cost savings."
 
-    static let perSessionNote = "Per-session RTK figures: not available (deferred)."
+    static let perSessionNote = "Per-session RTK figures: not available in this global card (see the separate optional copilot-s per-launch card)."
 
     /// "Find RTK" help: the fixed candidates, home shown as `~`.
     static func locationsHelp(_ candidates: [String], homeDirectory: String?) -> String {

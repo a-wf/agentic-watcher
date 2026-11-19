@@ -36,6 +36,24 @@ enum PresentationPreferences {
         defaults.set(value, forKey: rtkDiagnosticsEnabledKey)
     }
 
+    /// Optional "copilot-s — RTK per launch" card and its session badges
+    /// (Tokens › Home), off by default and independent of the global RTK
+    /// card. Only this boolean is stored: no publication content, run or
+    /// session IDs (accepted publications live in memory only).
+    static let copilotSRTKExportEnabledKey = "copilotSRTKExportEnabled.v1"
+
+    /// Same strict rule as `loadRTKDiagnosticsEnabled`: only a stored
+    /// boolean `true` enables it. Loading never persists anything.
+    static func loadCopilotSRTKExportEnabled(defaults: UserDefaults = .standard) -> Bool {
+        guard let number = defaults.object(forKey: copilotSRTKExportEnabledKey) as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
+        return number.boolValue
+    }
+
+    static func saveCopilotSRTKExportEnabled(_ value: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(value, forKey: copilotSRTKExportEnabledKey)
+    }
+
     static func loadIconOnly(defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: iconOnlyKey)
     }

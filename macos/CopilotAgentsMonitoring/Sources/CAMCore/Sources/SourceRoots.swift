@@ -3,7 +3,11 @@ import Foundation
 
 /// The two approved source families. Apart from these, only the exact
 /// saved-names file `~/.copilot-sessions` is read (see
-/// `SourceRoots.openSavedSessionNames()` and `SavedSessionNamesReader`).
+/// `SourceRoots.openSavedSessionNames()` and `SavedSessionNamesReader`),
+/// plus — only for the optional, opt-in copilot-s RTK card — the folder
+/// `~/.copilot/copilot-s-rtk-export/v1/runs/` and the `<run-id>.json` files
+/// in it (see `SourceRoots.openCopilotSRTKPublications()`; never a
+/// collection source).
 public enum SourceKind: String, Sendable, CaseIterable, Hashable, Codable {
     /// `~/.copilot/session-state/<session>/events.jsonl` (immediate session
     /// directories only). The same guarded root also permits the dedicated
@@ -128,5 +132,72 @@ struct SourceRoots: Sendable {
         return ((homeDirectory as NSString)
             .appendingPathComponent(Self.copilotDirectoryName) as NSString)
             .appendingPathComponent(kind.rootComponent)
+    }
+
+    // MARK: Optional copilot-s RTK publications (opt-in card only)
+
+    /// `~/.copilot/copilot-s-rtk-export/v1/runs/`: the folder of per-launch
+    /// publications the copilot-s toolkit writes automatically. Not a
+    /// collection source: only `CopilotSRTKExportMonitor` lists it (and
+    /// reads `<run-id>.json` files in it), only while the user has the card
+    /// enabled; nothing in it is ever written.
+    static let copilotSRTKExportComponents = ["copilot-s-rtk-export", "v1", "runs"]
+
+    /// Opens exactly `~/.copilot/copilot-s-rtk-export/v1/runs` read-only:
+    /// `home → .copilot → copilot-s-rtk-export → v1 → runs`, each step
+    /// descriptor-relative with `O_NOFOLLOW` (a symlink at any component is
+    /// refused). Export-specific (other sources are unaffected): every
+    /// directory below home must, on its open descriptor, be owned by
+    /// `currentUID` and not group/world-writable, else the refresh fails
+    /// with `.parentNotOwnedByUser` / `.parentWritableByOthers`. A missing
+    /// component is `.missing`. Nothing is written.
+    func openCopilotSRTKPublications(currentUID: uid_t = getuid()) -> Result<FileDescriptor, CopilotSRTKExportReadError> {
+        guard let homeDirectory else { return .failure(.homeUnavailable) }
+        let home: FileDescriptor
+        switch SecureFS.openAnchorDirectory(homeDirectory) {
+        case .success(let fd): home = fd
+        case .failure: return .failure(.homeUnavailable)
+        }
+        var current: FileDescriptor
+        switch SecureFS.openDirectory(in: home, name: Self.copilotDirectoryName, fixedName: true) {
+        case .success(let fd): current = fd
+        case .failure(.notFound): return .failure(.missing)
+        case .failure(let reason): return .failure(.refused(reason))
+        }
+        if let unsafe = Self.unsafeExportParent(current, currentUID: currentUID) { return .failure(unsafe) }
+        for component in Self.copilotSRTKExportComponents {
+            switch SecureFS.openDirectory(in: current, name: component, fixedName: true) {
+            case .success(let fd): current = fd
+            case .failure(.notFound): return .failure(.missing)
+            case .failure(let reason): return .failure(.refused(reason))
+            }
+            if let unsafe = Self.unsafeExportParent(current, currentUID: currentUID) { return .failure(unsafe) }
+        }
+        return .success(current)
+    }
+
+    /// Paths handed to FSEvents purely as change signals for the optional
+    /// card (they may not exist yet). Event paths are ignored; every read
+    /// still goes through `openCopilotSRTKPublications()`.
+    func copilotSRTKWatchPaths() -> [String] {
+        guard let homeDirectory else { return [] }
+        var path = (homeDirectory as NSString).appendingPathComponent(Self.copilotDirectoryName)
+        var paths: [String] = []
+        for component in Self.copilotSRTKExportComponents {
+            path = (path as NSString).appendingPathComponent(component)
+            paths.append(path)
+        }
+        return paths
+    }
+
+    /// Ownership/mode of an already opened export directory (checked with
+    /// `fstat` on the descriptor, so no path can be swapped between the
+    /// check and its use). `nil` when safe.
+    private static func unsafeExportParent(_ directory: FileDescriptor, currentUID: uid_t) -> CopilotSRTKExportReadError? {
+        var info = stat()
+        guard fstat(directory.raw, &info) == 0 else { return .listFailed }
+        guard info.st_uid == currentUID else { return .parentNotOwnedByUser }
+        guard info.st_mode & (S_IWGRP | S_IWOTH) == 0 else { return .parentWritableByOthers }
+        return nil
     }
 }

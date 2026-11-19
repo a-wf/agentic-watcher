@@ -196,6 +196,41 @@ final class AppModel: ObservableObject {
     /// completion publishes nothing.
     private var rtkOperation = 0
 
+    // MARK: Optional copilot-s RTK per-launch publications (passive; memory only)
+
+    /// Shows the separate "copilot-s — RTK per launch" card (Tokens › Home)
+    /// and its session badges; persisted as `copilotSRTKExportEnabled.v1`,
+    /// off by default and independent of the global RTK card. While on (at
+    /// app start when persisted on, or from the moment it is turned on), an
+    /// isolated `CopilotSRTKExportMonitor` reads the toolkit's automatic
+    /// publications in `~/.copilot/copilot-s-rtk-export/v1/runs/` on its own
+    /// queue: immediately, on folder change signals and every 15 s as a
+    /// fallback. While off, nothing there is read. Nothing is executed.
+    /// Disabling (or quitting) stops the monitor and drops the snapshot;
+    /// late results are discarded by generation.
+    @Published var copilotSRTKExportEnabled: Bool {
+        didSet {
+            guard copilotSRTKExportEnabled != oldValue else { return }
+            PresentationPreferences.saveCopilotSRTKExportEnabled(copilotSRTKExportEnabled)
+            if copilotSRTKExportEnabled {
+                startCopilotSRTKMonitor()
+            } else {
+                resetCopilotSRTKExport()
+            }
+        }
+    }
+    /// Latest accepted refresh. Memory only; kept (shown as stale, and no
+    /// longer used for session badges) when a later refresh fails; replaced
+    /// by an empty snapshot when the folder is gone.
+    @Published private(set) var copilotSRTKExport: CopilotSRTKExportSnapshot?
+    /// Latest refresh failure (cleared by the next success).
+    @Published private(set) var copilotSRTKExportError: CopilotSRTKExportReadError?
+    @Published private(set) var copilotSRTKExportFailedAt: Date?
+    private var copilotSRTKMonitor: CopilotSRTKExportMonitor?
+    /// Bumped on every start, disable and quit: an older monitor's late
+    /// result publishes nothing.
+    private var copilotSRTKGeneration: UInt64 = 0
+
     private var clockObservers: [NSObjectProtocol] = []
 
     private var service: CollectorService?
@@ -221,6 +256,9 @@ final class AppModel: ObservableObject {
         // Constructing the service launches nothing.
         rtkDiagnosticsEnabled = PresentationPreferences.loadRTKDiagnosticsEnabled()
         rtkService = RTKDiagnosticsService()
+        // Loading the preference reads nothing; the monitor is started at the
+        // end of init when the card is enabled.
+        copilotSRTKExportEnabled = PresentationPreferences.loadCopilotSRTKExportEnabled()
         let service = CollectorService(settings: settings) { [weak self] update in
             Task { @MainActor [weak self] in self?.apply(update) }
         }
@@ -230,6 +268,10 @@ final class AppModel: ObservableObject {
         observeClockChanges()
         // Location check only (`stat`); never launches RTK.
         if rtkDiagnosticsEnabled { findRTKExecutable() }
+        // Optional copilot-s card: when persisted on, its isolated monitor
+        // reads the publication folder now (off the main actor) and keeps it
+        // current; when off, nothing there is read.
+        if copilotSRTKExportEnabled { startCopilotSRTKMonitor() }
     }
 
     private func apply(_ update: CollectorService.Update) {
@@ -566,6 +608,7 @@ final class AppModel: ObservableObject {
     func quit() {
         cancelPricingRefresh()
         stopRTKRefresh()
+        stopCopilotSRTKMonitor()
         service?.stop()
         NSApp.terminate(nil)
     }
@@ -678,6 +721,65 @@ final class AppModel: ObservableObject {
         rtkSnapshot = nil
         rtkRefreshError = nil
         rtkFailedAt = nil
+    }
+
+    // MARK: - Optional copilot-s RTK per-launch publications (passive read only)
+
+    /// (Re)starts the isolated monitor with a new generation. Results arrive
+    /// on the monitor's queue and are applied on the main actor only while
+    /// enabled and for the current generation. Success replaces the whole
+    /// snapshot (publications are never merged with an earlier refresh or
+    /// summed); a failure keeps the previous snapshot as stale with the
+    /// error (no badges).
+    private func startCopilotSRTKMonitor() {
+        stopCopilotSRTKMonitor()
+        let generation = copilotSRTKGeneration
+        let monitor = CopilotSRTKExportMonitor { [weak self] result in
+            Task { @MainActor [weak self] in self?.applyCopilotSRTK(result, generation: generation) }
+        }
+        copilotSRTKMonitor = monitor
+        monitor.start()
+    }
+
+    private func applyCopilotSRTK(_ result: CopilotSRTKExportMonitor.Outcome, generation: UInt64) {
+        guard generation == copilotSRTKGeneration, copilotSRTKExportEnabled, copilotSRTKMonitor != nil else { return }
+        switch result {
+        case .success(let snapshot):
+            copilotSRTKExport = snapshot
+            copilotSRTKExportError = nil
+            copilotSRTKExportFailedAt = nil
+        case .failure(.cancelled):
+            break
+        case .failure(let error):
+            copilotSRTKExportError = error
+            copilotSRTKExportFailedAt = Date()
+        }
+    }
+
+    /// Session badges: current, confirmed publications per exact session
+    /// key, only while enabled and after a successful latest refresh
+    /// (`CopilotSRTKSessionBadges`); otherwise empty, so session and
+    /// sub-agent rows show no RTK mention.
+    func copilotSRTKSessionLinks(now: Date) -> [String: CopilotSRTKSessionLinks] {
+        guard copilotSRTKExportEnabled else { return [:] }
+        return CopilotSRTKSessionBadges.links(
+            snapshot: copilotSRTKExport, latestRefreshSucceeded: copilotSRTKExportError == nil, now: now
+        )
+    }
+
+    /// Disable/quit: the monitor stops (no further reads) and any late
+    /// result is discarded by generation.
+    private func stopCopilotSRTKMonitor() {
+        copilotSRTKGeneration &+= 1
+        copilotSRTKMonitor?.stop()
+        copilotSRTKMonitor = nil
+    }
+
+    private func resetCopilotSRTKExport() {
+        stopCopilotSRTKMonitor()
+        copilotSRTKExport = nil
+        copilotSRTKExportError = nil
+        copilotSRTKExportFailedAt = nil
     }
 }
 

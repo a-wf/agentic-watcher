@@ -191,6 +191,9 @@ struct SettingsCard: View {
                     Toggle("RTK diagnostics card (Tokens › Home)", isOn: $model.rtkDiagnosticsEnabled)
                         .font(.system(size: 11, design: .rounded))
                         .help("Optional card with RTK's global command-tracking summary. Off by default; enabling it runs nothing. RTK runs only when you approve it and press Refresh RTK on the card, and may then create or modify its own database. Agentic Watcher works without RTK.")
+                    Toggle("copilot-s RTK per-launch card (Tokens › Home)", isOn: $model.copilotSRTKExportEnabled)
+                        .font(.system(size: 11, design: .rounded))
+                        .help("Optional, independent of the global RTK card. While on (including at app start), reads only \(CopilotSRTKExport.displayPath), which copilot-s --rtk launches update automatically: right away, when it changes and at least every \(Int(CopilotSRTKExportMonitor.defaultPollInterval)) s. While off, nothing there is read. Runs nothing. Sessions get an RTK badge only when a current publication proves the link.")
                     picker("Polling fallback", value: model.settings.pollIntervalSeconds, options: Self.polls, label: { "\($0) s" }) { v in
                         model.updateSettings { $0.pollIntervalSeconds = v }
                     }
