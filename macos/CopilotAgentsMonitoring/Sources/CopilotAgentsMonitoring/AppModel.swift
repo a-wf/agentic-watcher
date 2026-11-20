@@ -140,6 +140,15 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// The pet briefly acknowledges verified sub-agent completions
+    /// (`petCompletionReactions.v1`, off by default). Presentation only.
+    @Published var petCompletionReactions: Bool = PresentationPreferences.loadPetCompletionReactions() {
+        didSet {
+            guard petCompletionReactions != oldValue else { return }
+            PresentationPreferences.savePetCompletionReactions(petCompletionReactions)
+        }
+    }
+
     /// Order of each session's completed sub-agents; one global persisted
     /// choice (`completedSubagentSort.v1`).
     @Published var completedSubagentSort: CompletedSubagentSort {

@@ -93,6 +93,37 @@ enum PresentationPreferences {
         defaults.set(value, forKey: copilotSRTKExportEnabledKey)
     }
 
+    /// Optional pet acknowledgment of verified sub-agent completions, off
+    /// by default. Only this boolean is stored (reactions are memory-only).
+    static let petCompletionReactionsKey = "petCompletionReactions.v1"
+
+    /// Same strict rule as `loadRTKDiagnosticsEnabled`: only a stored
+    /// boolean `true` enables it. Loading never persists anything.
+    static func loadPetCompletionReactions(defaults: UserDefaults = .standard) -> Bool {
+        guard let number = defaults.object(forKey: petCompletionReactionsKey) as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
+        return number.boolValue
+    }
+
+    static func savePetCompletionReactions(_ value: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(value, forKey: petCompletionReactionsKey)
+    }
+
+    /// Optional local-model pet accents, off by default. Only this boolean
+    /// is stored (the recent-event timeline is memory only).
+    static let petExpressionsKey = "petExpressions.v1"
+
+    /// Same strict rule as `loadRTKDiagnosticsEnabled`.
+    static func loadPetExpressions(defaults: UserDefaults = .standard) -> Bool {
+        guard let number = defaults.object(forKey: petExpressionsKey) as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
+        return number.boolValue
+    }
+
+    static func savePetExpressions(_ value: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(value, forKey: petExpressionsKey)
+    }
+
     static func loadIconOnly(defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: iconOnlyKey)
     }

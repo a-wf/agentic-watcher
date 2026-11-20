@@ -6,8 +6,9 @@ import SwiftUI
 /// the row for the current watcher activity) or a paw symbol. It animates
 /// only while the menu-bar popover is open and Reduce Motion is off; with
 /// Reduce Motion the first frame of the row is shown. The optional floating
-/// desktop pet (off by default, toggled in the pet panel) is a separate
-/// surface, see `FloatingPetCoordinator`.
+/// desktop pet (off by default, toggled in the pet panel with its size,
+/// click-through/drag and roaming controls) is a separate surface, see
+/// `FloatingPetCoordinator`.
 ///
 /// The controllers are injected as environment objects by the popover host
 /// (`CopilotAgentsMonitoringApp.swift`), so `AppModel` stays unchanged.
@@ -15,6 +16,7 @@ struct PetHeaderButton: View {
     @ObservedObject var model: AppModel
     @EnvironmentObject private var pets: PetController
     @EnvironmentObject private var floatingPet: FloatingPetCoordinator
+    @EnvironmentObject private var expressions: PetExpressionController
     let now: Date
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -30,6 +32,10 @@ struct PetHeaderButton: View {
                 animate: pets.popoverVisible && !reduceMotion
             )
             .frame(width: Self.size.width, height: Self.size.height)
+            .modifier(PetExpressionAccent(
+                overlay: pets.displaySheet == nil ? nil : expressions.overlay, reduceMotion: reduceMotion,
+                symbolSize: 8, bobHeight: 2
+            ))
             .overlay(alignment: .topTrailing) {
                 if pets.needsAttention {
                     Circle().fill(Theme.warning).frame(width: 6, height: 6).accessibilityHidden(true)
@@ -42,14 +48,17 @@ struct PetHeaderButton: View {
         .accessibilityLabel(accessibilityText(presentation))
         .accessibilityHint("Shows the pet panel: load, select, hide or remove pets.")
         .popover(isPresented: $pets.showsManager, arrowEdge: .bottom) {
-            PetManagerView(pets: pets, floatingPet: floatingPet, presentation: presentation)
+            PetManagerView(
+                model: model, pets: pets, floatingPet: floatingPet, expressions: expressions, presentation: presentation
+            )
         }
     }
 
     static func presentation(model: AppModel, now: Date) -> PetActivityPresentation {
         PetActivityResolver.resolve(
             frame: model.snapshot?.petActivity, generatedAt: model.snapshot?.generatedAt,
-            pollIntervalSeconds: model.settings.pollIntervalSeconds, now: now
+            pollIntervalSeconds: model.settings.pollIntervalSeconds, now: now,
+            acknowledgesCompletions: model.petCompletionReactions
         )
     }
 
@@ -111,8 +120,10 @@ struct PetSpriteView: View {
 /// remove), and the single "Load a Pet" entry point (ZIP file or Petdex
 /// page address). No store browsing.
 struct PetManagerView: View {
+    @ObservedObject var model: AppModel
     @ObservedObject var pets: PetController
     @ObservedObject var floatingPet: FloatingPetCoordinator
+    @ObservedObject var expressions: PetExpressionController
     let presentation: PetActivityPresentation
     @State private var pendingRemoval: String?
 
@@ -162,18 +173,38 @@ struct PetManagerView: View {
             .toggleStyle(.checkbox)
             .font(.system(size: 11))
             .disabled(pets.isBusy)
+            Toggle("React when a sub-agent finishes", isOn: $model.petCompletionReactions)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11))
+                .help("The pet briefly jumps when a sub-agent reports completion. Ongoing work still shows as working.")
+                .accessibilityHint("Briefly acknowledges a verified sub-agent completion seen while the watcher is running. It never means a session is done.")
+            if model.petCompletionReactions {
+                note("Only completions logged while the watcher is running and caught up count (never history, restarts or re-reads). If any session is working, the pet keeps working and only this text mentions it.")
+            }
+            Toggle("Expressive touches from a local model", isOn: Binding(
+                get: { expressions.isEnabled },
+                set: { expressions.setEnabled($0) }
+            ))
+            .toggleStyle(.checkbox)
+            .font(.system(size: 11))
+            .help("When the watcher sees new work or a finished sub-agent, a model on this Mac may add a brief nod or small symbol. The pet's status is unchanged.")
+            .accessibilityHint("Off by default. Uses only a local Ollama model and sends only event categories.")
+            if expressions.isEnabled {
+                note("Needs Ollama running on this Mac with the qwen2.5:1.5b model installed (for example `ollama pull qwen2.5:1.5b`); the app never installs or starts it. Only categories such as “work started” are sent to 127.0.0.1; no text, names, IDs or paths. Without the model nothing changes. Choices are not quality-tested.")
+            }
             Toggle("Show pet on the desktop", isOn: Binding(
                 get: { floatingPet.isEnabled },
                 set: { floatingPet.setEnabled($0) }
             ))
             .toggleStyle(.checkbox)
             .font(.system(size: 11))
-            .help("Shows the selected pet at the bottom-right of the screen, above app windows.")
-            .accessibilityHint("Shows the selected pet on the desktop. Clicks pass through it.")
+            .help("Shows the selected pet on the screen, above app windows.")
+            .accessibilityHint("Shows the selected pet on the desktop. It never takes focus.")
             if floatingPet.isEnabled {
                 note(pets.library.selected == nil
                      ? "Select a pet to show it on the desktop."
-                     : "Shown bottom-right above app windows (not over full-screen apps or system menus). Clicks pass through; it never takes focus.")
+                     : "Shown above app windows (not over full-screen apps or system menus); it never takes focus.")
+                desktopControls
             }
             if let error = pets.sheetError, pets.library.showsPet || floatingPet.isEnabled {
                 warning(error)
@@ -191,6 +222,58 @@ struct PetManagerView: View {
                 PetAttributionView(record: pet)
             }
         }
+    }
+
+    // MARK: Desktop pet
+
+    private var desktopControls: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("Size").font(.system(size: 11))
+                Picker("Size", selection: Binding(
+                    get: { floatingPet.size },
+                    set: { floatingPet.setSize($0) }
+                )) {
+                    ForEach(FloatingPetSize.allCases) { size in
+                        Text(verbatim: size.label)
+                            .accessibilityLabel(size.accessibilityName)
+                            .tag(size)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .accessibilityLabel("Desktop pet size")
+            }
+            Toggle("Clicks pass through the pet", isOn: Binding(
+                get: { floatingPet.clickThrough },
+                set: { floatingPet.setClickThrough($0) }
+            ))
+            .toggleStyle(.checkbox)
+            .font(.system(size: 11))
+            .help("Turn off to move the pet by dragging it.")
+            .accessibilityHint("When off, you can drag the desktop pet after resting the pointer on it briefly. Clicks on its transparent areas still reach the app behind it.")
+            note(floatingPet.clickThrough
+                 ? "Every click reaches the app behind the pet. Turn this off to drag the pet."
+                 : "To drag the pet, rest the pointer on it for a moment, then press and drag; the position is saved for that display. A click made the instant the pointer arrives may still reach the app behind, as do clicks on transparent areas.")
+            if floatingPet.savedPlacement != nil {
+                Button("Reset Position") { floatingPet.resetPosition() }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11))
+                    .accessibilityHint("Moves the desktop pet back to the bottom-right corner.")
+            }
+            Toggle("Let the pet wander", isOn: Binding(
+                get: { floatingPet.roams },
+                set: { floatingPet.setRoams($0) }
+            ))
+            .toggleStyle(.checkbox)
+            .font(.system(size: 11))
+            .accessibilityHint("The desktop pet slowly walks a short way left and right while Copilot is idle.")
+            if floatingPet.roams {
+                note("Walks a short way while Copilot is idle. Pauses during activity, imports, while you point at or drag it, while hidden, and with Reduce Motion.")
+            }
+        }
+        .padding(.leading, 18)
     }
 
     // MARK: Library

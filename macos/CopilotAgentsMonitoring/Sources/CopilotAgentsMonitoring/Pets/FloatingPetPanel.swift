@@ -10,11 +10,14 @@ final class FloatingPetPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-/// Production surface: one click-through, non-activating panel at the
-/// floating level (above ordinary app windows; no promise over system UI
-/// or full-screen spaces) on every normal desktop Space. It is created when
-/// the pet is shown and fully released (hosting view, delegate, window) on
-/// `close()`, which also stops the SwiftUI animation.
+/// Production surface: one non-activating panel exactly the pet's size at
+/// the floating level (above ordinary app windows; no promise over system
+/// UI or full-screen spaces) on every normal desktop Space. It ignores all
+/// mouse events except while the coordinator says the pointer is over an
+/// opaque part of the sprite (click-through off), so transparent pixels
+/// and background pass clicks to the app underneath. It is created when the
+/// pet is shown and fully released (hosting view, delegate, window) on
+/// `close()`, which also stops the SwiftUI animation. No cursor changes.
 @MainActor
 final class FloatingPetWindowSurface: NSObject, FloatingPetSurface, NSWindowDelegate {
     private var panel: FloatingPetPanel?
@@ -42,15 +45,21 @@ final class FloatingPetWindowSurface: NSObject, FloatingPetSurface, NSWindowDele
         panel.isFloatingPanel = true
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        panel.acceptsMouseMovedEvents = false
         panel.setAccessibilityElement(false)
 
+        let container = FloatingPetInteractionView(frame: NSRect(origin: .zero, size: frame.size))
+        container.content = content
+        container.autoresizingMask = [.width, .height]
+        container.setAccessibilityElement(false)
         let hosting = NSHostingView(rootView: FloatingPetView(content: content))
         // The panel's size is fixed by placement; SwiftUI must not resize it.
         hosting.sizingOptions = []
-        hosting.frame = NSRect(origin: .zero, size: frame.size)
+        hosting.frame = container.bounds
         hosting.autoresizingMask = [.width, .height]
         hosting.setAccessibilityElement(false)
-        panel.contentView = hosting
+        container.addSubview(hosting)
+        panel.contentView = container
 
         super.init()
         panel.delegate = self
@@ -64,11 +73,20 @@ final class FloatingPetWindowSurface: NSObject, FloatingPetSurface, NSWindowDele
         panel?.setFrame(frame, display: true)
     }
 
+    /// Only toggles whether the window server delivers pointer events to
+    /// this panel; it never activates the app or makes the panel key.
+    func setCapturesPointer(_ captures: Bool) {
+        guard let panel, panel.ignoresMouseEvents == captures else { return }
+        panel.ignoresMouseEvents = !captures
+    }
+
     func close() {
         guard let panel else { return }
         self.panel = nil
         panel.delegate = nil
+        panel.ignoresMouseEvents = true
         panel.orderOut(nil)
+        (panel.contentView as? FloatingPetInteractionView)?.content = nil
         panel.contentView = nil
         panel.close()
         content?.isOccluded = false
@@ -81,16 +99,68 @@ final class FloatingPetWindowSurface: NSObject, FloatingPetSurface, NSWindowDele
     }
 }
 
-/// The shared sprite view at 96×104 pt. It animates unless Reduce Motion is
-/// on (first frame of the row) or the panel is occluded. No hit testing.
+/// Receives the panel's pointer events (only delivered while the panel
+/// captures the pointer) and forwards a press-drag-release on the sprite to
+/// the coordinator in screen coordinates. Clicks without a drag do nothing;
+/// there are no menus, popovers, cursor changes or activation.
+@MainActor
+final class FloatingPetInteractionView: NSView {
+    weak var content: FloatingPetContent?
+    private var tracking = false
+
+    override var isFlipped: Bool { false }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override var acceptsFirstResponder: Bool { false }
+
+    /// The panel is never key: the first click must start the drag.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    /// One target for the whole panel (`point` is in the superview's
+    /// coordinates); the SwiftUI view never hit-tests. Which pixels may
+    /// receive events at all is decided by `setCapturesPointer`.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        frame.contains(point) ? self : nil
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        tracking = content?.interaction?.floatingPetDragBegan(at: NSEvent.mouseLocation) ?? false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard tracking else { return }
+        content?.interaction?.floatingPetDragMoved(to: NSEvent.mouseLocation)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard tracking else { return }
+        tracking = false
+        content?.interaction?.floatingPetDragEnded(at: NSEvent.mouseLocation)
+    }
+
+    // Secondary buttons are swallowed (no context menu) while captured.
+    override func rightMouseDown(with event: NSEvent) {}
+    override func otherMouseDown(with event: NSEvent) {}
+    override func menu(for event: NSEvent) -> NSMenu? { nil }
+}
+
+/// The shared sprite view, filling the panel (aspect-fit). It animates
+/// unless Reduce Motion is on (first frame of the row) or the panel is
+/// occluded. No SwiftUI hit testing; pointer handling is AppKit's.
 struct FloatingPetView: View {
     @ObservedObject var content: FloatingPetContent
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        PetSpriteView(sheet: content.sheet, state: content.state, animate: !reduceMotion && !content.isOccluded)
-            .frame(width: FloatingPetPlacement.size.width, height: FloatingPetPlacement.size.height)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+        GeometryReader { geometry in
+            PetSpriteView(sheet: content.sheet, state: content.state, animate: !reduceMotion && !content.isOccluded)
+                .frame(width: geometry.size.width, height: geometry.size.height)
+                // Optional local-model accent; never during a drag.
+                .modifier(PetExpressionAccent(
+                    overlay: content.isDragging ? nil : content.expression, reduceMotion: reduceMotion,
+                    symbolSize: max(10, geometry.size.width * 0.18), bobHeight: 3
+                ))
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }

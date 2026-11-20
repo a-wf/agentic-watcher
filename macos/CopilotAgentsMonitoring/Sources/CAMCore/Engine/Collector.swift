@@ -28,6 +28,16 @@ public final class Collector {
     /// Pet activity marks (type/agentId-presence/timestamp only), memory
     /// only, merged after each slice's store commit (see `PetActivity.swift`).
     private var petActivity = PetActivityProjection()
+    /// Anonymous sub-agent completion reactions and their per-agent dedup
+    /// digests, memory only, applied after each slice's store commit (see
+    /// `PetReactions.swift`).
+    private var petReactions = PetReactionLog()
+    /// Anonymous live categories for the optional expression accents,
+    /// memory only, from committed live slices (see `PetLiveEvents.swift`).
+    private var petLiveEvents = PetLiveEventLog()
+    /// Session logs verified read to their end in this process (memory
+    /// only): only a slice continuing one of these exactly is live.
+    private var petLiveBoundaries = BoundedFIFOMap<CursorKey, PetLiveBoundary>(capacity: PetLiveBoundary.capacity)
     private var sessionTitles: [String: WorkspaceTitle] = [:]
     private var lastTitleKey: String?
     /// Saved names from `~/.copilot-sessions`, exact eligible session keys
@@ -124,6 +134,9 @@ public final class Collector {
         storeStatus = baseStoreStatus
         details.removeAll()
         petActivity.removeAll()
+        petReactions.removeAll()
+        petLiveEvents.removeAll()
+        petLiveBoundaries.removeAll()
         sessionTitles.removeAll()
         lastTitleKey = nil
         clearSavedNames(status: .notChecked)
@@ -196,6 +209,8 @@ public final class Collector {
                     lastTitleKey = nil
                     details.removeAllMainExcerpts()
                     refreshSavedNames(eligible: [])
+                    // No continuity proof while the root is unavailable.
+                    petLiveBoundaries.removeAll()
                 }
                 var coverage = SourceCoverage(kind: kind, rootStatus: status)
                 coverage.finalize()
@@ -228,6 +243,15 @@ public final class Collector {
                 if kind == .sessionEvents { sessionListingIncomplete = true }
             } else {
                 completelyListed.insert(kind)
+                if kind == .sessionEvents {
+                    // A log absent from a complete listing loses its live
+                    // proof (memory only; cursors are untouched). Incomplete
+                    // listings change nothing.
+                    let listed = Set(discovery.files.map { CursorKey(kind: kind, relativePath: $0.relativePath) })
+                    for stale in petLiveBoundaries.keys where !listed.contains(stale) {
+                        petLiveBoundaries.remove(stale)
+                    }
+                }
             }
             var coverage = SourceCoverage(kind: kind, rootStatus: .available)
             coverage.filesDiscovered = discovery.files.count
@@ -993,6 +1017,14 @@ public final class Collector {
         if let existing, existing.identity == file.stat.identity, existing.sizeAtCommit == file.stat.size,
            existing.changeTimeNanos != 0, existing.changeTimeNanos == file.stat.changeTimeNanos {
             outcome.readState = Self.readState(for: existing, size: file.stat.size)
+            // Unchanged since a commit that examined every byte: appends
+            // after this point are new (e.g. the first pass after launch).
+            if file.kind == .sessionEvents, !existing.inOversizeRecord, !petLiveBoundaries.contains(key) {
+                petLiveBoundaries.set(key, PetLiveBoundary(
+                    identity: existing.identity, generation: existing.generation, offset: existing.offset,
+                    historicalEnd: existing.sizeAtCommit
+                ))
+            }
             return outcome
         }
         if budget <= 0 {
@@ -1049,6 +1081,8 @@ public final class Collector {
         var counters = SourceCounters()
         // Pet activity for this slice; applied only if the commit succeeds.
         var activity = PetActivityObserver()
+        var reactionSignals = PetReactionObserver()
+        var liveActivity = PetLiveActivityObserver()
         let sessionKey = file.sessionKey
         if file.kind == .sessionEvents, let sessionKey {
             // Follow-up signals fold onto the stored state in event order.
@@ -1062,6 +1096,18 @@ public final class Collector {
             delta.followUps = stored
         }
         let start = cursor.offset
+        // Live only when continuing, from exactly its offset, a read of the
+        // same identity and generation verified caught up in this process.
+        let candidateBoundary = file.kind == .sessionEvents && start > 0 && !cursor.inOversizeRecord
+            ? petLiveBoundaries[key] : nil
+        let liveBoundary = candidateBoundary.flatMap {
+            $0.identity == cursor.identity && $0.generation == cursor.generation && $0.offset == start ? $0 : nil
+        }
+        let liveSlice = liveBoundary != nil
+        // The first line of a live slice starting inside an already-present
+        // tail is history (a blank first line makes the next record history
+        // too: conservative). Counted for every line, before parsing.
+        var historicalLines = liveBoundary?.firstRecordIsHistorical == true ? 1 : 0
         // OTel span de-duplication is staged and only adopted after the
         // commit succeeds, so a rolled-back slice can be retried without its
         // spans being mistaken for duplicates.
@@ -1077,11 +1123,14 @@ public final class Collector {
             maxRecordBytes: settings.maxRecordBytes,
             byteBudget: budget,
             onOversizeRecord: { prefix in
+                if historicalLines > 0 { historicalLines -= 1 }
                 if file.kind == .sessionEvents, SessionEventAdapter.oversizeMayBeMainShutdown(prefix) {
                     oversizeMayBeShutdown = true
                 }
             }
         ) { line in
+            let historicalLine = historicalLines > 0
+            if historicalLine { historicalLines -= 1 }
             autoreleasepool {
                 switch JSONFields.parse(line) {
                 case .malformed: counters.malformed += 1
@@ -1095,6 +1144,10 @@ public final class Collector {
                                 counters: &counters, now: now
                             )
                             activity.observe(object, now: now)
+                            reactionSignals.observe(
+                                object, sessionKey: sessionKey, now: now, historical: historicalLine
+                            )
+                            if liveSlice, !historicalLine { liveActivity.observe(object, now: now) }
                         }
                     case .otel:
                         OTelSpanAdapter.apply(object, delta: &delta, dedup: &stagedDedup, counters: &counters)
@@ -1145,6 +1198,36 @@ public final class Collector {
             spanDedup = stagedDedup
             if file.kind == .sessionEvents, let sessionKey {
                 petActivity.commit(activity, sessionKey: sessionKey, now: now)
+                let followUps = delta.followUps
+                let reactionTokenBefore = petReactions.reactions.last?.token ?? 0
+                petReactions.apply(reactionSignals, live: liveSlice, now: now) { agent in
+                    guard let state = followUps[FollowUpKey(sessionKey: sessionKey, agentDigest: agent)] else { return false }
+                    return state.callDigest != nil && !state.linkConflict
+                }
+                if liveSlice {
+                    petLiveEvents.apply(liveActivity, sessionKey: sessionKey, now: now)
+                } else {
+                    petLiveEvents.noteObservedWork(
+                        sessionKey: sessionKey, work: activity.marks.rootWork,
+                        childWork: activity.marks.childWork, now: now
+                    )
+                }
+                petLiveEvents.appendCompletions(
+                    petReactions.reactions.filter { $0.token > reactionTokenBefore }.count, now: now
+                )
+                if !read.readFailed, !cursor.inOversizeRecord, cursor.sizeAtCommit >= info.size {
+                    // A live slice keeps the earlier historical end (its own
+                    // bytes are new); any other slice makes everything it
+                    // examined history, including an unterminated tail.
+                    let historicalEnd = liveBoundary.map { min($0.historicalEnd, cursor.sizeAtCommit) }
+                        ?? cursor.sizeAtCommit
+                    petLiveBoundaries.set(key, PetLiveBoundary(
+                        identity: cursor.identity, generation: cursor.generation, offset: cursor.offset,
+                        historicalEnd: historicalEnd
+                    ))
+                } else {
+                    petLiveBoundaries.remove(key)
+                }
             }
             outcome.cursor = cursor
             outcome.committedData = !delta.isEmpty
@@ -1500,6 +1583,10 @@ public final class Collector {
             },
             ingestionPaused: ingestionPaused
         )
+        petReactions.prune(now: now)
+        snapshot.petActivity.reactions = petReactions.recent(now: now)
+        petLiveEvents.prune(now: now)
+        snapshot.petActivity.liveEvents = petLiveEvents.recent(now: now)
         return snapshot
     }
 

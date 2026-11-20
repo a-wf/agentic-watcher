@@ -427,7 +427,9 @@ enum SessionEventAdapter {
     }
 
     /// `arguments` may be an object or (unverified) a JSON-encoded string.
-    private static func argumentsObject(_ value: Any?) -> [String: Any]? {
+    /// Internal: the pet reaction observer reads `write_agent` resumes the
+    /// same way (`PetReactions.swift`).
+    static func argumentsObject(_ value: Any?) -> [String: Any]? {
         if let object = JSONFields.dictionary(value) { return object }
         if let string = value as? String, let data = string.data(using: .utf8),
            case .object(let object) = JSONFields.parse(data) {

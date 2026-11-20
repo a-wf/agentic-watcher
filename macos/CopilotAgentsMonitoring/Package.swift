@@ -14,6 +14,10 @@
 // The optional pet panel adds one more manual-only exception: after explicit
 // "Look Up" / "Download & Add" presses, the fixed Petdex manifest and one approved
 // pet ZIP (exact hosts, bounded; see Sources/CAMCore/Pets/PetdexRemote.swift).
+// The optional, off-by-default pet expression accents may send one bounded,
+// category-only request to a local Ollama server on the loopback address only
+// (http://127.0.0.1:11434/api/generate; no other host, proxy, cookie, cache or
+// redirect; see Sources/CAMCore/Pets/OllamaExpressionClient.swift).
 // Process execution has one
 // narrow, opt-in exception: the optional RTK diagnostics card runs a user-approved
 // `rtk gain --all --format json` once per explicit "Refresh RTK" press (no shell,

@@ -23,6 +23,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pets: PetController?
     /// Optional floating desktop pet (off by default); shares `pets`.
     private var floatingPet: FloatingPetCoordinator?
+    /// Optional local-model pet accents (off by default).
+    private var expressions: PetExpressionController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Menu-bar accessory: no Dock icon or automatic main window. A SwiftPM
@@ -33,7 +35,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.pets = pets
         let floatingPet = FloatingPetCoordinator(pets: pets, activity: .model(model))
         self.floatingPet = floatingPet
-        statusController = StatusPopoverController(model: model, pets: pets, floatingPet: floatingPet)
+        let expressions = PetExpressionController(
+            inputs: .app(model: model, pets: pets, floatingPet: floatingPet), floatingContent: floatingPet.content
+        )
+        self.expressions = expressions
+        statusController = StatusPopoverController(
+            model: model, pets: pets, floatingPet: floatingPet, expressions: expressions
+        )
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -43,7 +51,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         // The floating pet goes first (panel, clock, observers), so nothing
         // reacts to the pet shutdown below. Quit has already stopped the
-        // collector (`AppModel.quit()`) before termination.
+        // collector (`AppModel.quit()`) before termination. Expression
+        // accents go first of all (cancels any local-model request).
+        expressions?.shutdown()
         floatingPet?.shutdown()
         pets?.shutdown()
         statusController?.shutdown()
@@ -63,12 +73,14 @@ private struct PopoverPanel: View {
     @ObservedObject var presentation: PopoverPresentation
     let pets: PetController
     let floatingPet: FloatingPetCoordinator
+    let expressions: PetExpressionController
     let togglePin: () -> Void
 
     var body: some View {
         PanelView(model: model, isPinned: presentation.isPinned, togglePin: togglePin)
             .environmentObject(pets)
             .environmentObject(floatingPet)
+            .environmentObject(expressions)
     }
 }
 
@@ -134,7 +146,7 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
     private var anchorPanel: PopoverAnchorPanel?
     private var isReanchoring = false
 
-    init(model: AppModel, pets: PetController, floatingPet: FloatingPetCoordinator) {
+    init(model: AppModel, pets: PetController, floatingPet: FloatingPetCoordinator, expressions: PetExpressionController) {
         self.model = model
         self.pets = pets
         super.init()
@@ -143,7 +155,9 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
         popover.delegate = self
         popover.contentSize = NSSize(width: PanelView.contentWidth, height: PanelView.contentHeight)
         popover.contentViewController = NSHostingController(rootView:
-            PopoverPanel(model: model, presentation: presentation, pets: pets, floatingPet: floatingPet) { [weak self] in
+            PopoverPanel(
+                model: model, presentation: presentation, pets: pets, floatingPet: floatingPet, expressions: expressions
+            ) { [weak self] in
                 self?.togglePin()
             }
         )

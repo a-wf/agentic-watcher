@@ -32,6 +32,8 @@ import Foundation
 //   root opening and shutdown) seed the projection; the kinds of records
 //   read before the restart are unknown, so work is detected again only
 //   from newly read records.
+// - Optional sub-agent completion reactions (`PetReactions.swift`) ride
+//   along in the frame; they never change these marks or states.
 
 /// Record types per signal. Only `verified` is used in production.
 public struct PetActivitySignals: Sendable, Equatable {
@@ -285,10 +287,30 @@ public struct PetActivityFrame: Sendable, Equatable {
     public var sessions: [PetSessionActivityMarks]
     /// Ingestion is paused (history store unreadable/unwritable).
     public var ingestionPaused: Bool
+    /// Recent anonymous completion reactions (kind, time, token only; see
+    /// `PetReactions.swift`). Never changes session states or counts.
+    public var reactions: [PetReaction]
+    /// Recent anonymous live categories, oldest first (only for the optional
+    /// expression accents; see `PetLiveEvents.swift`). Never changes states.
+    public var liveEvents: [PetLiveEvent]
 
-    public init(sessions: [PetSessionActivityMarks], ingestionPaused: Bool) {
+    public init(
+        sessions: [PetSessionActivityMarks], ingestionPaused: Bool, reactions: [PetReaction] = [],
+        liveEvents: [PetLiveEvent] = []
+    ) {
         self.sessions = sessions
         self.ingestionPaused = ingestionPaused
+        self.reactions = reactions
+        self.liveEvents = liveEvents
+    }
+
+    /// Latest reaction detected within `PetReaction.displayLifetime` of
+    /// `now` (not later than `now`).
+    public func acknowledgedReaction(now: Date) -> PetReaction? {
+        reactions.filter {
+            let age = now.timeIntervalSince($0.at)
+            return age >= 0 && age <= PetReaction.displayLifetime
+        }.max { $0.at != $1.at ? $0.at < $1.at : $0.token < $1.token }
     }
 
     public static let empty = PetActivityFrame(sessions: [], ingestionPaused: false)
@@ -326,8 +348,14 @@ public enum PetActivityResolver {
         max(minimumStaleSeconds, TimeInterval(max(pollIntervalSeconds, 1)) * 3 + 30)
     }
 
+    /// - Parameter acknowledgesCompletions: the user opted in to sub-agent
+    ///   completion reactions (off by default). Startup, paused and stale
+    ///   states always come first; while any session is working the work
+    ///   state is kept (the reaction only adds a sentence to the detail);
+    ///   otherwise a recent reaction briefly shows `jumping`.
     public static func resolve(
-        frame: PetActivityFrame?, generatedAt: Date?, pollIntervalSeconds: Int, now: Date
+        frame: PetActivityFrame?, generatedAt: Date?, pollIntervalSeconds: Int, now: Date,
+        acknowledgesCompletions: Bool = false
     ) -> PetActivityPresentation {
         guard let frame, let generatedAt else {
             return PetActivityPresentation(
@@ -349,10 +377,18 @@ public enum PetActivityResolver {
         }
         let summary = frame.summary(now: now)
         let note = "Turn ends are not a verified signal yet: work counts until 10 minutes pass without a new turn or tool start."
+        let reaction = acknowledgesCompletions ? frame.acknowledgedReaction(now: now) : nil
         if summary.count(.working) > 0 {
+            let finished = reaction == nil ? "" : "A sub-agent reported completion just now; work continues. "
             return PetActivityPresentation(
                 state: .running, headline: "Working",
-                detail: "\(sessions(summary.count(.working))) with a turn or tool start in the last 10 minutes. \(note)"
+                detail: "\(finished)\(sessions(summary.count(.working))) with a turn or tool start in the last 10 minutes. \(note)"
+            )
+        }
+        if reaction != nil {
+            return PetActivityPresentation(
+                state: .jumping, headline: "Sub-agent finished",
+                detail: "A sub-agent reported completion just now. This does not mean its session or other work is done."
             )
         }
         if summary.count(.opened) > 0 {
