@@ -262,13 +262,15 @@ struct AccountingHistoryStrip: View {
                                     .foregroundStyle(Theme.textPrimary)
                                     .frame(maxHeight: .infinity, alignment: .top)
                             }
+                            .frame(height: 48)
                             Text(Format.dayLabel(day.day))
                                 .font(.system(size: 8.5, design: .rounded))
                                 .foregroundStyle(Theme.textTertiary)
                         }
+                        .frame(maxWidth: .infinity)
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .buttonStyle(.plain)
                     .frame(maxWidth: .infinity)
                     .overlay(RoundedRectangle(cornerRadius: 4).stroke(selectedDay == day.day ? Theme.measured : Color.clear))
                     .help(summary(day))
