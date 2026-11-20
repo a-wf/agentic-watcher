@@ -3,11 +3,13 @@ import CAMCore
 import SwiftUI
 
 /// Header button between Tokens and Pin: the selected pet at calm rest,
-/// with bounded live acknowledgments, or a paw symbol. It animates
+/// with bounded 3 s live acknowledgments (and, above Discreet, an occasional
+/// meaningless 3–10 s resting cue), all checked on the header's existing
+/// 1 s timeline and snapshot changes, or a paw symbol. It animates
 /// only while the menu-bar popover is open and Reduce Motion is off; with
 /// Reduce Motion the first frame of the row is shown. The optional floating
 /// desktop pet (off by default, toggled in the pet panel with its size,
-/// click-through/drag and roaming controls) is a separate surface, see
+/// direct dragging and roaming controls) is a separate surface, see
 /// `FloatingPetCoordinator`.
 ///
 /// The controllers are injected as environment objects by the popover host
@@ -30,7 +32,8 @@ struct PetHeaderButton: View {
             PetSpriteView(
                 sheet: pets.displaySheet, state: PetVisualRhythm.restState(for: presentation.state),
                 animate: pets.popoverVisible && !reduceMotion,
-                acknowledgment: rhythm.acknowledgment
+                acknowledgment: rhythm.displayedCue,
+                resuming: rhythm.resumingCue
             )
             .frame(width: Self.size.width, height: Self.size.height)
             .modifier(PetExpressionAccent(
@@ -57,7 +60,10 @@ struct PetHeaderButton: View {
                            ? "Returns to the Agents page."
                            : "Shows the Pets page: load, select, hide or remove pets.")
         .onAppear { observeRhythm(canAnimate: false) }
-        .onDisappear { rhythm.suspend() }
+        .onDisappear {
+            rhythm.suspend()
+            rhythm.resetAmbient()
+        }
         .onChange(of: model.snapshot?.generatedAt) { _ in observeRhythm(canAnimate: canAnimate) }
         .onChange(of: pets.popoverVisible) { _ in observeRhythm(canAnimate: false) }
         .onChange(of: pets.library.selectedID) { _ in observeRhythm(canAnimate: false) }
@@ -66,6 +72,12 @@ struct PetHeaderButton: View {
         .onChange(of: reduceMotion) { _ in observeRhythm(canAnimate: false) }
         .onChange(of: presentation.state) { _ in observeRhythm(canAnimate: canAnimate) }
         .onChange(of: model.petCompletionReactions) { _ in observeRhythm(canAnimate: canAnimate) }
+        // The existing 1 s header timeline only advances time (an unchanged
+        // snapshot yields no events): it retires ended cues, hands a held
+        // event over after ambient's 3 s and checks ambient. A frequency
+        // change restarts the ambient wait.
+        .onChange(of: now) { _ in observeRhythm(canAnimate: canAnimate) }
+        .onChange(of: model.petReactionFrequency) { _ in observeRhythm(canAnimate: canAnimate) }
     }
 
     private var canAnimate: Bool {
@@ -78,7 +90,17 @@ struct PetHeaderButton: View {
         let date = Date()
         rhythm.observe(
             Self.rhythmSnapshot(model: model), factualState: Self.presentation(model: model, now: date).state,
-            completionReactions: model.petCompletionReactions, canAnimate: canAnimate, now: date
+            completionReactions: model.petCompletionReactions, canAnimate: canAnimate, now: date,
+            reactionCooldown: model.petReactionFrequency.cooldown
+        )
+        observeAmbient(canAnimate: canAnimate, at: date)
+    }
+
+    private func observeAmbient(canAnimate: Bool, at date: Date = Date()) {
+        rhythm.observeAmbient(
+            interval: model.petReactionFrequency.ambientInterval,
+            factualState: Self.presentation(model: model, now: date).state,
+            canAnimate: canAnimate, now: date
         )
     }
 
@@ -114,21 +136,26 @@ struct PetHeaderButton: View {
     }
 }
 
-/// Calm Idle is a static first frame, not a fake sleep row. Live cues use
-/// one cycle from their own start; health/intentional locomotion keep their rows.
+/// Calm Idle is a static first frame, not a fake sleep row. Live cues and
+/// the optional ambient Idle cue loop their row from their own (virtual)
+/// start for their bounded duration (the timeline runs only while a cue
+/// value is set); a paused ambient cue (`resuming`) takes over exactly when
+/// the event cue ends. Health/intentional locomotion keep their rows.
 struct PetSpriteView: View {
     let sheet: PetSpriteSheet?
     let state: PetAnimationState
     let animate: Bool
     var acknowledgment: PetVisualAcknowledgment? = nil
+    var resuming: PetVisualAcknowledgment? = nil
 
     var body: some View {
         if let sheet {
-            if animate && (state != .idle || acknowledgment != nil) {
+            if animate && (state != .idle || acknowledgment != nil || resuming != nil) {
                 TimelineView(.animation(minimumInterval: 1.0 / 20, paused: false)) { context in
                     if state != .waiting, state != .failed,
-                       let acknowledgment, let row = acknowledgment.state(at: context.date) {
-                        frame(sheet, state: row, index: acknowledgment.frameIndex(at: context.date))
+                       let cue = [acknowledgment, resuming].compactMap({ $0 })
+                           .first(where: { $0.state(at: context.date) != nil }) {
+                        frame(sheet, state: cue.row, index: cue.frameIndex(at: context.date))
                     } else {
                         frame(sheet, state: state, index: state == .idle ? 0
                               : state.frameIndex(elapsed: context.date.timeIntervalSinceReferenceDate))
@@ -240,13 +267,31 @@ struct PetManagerView: View {
             .toggleStyle(.checkbox)
             .font(.system(size: 11))
             .disabled(pets.isBusy)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Reaction frequency").font(.system(size: 11))
+                HStack(spacing: 8) {
+                    Text("Discreet").font(.system(size: 10.5))
+                        .accessibilityHidden(true)
+                    Slider(value: Binding(
+                        get: { model.petReactionFrequency.level },
+                        set: { model.petReactionFrequency = PetReactionFrequency(level: $0) }
+                    ), in: 0...2, step: 1)
+                    .accessibilityLabel("Pet reaction frequency")
+                    .accessibilityValue(model.petReactionFrequency.accessibilityValue)
+                    .accessibilityHint("Adjusts the minimum gap between brief reactions to fresh Copilot activity in the header and on the desktop. Above Discreet the pet also stirs at rest now and then; that resting animation is not activity. Neither changes status, creates activity or affects how often the watcher scans.")
+                    Text("Frequent").font(.system(size: 10.5))
+                        .accessibilityHidden(true)
+                }
+                .help("Activity reactions play for 3 seconds, only for fresh Copilot activity, with at least 15 seconds (Discreet), 8 seconds (Moderate) or 6 seconds (Frequent) between starts. Resting animation: none at Discreet; 3 to 10 seconds at most about every 45 seconds (Moderate) or 20 seconds (Frequent), only while the pet is visible. Polling fallback in Settings is separate.")
+                note("3-second reactions to fresh Copilot activity, from discreet to frequent; hidden events and events during the gap never replay. Moderate and Frequent also add a 3–10 second resting animation now and then. It means nothing happened: a reaction may pause it after 3 seconds, and it then continues where it left off. Discreet keeps rest still.")
+            }
             Toggle("React when a sub-agent finishes", isOn: $model.petCompletionReactions)
                 .toggleStyle(.checkbox)
                 .font(.system(size: 11))
                 .help("The pet may jump once for a fresh verified sub-agent completion. Working status stays unchanged.")
                 .accessibilityHint("Briefly acknowledges a verified sub-agent completion seen while the watcher is running. It never means a session is done.")
             if model.petCompletionReactions {
-                note("Only fresh completions logged while the watcher is running and caught up count (never history, restarts or re-reads). A single jump acknowledges that sub-agent, not overall success; Working text stays factual. Hidden surfaces and events during the 15-second visual cooldown do not replay.")
+                note("Only fresh completions logged while the watcher is running and caught up count (never history, restarts or re-reads). A single jump acknowledges that sub-agent, not overall success; Working text stays factual. Hidden surfaces and events during the selected visual cooldown do not replay.")
             }
             if let localModels = expressions.localModels {
                 PetExpressionSettingsView(expressions: expressions, localModels: localModels)
@@ -304,17 +349,7 @@ struct PetManagerView: View {
                 .fixedSize()
                 .accessibilityLabel("Desktop pet size")
             }
-            Toggle("Clicks pass through the pet", isOn: Binding(
-                get: { floatingPet.clickThrough },
-                set: { floatingPet.setClickThrough($0) }
-            ))
-            .toggleStyle(.checkbox)
-            .font(.system(size: 11))
-            .help("Turn off to move the pet by dragging it.")
-            .accessibilityHint("When off, you can drag the desktop pet after resting the pointer on it briefly. Clicks on its transparent areas still reach the app behind it.")
-            note(floatingPet.clickThrough
-                 ? "Every click reaches the app behind the pet. Turn this off to drag the pet."
-                 : "To drag the pet, rest the pointer on it for a moment, then press and drag; the position is saved for that display. A click made the instant the pointer arrives may still reach the app behind, as do clicks on transparent areas.")
+            note("To drag the pet, rest the pointer on it for a moment, then press and drag; the position is saved for that display. A click made the instant the pointer arrives may still reach the app behind, as do clicks on transparent areas.")
             if floatingPet.savedPlacement != nil {
                 Button("Reset Position") { floatingPet.resetPosition() }
                     .buttonStyle(.borderless)

@@ -149,6 +149,15 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Shared header/desktop visual cadence. Edits only persist the choice:
+    /// they do not observe events or start a reaction.
+    @Published var petReactionFrequency: PetReactionFrequency = PresentationPreferences.loadPetReactionFrequency() {
+        didSet {
+            guard petReactionFrequency != oldValue else { return }
+            PresentationPreferences.savePetReactionFrequency(petReactionFrequency)
+        }
+    }
+
     /// Order of each session's completed sub-agents; one global persisted
     /// choice (`completedSubagentSort.v1`).
     @Published var completedSubagentSort: CompletedSubagentSort {

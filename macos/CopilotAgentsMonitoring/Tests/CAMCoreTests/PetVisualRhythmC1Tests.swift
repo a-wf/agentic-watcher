@@ -29,11 +29,21 @@ final class PetVisualRhythmC1Tests: XCTestCase {
     private func observe(
         _ rhythm: inout PetVisualRhythm, _ snapshot: PetExpressionSnapshot?,
         state: PetAnimationState = .running, completions: Bool = false,
-        canAnimate: Bool = true, now: TimeInterval
+        canAnimate: Bool = true, now: TimeInterval, cooldown: TimeInterval = PetVisualRhythm.cooldown
     ) {
         rhythm.observe(
             snapshot, factualState: state, completionReactions: completions,
-            canAnimate: canAnimate, now: date(now)
+            canAnimate: canAnimate, now: date(now), reactionCooldown: cooldown
+        )
+    }
+
+    private func observeAmbient(
+        _ rhythm: inout PetVisualRhythm, interval: TimeInterval? = 20,
+        state: PetAnimationState = .running, canAnimate: Bool = true, now: TimeInterval,
+        random: (ClosedRange<Double>) -> Double = { $0.lowerBound }
+    ) {
+        rhythm.observeAmbient(
+            interval: interval, factualState: state, canAnimate: canAnimate, now: date(now), random: random
         )
     }
 
@@ -77,13 +87,13 @@ final class PetVisualRhythmC1Tests: XCTestCase {
         XCTAssertNil(rhythm.acknowledgment, "Inactivity expiry is not completion")
     }
 
-    func testEveryFreshLiveCategoryMapsToOneCycleStartingAtAcceptanceNotWallClockPhase() throws {
-        let cases: [(PetExpressionEvent, PetAnimationState, TimeInterval)] = [
-            (.workStarted, .running, 0.820), (.workAdded, .running, 0.820),
-            (.subagentActive, .running, 0.820), (.sessionOpened, .waving, 0.700),
-            (.subagentCompleted, .jumping, 0.840)
+    func testEveryFreshLiveCategoryLoopsForThreeSecondsFromAcceptanceNotWallClockPhase() throws {
+        let cases: [(PetExpressionEvent, PetAnimationState)] = [
+            (.workStarted, .running), (.workAdded, .running),
+            (.subagentActive, .running), (.sessionOpened, .waving), (.subagentCompleted, .jumping)
         ]
-        for (kind, row, duration) in cases {
+        for (kind, row) in cases {
+            let duration = 3.0
             var rhythm = PetVisualRhythm()
             observe(&rhythm, snapshot(40), completions: true, now: 40)
             let start = 42.137
@@ -93,13 +103,20 @@ final class PetVisualRhythmC1Tests: XCTestCase {
             XCTAssertEqual(cue.startedAt, date(start))
             XCTAssertEqual(cue.duration, duration)
             XCTAssertEqual(cue.frameIndex(at: date(start)), 0)
+            let cycle = Double(row.loopMilliseconds) / 1_000
+            // Stay inside a frame, not on a boundary whose Double rounding
+            // differs after adding an entire atlas cycle.
+            XCTAssertEqual(cue.frameIndex(at: date(start + cycle * 0.3125)),
+                           cue.frameIndex(at: date(start + cycle * 1.3125)), "The real cue loops its atlas row")
             XCTAssertEqual(cue.state(at: date(start + duration - 0.0001)), row)
             XCTAssertNil(cue.state(at: date(start + duration + 0.0001)))
         }
     }
 
     func testCanonicalCycleVisitsEveryFrameOnceAndNeverWrapsOrRunsBeforeAcceptance() {
-        for (row, duration) in [(PetAnimationState.running, 0.820), (.waving, 0.700), (.jumping, 0.840)] {
+        for (row, duration) in [
+            (PetAnimationState.running, 0.820), (.waving, 0.700), (.jumping, 0.840), (.idle, 1.100)
+        ] {
             let cue = PetVisualAcknowledgment(row: row, startedAt: date(0))
             XCTAssertEqual(cue.duration, duration)
             XCTAssertNil(cue.state(at: date(-0.001)))
@@ -126,7 +143,7 @@ final class PetVisualRhythmC1Tests: XCTestCase {
         )
         observe(&rhythm, committed, now: 0)
         let cue = try XCTUnwrap(rhythm.acknowledgment)
-        for seconds in [0.820, 1.0, 4.999] {
+        for seconds in [3.0, 3.001, 4.999] {
             let factual = PetActivityResolver.resolve(
                 frame: committed.frame, generatedAt: committed.generatedAt,
                 pollIntervalSeconds: 5, now: date(seconds)
@@ -172,13 +189,18 @@ final class PetVisualRhythmC1Tests: XCTestCase {
         let duringCycle = event(.subagentCompleted, 2, at: 0.1)
         observe(&rhythm, snapshot(0.1, events: [duringCycle]), completions: true, now: 0.1)
         XCTAssertEqual(rhythm.acknowledgment, original, "Noise cannot replace or extend the cycle")
-        XCTAssertNil(original.state(at: date(0.820)))
+        XCTAssertNil(original.state(at: date(3)))
         for second in 1..<15 {
             let seconds = Double(second)
             observe(&rhythm, snapshot(seconds, events: [
                 event(.subagentCompleted, UInt64(second + 2), at: seconds)
             ]), completions: true, now: seconds)
-            XCTAssertNil(rhythm.acknowledgment, "Cooldown drops rather than queues at \(second) s")
+            if second < 3 {
+                XCTAssertEqual(rhythm.acknowledgment, original, "The existing cue lasts the full three seconds")
+            } else {
+                XCTAssertNil(rhythm.acknowledgment, "Cooldown drops rather than queues at \(second) s")
+            }
+            XCTAssertNil(rhythm.pending, "Events during a real cue/cooldown cannot chain")
         }
         let latest = event(.sessionOpened, 17, at: 14.999)
         let noisy = snapshot(14.999, events: [latest])
@@ -273,5 +295,294 @@ final class PetVisualRhythmC1Tests: XCTestCase {
         observe(&desktop, snapshot(3, events: [event(.sessionOpened, 2, at: 3)]), now: 3)
         XCTAssertEqual(desktop.acknowledgment?.row, .waving)
         XCTAssertEqual(header.acknowledgment?.startedAt, date(1))
+    }
+
+    func testSelectedCooldownBoundariesDropNoiseAndNeverReplayAfterCadenceChanges() throws {
+        let cases: [(input: TimeInterval, gap: TimeInterval)] = [
+            (15, 15), (8, 8), (6, 6), (3, 6), (0, 6), (100, 15), (.nan, 15), (.infinity, 15)
+        ]
+        for (input, gap) in cases {
+            var rhythm = PetVisualRhythm()
+            observe(&rhythm, snapshot(-1), now: -1, cooldown: input)
+            observe(&rhythm, snapshot(0, events: [event(.workStarted, 1, at: 0)]), now: 0, cooldown: input)
+            let first = try XCTUnwrap(rhythm.acknowledgment)
+            let noise = snapshot(gap - 0.001, events: [event(.workAdded, 2, at: gap - 0.001)])
+            observe(&rhythm, noise, now: gap - 0.001, cooldown: input)
+            XCTAssertNil(rhythm.acknowledgment, "\(input): cooldown consumes, rather than queues, noise")
+            observe(&rhythm, noise, now: gap, cooldown: input)
+            XCTAssertNil(rhythm.acknowledgment, "The exact \(gap)-second boundary cannot replay noise")
+            observe(&rhythm, snapshot(gap, events: [event(.sessionOpened, 3, at: gap)]),
+                    now: gap, cooldown: input)
+            XCTAssertEqual(rhythm.acknowledgment?.row, .waving)
+            XCTAssertEqual(rhythm.acknowledgment?.startedAt.timeIntervalSince(first.startedAt), gap)
+        }
+
+        var rhythm = PetVisualRhythm()
+        observe(&rhythm, snapshot(-1), now: -1)
+        observe(&rhythm, snapshot(0, events: [event(.workStarted, 1, at: 0)]), now: 0)
+        let dropped = snapshot(5.9, events: [event(.workAdded, 2, at: 5.9)])
+        observe(&rhythm, dropped, now: 5.9)
+        observe(&rhythm, dropped, now: 6, cooldown: 6)
+        XCTAssertNil(rhythm.acknowledgment, "Moving the slider to Frequent must not replay a dropped event")
+        observe(&rhythm, snapshot(6, events: [event(.workAdded, 3, at: 6)]), now: 6, cooldown: 6)
+        XCTAssertEqual(rhythm.acknowledgment?.startedAt, date(6))
+    }
+
+    func testAmbientUsesBoundedIdleLifeOnExistingCheckCadencesWithoutCreatingEvents() throws {
+        for (tick, interval, gap) in [(1.0, 20.0, 20.0), (5, 20, 20), (10, 20, 20),
+                                      (1, 45, 45), (5, 45, 45), (5, 0.1, 20)] {
+            var rhythm = PetVisualRhythm()
+            observeAmbient(&rhythm, interval: interval, now: 0)
+            for time in stride(from: tick, to: gap, by: tick) {
+                observeAmbient(&rhythm, interval: interval, now: time)
+                XCTAssertNil(rhythm.displayedCue, "\(tick)-second checks must wait the full \(gap) seconds")
+            }
+            observeAmbient(&rhythm, interval: interval, now: gap)
+            let cue = try XCTUnwrap(rhythm.ambient)
+            XCTAssertEqual(cue.row, .idle)
+            XCTAssertEqual(cue.row.frameCount, 6)
+            XCTAssertEqual(cue.duration, 3)
+            XCTAssertEqual(cue.startedAt, date(gap))
+            XCTAssertEqual(rhythm.displayedCue, cue)
+            XCTAssertNil(rhythm.acknowledgment, "Ambient does not fabricate an activity acknowledgment")
+            observeAmbient(&rhythm, interval: interval, now: gap + 0.1)
+            XCTAssertEqual(rhythm.ambient, cue, "Repeated checks do not extend or restart the cycle")
+            XCTAssertNil(cue.state(at: date(gap + 3)), "The Idle life expires independently of polling")
+            for time in stride(from: gap + max(tick, 4), to: gap * 2, by: tick) {
+                observeAmbient(&rhythm, interval: interval, now: time)
+                XCTAssertNil(rhythm.displayedCue, "No new life before the next full gap")
+            }
+            observeAmbient(&rhythm, interval: interval, now: gap * 2)
+            XCTAssertEqual(rhythm.ambient?.startedAt, date(gap * 2))
+        }
+    }
+
+    func testAmbientOffChangesSuppressionAndClockDiscontinuitiesCancelAndRestartFullWait() throws {
+        for reason in ["off", "invalid", "interval", "suppressed", "health", "roaming", "gap", "reversal", "reset"] {
+            var rhythm = PetVisualRhythm()
+            for time in [0.0, 5, 10, 15, 20] { observeAmbient(&rhythm, now: time) }
+            XCTAssertNotNil(rhythm.ambient, reason)
+            var restart = 21.0
+            var interval = 20.0
+            switch reason {
+            case "off": observeAmbient(&rhythm, interval: nil, now: 20.1)
+            case "invalid": observeAmbient(&rhythm, interval: .nan, now: 20.1)
+            case "interval":
+                interval = 45
+                restart = 20.1
+                observeAmbient(&rhythm, interval: interval, now: restart)
+            case "suppressed": observeAmbient(&rhythm, canAnimate: false, now: 20.1)
+            case "health": observeAmbient(&rhythm, state: .failed, now: 20.1)
+            case "roaming": observeAmbient(&rhythm, state: .runningLeft, now: 20.1)
+            case "gap":
+                restart = 30.001
+                observeAmbient(&rhythm, now: restart)
+            case "reversal":
+                restart = 19
+                observeAmbient(&rhythm, now: restart)
+            default: rhythm.resetAmbient()
+            }
+            XCTAssertNil(rhythm.displayedCue, "Cancel the existing cycle for \(reason)")
+            observeAmbient(&rhythm, interval: interval, now: restart)
+            for elapsed in stride(from: 5.0, to: interval, by: 5) {
+                observeAmbient(&rhythm, interval: interval, now: restart + elapsed)
+                XCTAssertNil(rhythm.displayedCue, "\(reason): recovery must not resume or catch up")
+            }
+            observeAmbient(&rhythm, interval: interval, now: restart + interval - 0.001)
+            XCTAssertNil(rhythm.displayedCue, "\(reason): full wait is required")
+            observeAmbient(&rhythm, interval: interval, now: restart + interval + 0.001)
+            XCTAssertEqual(rhythm.ambient?.startedAt, date(restart + interval + 0.001), reason)
+            XCTAssertNil(rhythm.acknowledgment, reason)
+        }
+        let invalidIntervals: [TimeInterval?] = [nil, 0, -1, .nan, .infinity]
+        for invalid in invalidIntervals {
+            var rhythm = PetVisualRhythm()
+            for time in stride(from: 0.0, through: 100, by: 5) {
+                observeAmbient(&rhythm, interval: invalid, now: time)
+                XCTAssertNil(rhythm.displayedCue, "Disabled/invalid intervals never animate")
+            }
+        }
+    }
+
+    func testNineSecondAmbientPausesAfterFourSecondsResumesSameFrameAndEndsAtStartPlusTwelve() throws {
+        var rhythm = PetVisualRhythm()
+        observe(&rhythm, snapshot(0), now: 0)
+        var samples = 0
+        for time in [0.0, 5, 10, 15, 20] {
+            observeAmbient(&rhythm, now: time, random: { range in
+                XCTAssertEqual(range, 3...10)
+                samples += 1
+                return 9
+            })
+        }
+        let ambient = try XCTUnwrap(rhythm.ambient)
+        XCTAssertEqual(ambient.row, .idle)
+        XCTAssertEqual(ambient.duration, 9)
+        XCTAssertEqual(samples, 1, "Sample once, only when ambient begins")
+        let fresh = snapshot(24, events: [event(.sessionOpened, 1, at: 24)])
+        observe(&rhythm, fresh, now: 24)
+        let real = try XCTUnwrap(rhythm.acknowledgment)
+        let resumed = try XCTUnwrap(rhythm.resumingCue)
+        XCTAssertEqual(real.row, .waving, "Ambient cannot consume the event cooldown")
+        XCTAssertEqual(real.duration, 3)
+        XCTAssertEqual(real.startedAt, date(24))
+        XCTAssertEqual(resumed.startedAt, date(23))
+        XCTAssertEqual(resumed.duration, 9)
+        XCTAssertEqual(ambient.frameIndex(at: date(24)), resumed.frameIndex(at: date(27)),
+                       "Resume the exact active elapsed time/frame after four seconds of Idle")
+        XCTAssertEqual(rhythm.activeCue(at: date(26.999)), real)
+        XCTAssertEqual(rhythm.activeCue(at: date(27)), resumed, "The handoff does not require polling")
+        XCTAssertEqual(rhythm.nextDeadline(after: date(24)), date(27))
+        XCTAssertEqual(rhythm.nextDeadline(after: date(27)), date(32))
+        for time in [27.0, 28, 29, 30, 31] {
+            observe(&rhythm, fresh, now: time)
+            observeAmbient(&rhythm, now: time, random: { _ in samples += 1; return 10 })
+            XCTAssertEqual(rhythm.activeCue(at: date(time)), resumed)
+            XCTAssertNil(rhythm.acknowledgment, "Polling cannot invent another real cue")
+            XCTAssertNil(rhythm.pending)
+        }
+        XCTAssertNotNil(rhythm.activeCue(at: date(31.999)))
+        XCTAssertNil(rhythm.activeCue(at: date(32)), "Four + three + five seconds ends exactly at A + 12")
+        XCTAssertEqual(samples, 1, "Resume is not a second life sample")
+        let noise = snapshot(38.999, events: [event(.workAdded, 2, at: 38.999)])
+        observe(&rhythm, noise, now: 38.999)
+        observe(&rhythm, noise, now: 39)
+        XCTAssertNil(rhythm.acknowledgment, "Dropped noise is not replayed at the event cooldown boundary")
+        observe(&rhythm, snapshot(39, events: [event(.workAdded, 3, at: 39)]), now: 39)
+        XCTAssertEqual(rhythm.acknowledgment?.startedAt, date(39), "Cooldown starts only from the real cue")
+    }
+
+    func testProtectedAmbientHoldsOnlyLatestFreshEventUntilThreeActiveSeconds() throws {
+        var rhythm = PetVisualRhythm()
+        observe(&rhythm, snapshot(0), completions: true, now: 0)
+        for time in [0.0, 5, 10, 15, 20] { observeAmbient(&rhythm, now: time, random: { _ in 9 }) }
+        let original = try XCTUnwrap(rhythm.ambient)
+        for (time, kind, token) in [
+            (20.5, PetExpressionEvent.subagentCompleted, UInt64(1)),
+            (21.5, .workStarted, 2), (22.5, .sessionOpened, 3)
+        ] {
+            observe(&rhythm, snapshot(time, events: [event(kind, token, at: time)]),
+                    completions: true, now: time, cooldown: 6)
+            XCTAssertNil(rhythm.acknowledgment)
+            XCTAssertEqual(rhythm.ambient, original)
+            XCTAssertEqual(rhythm.pending?.event, kind, "The latest fresh event replaces, not queues, earlier ones")
+            XCTAssertEqual(rhythm.pending?.observedAt, date(time))
+            XCTAssertEqual(rhythm.pending?.notBefore, date(23))
+            XCTAssertEqual(rhythm.nextDeadline(after: date(time)), date(23))
+        }
+        let latest = snapshot(22.5, events: [event(.sessionOpened, 3, at: 22.5)])
+        observe(&rhythm, latest, completions: true, now: 22.999, cooldown: 6)
+        XCTAssertNil(rhythm.acknowledgment, "No takeover before A + 3 active seconds")
+        observe(&rhythm, latest, completions: true, now: 23, cooldown: 6)
+        XCTAssertNil(rhythm.pending)
+        XCTAssertEqual(rhythm.acknowledgment?.row, .waving, "Latest beats an older, higher-priority completion")
+        XCTAssertEqual(rhythm.acknowledgment?.startedAt, date(23))
+        XCTAssertEqual(rhythm.acknowledgment?.duration, 3)
+        XCTAssertEqual(rhythm.resumingCue?.frameIndex(at: date(26)), original.frameIndex(at: date(23)))
+    }
+
+    func testPendingFiveSecondAgeBoundaryAndStalePassDiscardWithoutReplay() throws {
+        for delay in [5.0, 5.001] {
+            var rhythm = PetVisualRhythm()
+            observe(&rhythm, snapshot(0), now: 0)
+            for time in [0.0, 5, 10, 15, 20] { observeAmbient(&rhythm, now: time, random: { _ in 9 }) }
+            let held = snapshot(21, events: [event(.workStarted, 1, at: 21)])
+            observe(&rhythm, held, now: 21)
+            XCTAssertNotNil(rhythm.pending)
+            observe(&rhythm, held, now: 21 + delay)
+            XCTAssertNil(rhythm.pending)
+            if delay == 5 {
+                XCTAssertEqual(rhythm.acknowledgment?.startedAt, date(26), "Exact five-second age is still eligible")
+            } else {
+                XCTAssertNil(rhythm.acknowledgment, "An expired pending event is discarded, not played late")
+                observe(&rhythm, held, now: 27)
+                XCTAssertNil(rhythm.acknowledgment, "Polling cannot revive expired pending work")
+            }
+        }
+        var stale = PetVisualRhythm()
+        observe(&stale, snapshot(-10), now: -10)
+        for time in [0.0, 5, 10, 15, 20] { observeAmbient(&stale, now: time, random: { _ in 9 }) }
+        let pass = snapshot(-8.5, events: [event(.workStarted, 1, at: -8.5)])
+        observe(&stale, pass, now: 21) // Pass age 29.5 s: fresh on offer.
+        XCTAssertNotNil(stale.pending)
+        observe(&stale, pass, now: 23) // Pass age 31.5 s: stale on promotion.
+        XCTAssertNil(stale.pending)
+        XCTAssertNil(stale.acknowledgment)
+        observe(&stale, snapshot(24, events: pass.frame.liveEvents), now: 24)
+        XCTAssertNil(stale.acknowledgment, "A later pass must not reissue the consumed token")
+    }
+
+    func testSuppressionDropsPendingAndPausedAmbientWithoutResumeOrCooldownReset() throws {
+        for pausedBehindEvent in [false, true] {
+            for reason in ["hidden", "failed", "paused", "backfill", "completionOff"] {
+                var rhythm = PetVisualRhythm()
+                observe(&rhythm, snapshot(0), completions: true, now: 0)
+                for time in [0.0, 5, 10, 15, 20] { observeAmbient(&rhythm, now: time, random: { _ in 9 }) }
+                let offeredAt = pausedBehindEvent ? 24.0 : 21.0
+                let live = snapshot(offeredAt, events: [event(.subagentCompleted, 1, at: offeredAt)])
+                observe(&rhythm, live, completions: true, now: offeredAt, cooldown: 6)
+                if pausedBehindEvent {
+                    XCTAssertNotNil(rhythm.resumingCue)
+                } else {
+                    XCTAssertNotNil(rhythm.pending)
+                }
+                let blockedAt = offeredAt + 0.1
+                observe(
+                    &rhythm,
+                    snapshot(blockedAt, events: live.frame.liveEvents,
+                             paused: reason == "paused", backfill: reason == "backfill"),
+                    state: reason == "failed" ? .failed : .running,
+                    completions: reason != "completionOff", canAnimate: reason != "hidden",
+                    now: blockedAt, cooldown: 6
+                )
+                XCTAssertNil(rhythm.pending, reason)
+                XCTAssertNil(rhythm.resumingCue, reason)
+                XCTAssertNil(rhythm.acknowledgment, reason)
+                if pausedBehindEvent {
+                    XCTAssertNil(rhythm.ambient, "A cut real cue must discard, not resume, its paused Idle life")
+                }
+                observe(&rhythm, snapshot(blockedAt + 1, events: live.frame.liveEvents),
+                        completions: true, now: blockedAt + 1, cooldown: 6)
+                XCTAssertNil(rhythm.acknowledgment, "\(reason): recovery must not replay")
+                if pausedBehindEvent {
+                    observe(&rhythm, snapshot(29.999, events: [event(.workAdded, 2, at: 29.999)]),
+                            now: 29.999, cooldown: 6)
+                    XCTAssertNil(rhythm.acknowledgment, "Suppression preserves the real cue's six-second cooldown")
+                    observe(&rhythm, snapshot(30, events: [event(.workAdded, 3, at: 30)]), now: 30, cooldown: 6)
+                    XCTAssertEqual(rhythm.acknowledgment?.startedAt, date(30))
+                }
+            }
+            let ambientCancellations: [(interval: TimeInterval?, at: TimeInterval)] = [
+                (nil, 25), (45, 25), (20, 31), (20, 19)
+            ]
+            for (interval, time) in ambientCancellations {
+                var rhythm = PetVisualRhythm()
+                observe(&rhythm, snapshot(0), now: 0)
+                for check in [0.0, 5, 10, 15, 20] { observeAmbient(&rhythm, now: check, random: { _ in 9 }) }
+                observe(&rhythm, snapshot(24, events: [event(.workStarted, 1, at: 24)]), now: 24)
+                XCTAssertNotNil(rhythm.resumingCue)
+                observeAmbient(&rhythm, interval: interval, now: time)
+                XCTAssertNil(rhythm.ambient, "Off/change, >10 s check gap or reversed clock drops the paused life")
+                XCTAssertNil(rhythm.resumingCue)
+                observeAmbient(&rhythm, interval: interval, now: time + 3)
+                XCTAssertNil(rhythm.activeCue(at: date(time + 3)), "A cancelled life cannot resume or catch up")
+            }
+        }
+    }
+
+    func testAmbientLifeSamplesOnceAndClampsUntrustedRandomValues() throws {
+        for (sample, expected) in [(9.0, 9.0), (-100, 3), (100, 10), (.nan, 3), (.infinity, 3)] {
+            var rhythm = PetVisualRhythm()
+            var calls = 0
+            for time in [0.0, 5, 10, 15, 20, 21, 22] {
+                observeAmbient(&rhythm, now: time, random: { _ in calls += 1; return sample })
+            }
+            let cue = try XCTUnwrap(rhythm.ambient)
+            XCTAssertEqual(calls, 1)
+            XCTAssertEqual(cue.row, .idle)
+            XCTAssertEqual(cue.duration, expected)
+            XCTAssertNotNil(cue.state(at: date(20 + expected - 0.001)))
+            XCTAssertNil(cue.state(at: date(20 + expected)))
+        }
     }
 }

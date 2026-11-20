@@ -49,6 +49,74 @@ enum PetExpressionProvider: String, CaseIterable, Equatable, Sendable {
     }
 }
 
+/// Deterministic pet visual cues only, not local-model request pacing.
+/// Foundation-only so preference harnesses do not need CAMCore.
+/// Two separate effects: the start-to-start event `cooldown` between 3 s
+/// reactions to fresh activity (15/8/6 s), and an optional `ambientInterval`
+/// for a meaningless resting animation (none at Discreet) that never counts
+/// as a reaction. Unrelated to the collector's polling fallback.
+enum PetReactionFrequency: String, CaseIterable, Equatable, Sendable {
+    case discreet
+    case moderate
+    case frequent
+
+    var level: Double {
+        switch self {
+        case .discreet: return 0
+        case .moderate: return 1
+        case .frequent: return 2
+        }
+    }
+
+    init(level: Double) {
+        guard level.isFinite, (0...2).contains(level) else {
+            self = .discreet
+            return
+        }
+        switch level.rounded() {
+        case 0: self = .discreet
+        case 1: self = .moderate
+        default: self = .frequent
+        }
+    }
+
+    var cooldown: TimeInterval {
+        switch self {
+        case .discreet: return 15
+        case .moderate: return 8
+        case .frequent: return 6
+        }
+    }
+
+    /// Minimum start-to-start gap between ambient Idle cues (each 3–10 s)
+    /// while a surface is eligible; nil means no ambient animation.
+    var ambientInterval: TimeInterval? {
+        switch self {
+        case .discreet: return nil
+        case .moderate: return 45
+        case .frequent: return 20
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .discreet: return "Discreet"
+        case .moderate: return "Moderate"
+        case .frequent: return "Frequent"
+        }
+    }
+
+    var accessibilityValue: String {
+        let resting: String
+        switch self {
+        case .discreet: resting = "no resting animation"
+        case .moderate: resting = "occasional resting animation"
+        case .frequent: resting = "more frequent resting animation"
+        }
+        return "\(label), at least \(Int(cooldown)) seconds between activity reactions, \(resting)"
+    }
+}
+
 /// Presentation only; independent of numeric collector settings and history.
 /// Injectable defaults keep synthetic preference checks out of the user's suite.
 enum PresentationPreferences {
@@ -136,6 +204,20 @@ enum PresentationPreferences {
 
     static func savePetCompletionReactions(_ value: Bool, defaults: UserDefaults = .standard) {
         defaults.set(value, forKey: petCompletionReactionsKey)
+    }
+
+    /// Three known raw strings only. Missing/invalid values preserve the
+    /// original 15-second Discreet cadence; loading never writes.
+    static let petReactionFrequencyKey = "petReactionFrequency.v1"
+
+    static func loadPetReactionFrequency(defaults: UserDefaults = .standard) -> PetReactionFrequency {
+        guard let raw = defaults.object(forKey: petReactionFrequencyKey) as? String,
+              let frequency = PetReactionFrequency(rawValue: raw) else { return .discreet }
+        return frequency
+    }
+
+    static func savePetReactionFrequency(_ value: PetReactionFrequency, defaults: UserDefaults = .standard) {
+        defaults.set(value.rawValue, forKey: petReactionFrequencyKey)
     }
 
     /// Legacy optional local-model pet accents (Ollama), off by default.

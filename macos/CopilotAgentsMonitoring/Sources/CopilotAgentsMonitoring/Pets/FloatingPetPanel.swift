@@ -14,7 +14,7 @@ final class FloatingPetPanel: NSPanel {
 /// the floating level (above ordinary app windows; no promise over system
 /// UI or full-screen spaces) on every normal desktop Space. It ignores all
 /// mouse events except while the coordinator says the pointer is over an
-/// opaque part of the sprite (click-through off), so transparent pixels
+/// opaque part of the sprite, so transparent pixels
 /// and background pass clicks to the app underneath. It is created when the
 /// pet is shown and fully released (hosting view, delegate, window) on
 /// `close()`, which also stops the SwiftUI animation. No cursor changes.
@@ -154,7 +154,8 @@ struct FloatingPetView: View {
         GeometryReader { geometry in
             PetSpriteView(
                 sheet: content.sheet, state: content.state, animate: !reduceMotion && !content.isOccluded,
-                acknowledgment: content.isDragging ? nil : content.acknowledgment
+                acknowledgment: content.isDragging ? nil : content.acknowledgment,
+                resuming: content.isDragging ? nil : content.resumingCue
             )
                 .frame(width: geometry.size.width, height: geometry.size.height)
                 // Optional local-model accent; never during a drag.

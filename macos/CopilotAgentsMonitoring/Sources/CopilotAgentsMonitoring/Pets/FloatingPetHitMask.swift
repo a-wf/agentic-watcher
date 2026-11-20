@@ -2,8 +2,8 @@ import CAMCore
 import CoreGraphics
 import Foundation
 
-/// Coarse, bounded opacity geometry for one animation row, used only when
-/// click-through is off: the floating panel accepts the pointer only over
+/// Coarse, bounded opacity geometry for one animation row:
+/// the floating panel accepts the pointer only over
 /// blocks where some frame of the shown row has a visible pixel, so clicks
 /// on transparent pixels and background reach the app underneath.
 ///

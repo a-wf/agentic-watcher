@@ -37,6 +37,54 @@ final class PetReactionPreferencesC1Tests: XCTestCase {
         XCTAssertEqual(Set(defaults.values.keys), Set(initial.keys).union([key]))
         XCTAssertEqual(defaults.values["unrelated.synthetic.motion.setting"] as? String, "preserve")
     }
+
+    func testFrequencyDefaultsToDiscreetAndRejectsMalformedPersistedValuesWithoutRepair() {
+        let key = PresentationPreferences.petReactionFrequencyKey
+        let defaults = PetReactionC1Defaults()
+        XCTAssertEqual(PresentationPreferences.loadPetReactionFrequency(defaults: defaults), .discreet)
+        XCTAssertEqual(PresentationPreferences.loadPetReactionFrequency(defaults: defaults).cooldown, 15)
+        XCTAssertNil(PresentationPreferences.loadPetReactionFrequency(defaults: defaults).ambientInterval)
+        let invalid: [Any] = [
+            true, false, 0, 1, 2.0, "Moderate", "frequent ", "unknown", "",
+            NSNull(), ["level": 2], ["frequent"]
+        ]
+        for value in invalid {
+            defaults.values[key] = value
+            XCTAssertEqual(PresentationPreferences.loadPetReactionFrequency(defaults: defaults), .discreet,
+                           "\(value)")
+        }
+        XCTAssertTrue(defaults.writes.isEmpty, "Reading invalid data must not repair or migrate it")
+    }
+
+    func testSliderChoicesRoundTripSafelyWithoutChangingReactionOptInOrExpressionEngine() {
+        let key = PresentationPreferences.petReactionFrequencyKey
+        let initial: [String: Any] = [
+            PresentationPreferences.petCompletionReactionsKey: true,
+            PresentationPreferences.petExpressionsKey: false,
+            "floatingPetRoams.v1": true,
+            "unrelated": "preserve"
+        ]
+        let defaults = PetReactionC1Defaults(values: initial)
+        for (level, expected, gap) in [
+            (0.0, PetReactionFrequency.discreet, 15.0), (0.49, .discreet, 15), (0.5, .moderate, 8),
+            (1.0, .moderate, 8), (1.49, .moderate, 8), (1.5, .frequent, 6), (2.0, .frequent, 6)
+        ] {
+            let choice = PetReactionFrequency(level: level)
+            XCTAssertEqual(choice, expected)
+            PresentationPreferences.savePetReactionFrequency(choice, defaults: defaults)
+            XCTAssertEqual(PresentationPreferences.loadPetReactionFrequency(defaults: defaults), expected)
+            XCTAssertEqual(PresentationPreferences.loadPetReactionFrequency(defaults: defaults).cooldown, gap)
+            XCTAssertEqual(defaults.writes.last?.value as? String, expected.rawValue)
+            XCTAssertEqual(PetReactionFrequency(level: choice.level), choice)
+        }
+        for invalid in [-0.001, 2.001, Double.nan, .infinity, -.infinity] {
+            XCTAssertEqual(PetReactionFrequency(level: invalid), .discreet, "\(invalid)")
+        }
+        XCTAssertEqual(Set(defaults.writes.map(\.key)), [key])
+        for (key, value) in initial {
+            XCTAssertEqual(defaults.values[key] as? AnyHashable, value as? AnyHashable)
+        }
+    }
 }
 
 private final class PetReactionC1Defaults: UserDefaults {

@@ -11,6 +11,9 @@ struct FloatingPetActivitySource {
     /// Anonymous, already committed categories; absent for presentation-only sources.
     var rhythmSnapshot: @MainActor () -> PetExpressionSnapshot? = { nil }
     var completionReactions: @MainActor () -> Bool = { false }
+    var reactionCooldown: @MainActor () -> TimeInterval = { PetVisualRhythm.cooldown }
+    /// Ambient resting gap; nil (the default, and Discreet) means none.
+    var ambientInterval: @MainActor () -> TimeInterval? = { nil }
 
     @MainActor
     static func model(_ model: AppModel) -> FloatingPetActivitySource {
@@ -25,7 +28,9 @@ struct FloatingPetActivitySource {
             rhythmSnapshot: { [weak model] in
                 model.flatMap { PetHeaderButton.rhythmSnapshot(model: $0) }
             },
-            completionReactions: { [weak model] in model?.petCompletionReactions ?? false }
+            completionReactions: { [weak model] in model?.petCompletionReactions ?? false },
+            reactionCooldown: { [weak model] in model?.petReactionFrequency.cooldown ?? PetVisualRhythm.cooldown },
+            ambientInterval: { [weak model] in model?.petReactionFrequency.ambientInterval }
         )
     }
 }
@@ -62,7 +67,7 @@ enum FloatingPetClock {
     static let tickInterval: TimeInterval = 5
     /// Roaming steps (only while roaming may run; see the coordinator).
     static let roamInterval: TimeInterval = 1.0 / 15
-    /// Pointer probe while click-through is off (no event monitors or taps;
+    /// Pointer probe while shown (no event monitors or taps;
     /// it only reads the location and button state): fast near the pet,
     /// slower otherwise. Best effort, even near: polling can miss a pointer
     /// that reaches the sprite and presses within one interval, and that
@@ -78,6 +83,8 @@ enum FloatingPetClock {
     /// Timer slack for movement/probe ticks, as a fraction of the interval
     /// (10 ms at the far probe rate); the activity tick keeps its 1/5.
     static let motionToleranceFraction: Double = 0.1
+    /// Shortest one-shot cue check (a deadline at or before now).
+    static let cueCheckMinimumWait: TimeInterval = 0.05
 
     static var system: FloatingPetTicker {
         { interval, tick in
@@ -107,7 +114,8 @@ struct FloatingPetMotionEnvironment {
     var reduceMotionChanges: AnyPublisher<Void, Never>
     /// The primary mouse button is down (read only, never consumed).
     var primaryButtonDown: @MainActor () -> Bool
-    /// A value in the given range (roaming rests and destinations).
+    /// A value in the given range (roaming rests and destinations; the
+    /// ambient cue's 3–10 s life, sampled once per cue).
     var random: @MainActor (ClosedRange<Double>) -> Double
     var roaming: FloatingPetRoamConfiguration = .standard
 
@@ -165,7 +173,12 @@ final class FloatingPetContent: ObservableObject {
     /// Rest/health row, or directional running only during actual roaming.
     /// Factual activity remains private to the coordinator for roaming eligibility.
     @Published fileprivate(set) var state: PetAnimationState = .idle
+    /// The cue shown first: a live event cue, else the optional ambient
+    /// Idle cue (`PetVisualRhythm.displayedCue`).
     @Published fileprivate(set) var acknowledgment: PetVisualAcknowledgment?
+    /// An ambient cue paused by the event cue, shifted to resume exactly at
+    /// the event end (`PetVisualRhythm.resumingCue`).
+    @Published fileprivate(set) var resumingCue: PetVisualAcknowledgment?
     @Published var isOccluded = false
     /// A drag of the sprite is in progress (mirrors the coordinator; read
     /// by the optional expression accents, which never show during a drag).
@@ -191,19 +204,34 @@ final class FloatingPetContent: ObservableObject {
 ///   under the pointer when enabled (else the main, then the first one),
 ///   retained while connected, at the default corner. The saved position is
 ///   kept for when its display returns. Re-placed on display changes.
-/// - Click-through (default on): every click passes through. Off: a
-///   pointer probe (location and button state only; no monitors, taps or
-///   permissions) lets the panel take the pointer only over the sprite's
-///   opaque blocks, so the sprite can be dragged directly while transparent
-///   pixels still pass clicks through. Polling is best effort: a press made
-///   right as the pointer arrives can still reach the app behind. A drag stays latched until release,
-///   is clamped to a display's visible area, saves once at the end, and is
-///   cancelled (back to the saved/home position) by display changes.
+/// - Direct dragging (always; there is no click-through mode, and the
+///   retired `floatingPetClickThrough.v1` value is ignored): a pointer probe
+///   (location and button state only; no monitors, taps or permissions)
+///   lets the panel take the pointer only over the sprite's opaque blocks,
+///   so the sprite can be dragged directly while transparent pixels and
+///   background still pass clicks through. Polling is best effort: a press
+///   made right as the pointer arrives can still reach the app behind. A
+///   drag stays latched until release, is clamped to a display's visible
+///   area, saves once at the end, and is cancelled (back to the saved/home
+///   position) by display changes.
+/// - Cues (`PetVisualRhythm`): a fresh verified event cue (3 s; start-to-
+///   start cooldown 15/8/6 s) and, at Moderate/Frequent, an occasional
+///   ambient Idle cue (life sampled once in 3–10 s from `motion.random`;
+///   first 3 active seconds protected; a later event pauses it and it
+///   resumes at the same elapsed time/frame after the event). They are
+///   checked on the 5 s activity tick, activity/occlusion/hover/Reduce
+///   Motion changes and one one-shot `ticker` check at the next cue
+///   deadline (a held event's protection end, the event end or the ambient
+///   end), which exists only while a cue is shown or held. Hidden,
+///   occluded, hovered, dragged, busy, Reduce Motion or a new sheet clears
+///   them at once (no resume); an actual roaming step clears ambient. Cues
+///   never change status, placement, roaming eligibility or the event
+///   cooldown (ambient).
 /// - Roaming (opt-in): a transient horizontal walk near home on its own
 ///   movement tick, only while Copilot is idle and the pet is shown,
-///   unoccluded, not hovered or dragged, no import is busy and Reduce
-///   Motion is off. Never persisted; `runningLeft`/`runningRight` are shown
-///   only while it actually moves.
+///   unoccluded, not hovered or dragged, no event cue plays, no import is
+///   busy and Reduce Motion is off. Never persisted; `runningLeft`/
+///   `runningRight` are shown only while it actually moves.
 /// - While enabled, the pet-state and screen-parameters observers stay
 ///   active even while the panel is hidden, so a reconnected or resized
 ///   display (or a newly loaded sheet) shows it again; both are cancelled
@@ -219,7 +247,6 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
 
     @Published private(set) var isEnabled: Bool
     @Published private(set) var size: FloatingPetSize
-    @Published private(set) var clickThrough: Bool
     @Published private(set) var roams: Bool
     /// The dragged position; nil uses the default corner.
     @Published private(set) var savedPlacement: FloatingPetSavedPlacement?
@@ -257,6 +284,10 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     /// Latest factual Copilot activity state; calm appearance cannot enable roaming.
     private var statusState: PetAnimationState = .idle
     private var rhythm = PetVisualRhythm()
+    /// One-shot check at the rhythm's next deadline (only while a cue is
+    /// shown or pending), on the activity `ticker`.
+    private var cueCheck: AnyCancellable?
+    private var cueCheckDeadline: Date?
     private(set) var roam = FloatingPetRoamState()
     private var roamTick: AnyCancellable?
     private var reduceMotionChanges: AnyCancellable?
@@ -308,7 +339,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         // Loading only; nothing is written at startup.
         isEnabled = FloatingPetPreference.loadEnabled(defaults: defaults)
         size = FloatingPetPreference.loadSize(defaults: defaults)
-        clickThrough = FloatingPetPreference.loadClickThrough(defaults: defaults)
+        // The retired floatingPetClickThrough.v1 value is deliberately ignored.
+        // Every shown pet uses alpha-gated direct dragging, including upgrades.
         roams = FloatingPetPreference.loadRoams(defaults: defaults)
         savedPlacement = FloatingPetPreference.loadPlacement(defaults: defaults)
         content.interaction = self
@@ -323,7 +355,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     var isDragging: Bool { drag != nil }
     /// The movement tick is running (roaming may move the pet).
     var isRoaming: Bool { roamTick != nil }
-    /// The pointer probe is running (click-through off while shown).
+    /// The pointer probe is running (alpha-gated direct dragging while shown).
     var isProbingPointer: Bool { probeTick != nil }
 
     /// Pet panel toggle; persists the choice.
@@ -341,20 +373,6 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         FloatingPetPreference.saveSize(value, defaults: defaults)
         drag = nil
         update()
-    }
-
-    /// Persists click-through; turning it on ends any drag without saving.
-    func setClickThrough(_ value: Bool) {
-        guard !isShutDown, value != clickThrough else { return }
-        clickThrough = value
-        FloatingPetPreference.saveClickThrough(value, defaults: defaults)
-        if value, drag != nil {
-            drag = nil
-            update()
-        } else {
-            updatePointerProbe()
-            updateRoaming()
-        }
     }
 
     /// Persists roaming; turning it off returns the pet to its home.
@@ -389,7 +407,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     // MARK: - Drag (FloatingPetInteraction)
 
     func floatingPetDragBegan(at pointer: CGPoint) -> Bool {
-        guard !isShutDown, isEnabled, !clickThrough, surface != nil, drag == nil,
+        guard !isShutDown, isEnabled, surface != nil, drag == nil,
               let frame = surfaceFrame, let visible = homeVisibleFrame,
               pointer.x.isFinite, pointer.y.isFinite else { return false }
         let displays = screens.displays()
@@ -530,17 +548,56 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         guard !isShutDown else { return }
         let date = now()
         statusState = activity.presentation(date).state
+        let canAnimate = allowAcknowledgment && surface != nil && !content.isOccluded
+            && drag == nil && !capturesPointer && !pets.isBusy && !motion.reduceMotion()
         rhythm.observe(
             activity.rhythmSnapshot(), factualState: statusState,
             completionReactions: activity.completionReactions(),
-            canAnimate: allowAcknowledgment && surface != nil && !content.isOccluded
-                && drag == nil && !capturesPointer && !pets.isBusy && !motion.reduceMotion(),
-            now: date
+            canAnimate: canAnimate,
+            now: date, reactionCooldown: activity.reactionCooldown()
         )
-        if content.acknowledgment != rhythm.acknowledgment {
-            content.acknowledgment = rhythm.acknowledgment
-        }
+        // Ambient runs on these same refreshes; never during an actual roaming step.
+        rhythm.observeAmbient(
+            interval: activity.ambientInterval(), factualState: statusState,
+            canAnimate: canAnimate && roam.locomotion == nil, now: date,
+            random: { self.motion.random($0) }
+        )
+        publishCue()
         applyDisplayedState()
+        scheduleCueCheck(now: date)
+    }
+
+    /// Keeps at most one one-shot check at the rhythm's next deadline, so a
+    /// held event's 3 s handoff, the event end and the return to rest do not
+    /// wait for the 5 s tick (the resumed ambient itself needs no check).
+    private func scheduleCueCheck(now date: Date) {
+        let deadline = surface == nil || isShutDown ? nil : rhythm.nextDeadline(after: date)
+        guard deadline != cueCheckDeadline else { return }
+        cancelCueCheck()
+        guard let deadline else { return }
+        cueCheckDeadline = deadline
+        // Floor against zero-length or churning timers.
+        let wait = max(deadline.timeIntervalSince(date), FloatingPetClock.cueCheckMinimumWait)
+        cueCheck = ticker(wait) { [weak self] in
+            guard let self, self.cueCheckDeadline == deadline else { return }
+            self.cancelCueCheck()
+            guard self.surface != nil else { return }
+            self.activityChanged()
+        }
+    }
+
+    private func cancelCueCheck() {
+        let check = cueCheck
+        cueCheck = nil
+        cueCheckDeadline = nil
+        check?.cancel()
+    }
+
+    private func publishCue() {
+        let cue = rhythm.displayedCue
+        if content.acknowledgment != cue { content.acknowledgment = cue }
+        let resuming = rhythm.resumingCue
+        if content.resumingCue != resuming { content.resumingCue = resuming }
     }
 
     private func activityChanged() {
@@ -578,7 +635,10 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
 
     private func hide() {
         rhythm.suspend()
+        rhythm.resetAmbient()
+        cancelCueCheck()
         content.acknowledgment = nil
+        content.resumingCue = nil
         drag = nil
         stopPointerProbe()
         stopRoaming()
@@ -674,14 +734,19 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
             home: home, visibleFrame: visible, halfRange: motion.roaming.halfRange
         )
         roam.step(now: now(), range: range, configuration: motion.roaming, random: { self.motion.random($0) })
+        if roam.locomotion != nil, rhythm.ambient != nil {
+            // Actual walking is an immediate suppression for ambient (no resume).
+            rhythm.resetAmbient()
+            publishCue()
+        }
         applyDisplayedState()
         applyFrame(displayedFrame())
     }
 
-    // MARK: Pointer probe (click-through off)
+    // MARK: Pointer probe (alpha-gated direct dragging)
 
     private func updatePointerProbe() {
-        guard !isShutDown, isEnabled, surface != nil, !clickThrough else {
+        guard !isShutDown, isEnabled, surface != nil else {
             stopPointerProbe()
             setCapturesPointer(false)
             return
@@ -710,7 +775,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     /// starts elsewhere never acquires it; an ongoing drag keeps it until
     /// release (a missed mouse-up ends the drag here).
     private func probePointer() {
-        guard probeTick != nil, !clickThrough, surface != nil, surfaceFrame != nil else { return }
+        guard probeTick != nil, surface != nil, surfaceFrame != nil else { return }
         let pointer = screens.pointer()
         let buttonDown = motion.primaryButtonDown()
         if drag != nil {
@@ -737,8 +802,10 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     }
 
     private func hitsSprite(_ pointer: CGPoint, in frame: CGRect) -> Bool {
+        let date = now()
         let row = !motion.reduceMotion() && !content.isOccluded
-            ? content.acknowledgment?.state(at: now()) ?? content.state : content.state
+            ? content.acknowledgment?.state(at: date) ?? content.resumingCue?.state(at: date) ?? content.state
+            : content.state
         guard FloatingPetPlacement.contains(frame, pointer), let sheet = content.sheet,
               let mask = mask(for: sheet, state: row) else { return false }
         return mask.contains(CGPoint(x: pointer.x - frame.minX, y: pointer.y - frame.minY), in: frame.size)

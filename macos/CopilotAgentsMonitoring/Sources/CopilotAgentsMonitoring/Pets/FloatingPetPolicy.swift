@@ -7,13 +7,12 @@ import Foundation
 
 /// Versioned, validated companion preferences. Every key is optional and
 /// loading never persists or repairs: a missing or invalid value means the
-/// default. Only the enable choice, size, click-through, roaming and one
+/// default. Only the enable choice, size, roaming and one
 /// dragged position (display ID + normalized anchor) are stored; no pet,
 /// activity or transient roaming data.
 enum FloatingPetPreference {
     static let enabledKey = "floatingPetEnabled.v1"
     static let sizeKey = "floatingPetSize.v1"
-    static let clickThroughKey = "floatingPetClickThrough.v1"
     static let roamsKey = "floatingPetRoams.v1"
     static let placementKey = "floatingPetPlacement.v1"
 
@@ -41,16 +40,6 @@ enum FloatingPetPreference {
 
     static func saveSize(_ size: FloatingPetSize, defaults: UserDefaults = .standard) {
         defaults.set(size.rawValue, forKey: sizeKey)
-    }
-
-    /// Clicks pass through the whole pet unless a stored boolean `false`
-    /// turns on direct dragging (default on, as before).
-    static func loadClickThrough(defaults: UserDefaults = .standard) -> Bool {
-        loadBool(clickThroughKey, defaults: defaults) ?? true
-    }
-
-    static func saveClickThrough(_ value: Bool, defaults: UserDefaults = .standard) {
-        defaults.set(value, forKey: clickThroughKey)
     }
 
     /// Roaming is opt-in: only a stored boolean `true` enables it.
@@ -191,7 +180,7 @@ struct FloatingPetTarget: Equatable {
 
 /// Placement rules: the default bottom-right corner, a saved normalized
 /// anchor, drag clamping and display choice. Display changes only re-place;
-/// the user moves the pet by dragging it (when click-through is off).
+/// the user moves the pet by dragging it.
 enum FloatingPetPlacement {
     /// Default size: half of one 192×208 atlas cell.
     static let size = FloatingPetSize.standard.points

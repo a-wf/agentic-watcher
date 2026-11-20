@@ -63,6 +63,26 @@ enum PresentationPreferencesChecks {
         assert(defaults.data(forKey: numericKey) == numericJSON)
         print("PASS numeric settings JSON independence")
 
+        let fallback = try JSONDecoder().decode(MonitorSettings.self, from: Data("{}".utf8))
+        assert(fallback.pollIntervalSeconds == 10, "Absent polling JSON retains the default ten-second fallback")
+        for poll in [6, 42] {
+            let selected = MonitorSettings(pollIntervalSeconds: poll, retentionDays: 250)
+            let encoded = try JSONEncoder().encode(selected)
+            defaults.set(encoded, forKey: numericKey)
+            PresentationPreferences.savePetReactionFrequency(.frequent, defaults: defaults)
+            let reopened = UserDefaults(suiteName: suite)!
+            let loaded = try JSONDecoder().decode(MonitorSettings.self, from: reopened.data(forKey: numericKey)!)
+            assert(loaded == selected)
+            assert(loaded.pollIntervalSeconds == poll,
+                   "The six-second choice and an off-list stored value must survive persistence unchanged")
+            assert(reopened.data(forKey: numericKey) == encoded,
+                   "Pet cadence edits must not change polling or any other numeric setting")
+            assert(PresentationPreferences.loadPetReactionFrequency(defaults: reopened) == .frequent)
+        }
+        defaults.set(numericJSON, forKey: numericKey)
+        defaults.removeObject(forKey: PresentationPreferences.petReactionFrequencyKey)
+        print("PASS polling default, six-second and off-list persistence, independent of pet frequency")
+
         let providerKey = PresentationPreferences.petExpressionProviderKey
         let legacyKey = PresentationPreferences.petExpressionsKey
         let activationKey = PresentationPreferences.petQwenActivationKey

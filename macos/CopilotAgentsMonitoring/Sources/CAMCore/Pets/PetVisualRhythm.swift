@@ -1,15 +1,108 @@
 import Foundation
 
 /// Presentation only: never changes factual activity, health or roaming eligibility.
-/// Each surface consumes live tokens even when it cannot animate; nothing is queued.
+/// Each surface consumes live tokens even when it cannot animate; nothing is
+/// replayed, and at most one fresh event may wait briefly (see `pending`).
+///
+/// Two cue kinds:
+/// - `acknowledgment`: a fresh committed live Copilot event (`observe`), its
+///   row looped for exactly `eventDuration` (3 s), started only by a fresh
+///   event (never by a clock), and rate-limited start-to-start by the event
+///   cooldown (15/8/6 s; never below `minimumCooldown`, 6 s).
+/// - `ambient`: an optional resting "life" cue (`observeAmbient`): the Idle
+///   row only, carrying no meaning, with one life duration sampled in
+///   `ambientDurationRange` (3–10 s; random source injected). It never
+///   reads snapshots or events and never touches the event cooldown.
+///
+/// Ambient protection, pause and resume: the first `ambientProtectedTime`
+/// (3 s) of ambient activity is never taken over. A fresh event arriving
+/// then is held as the single `pending` event (the most recent fresh one;
+/// only if the cooldown allows it when protection ends) and starts at the
+/// first check after protection if still fresh (observed ≤
+/// `pendingMaximumAge` ago, its pass ≤ 30 s old) and eligible. After
+/// protection a fresh event pauses ambient at its exact active elapsed time
+/// `e`, plays 3 s, then ambient resumes at frame/elapsed `e` with its
+/// remaining `life - e`: `ambient` is then stored shifted, starting at
+/// event end − `e`, and `resumingCue` exposes it so renderers switch at the
+/// event end without a check. No time or frame is skipped while paused.
+///
+/// Immediate suppression (no retain/resume): a surface that cannot animate
+/// (hidden/occluded, drag/hover, Reduce Motion, busy import, asset change),
+/// startup/stale/paused health, an interval change, a check gap, or an
+/// event cue cut by existing eligibility (paused ingestion, backfill,
+/// completion reactions turned off for a jump) clears ambient as well.
 public struct PetVisualRhythm: Sendable {
     public static let cooldown: TimeInterval = 15
+    /// The event cooldown is never shorter than this (the Frequent level).
+    public static let minimumCooldown: TimeInterval = 6
+    /// A verified event cue is visible for exactly this long.
+    public static let eventDuration: TimeInterval = 3
+    /// Ambient life, sampled once per ambient cue.
+    public static let ambientDurationRange: ClosedRange<TimeInterval> = 3...10
+    /// Ambient's first active seconds that no event may take over.
+    public static let ambientProtectedTime: TimeInterval = 3
+    /// Longest a held fresh event may wait (3 s protection plus check
+    /// latency: header 1 s timeline, desktop one-shot timer slack).
+    public static let pendingMaximumAge: TimeInterval = 5
+    /// Shortest accepted ambient gap; shorter finite inputs are raised to it.
+    public static let ambientMinimumInterval: TimeInterval = 20
+    /// Longer than the slowest existing refresh (desktop 5 s activity tick
+    /// plus its slack). A longer silence between ambient checks (sleep, a
+    /// stalled main thread, a surface that was not refreshed) is treated as
+    /// a discontinuity: the wait restarts and nothing is caught up.
+    public static let ambientMaximumCheckGap: TimeInterval = 10
 
     private var detector = PetTransitionDetector()
     private var lastAcknowledgedAt: Date?
     public private(set) var acknowledgment: PetVisualAcknowledgment?
+    /// At most one fresh event held during ambient protection.
+    public private(set) var pending: PetVisualPendingCue?
+    /// The ambient cue; while `acknowledgment` is set it is the paused cue,
+    /// shifted to resume exactly at the event end.
+    public private(set) var ambient: PetVisualAcknowledgment?
+    /// Start of the current ambient wait (eligibility start, last ambient or
+    /// last event cue); nil while ineligible.
+    private var ambientAnchor: Date?
+    private var ambientCheckedAt: Date?
+    private var ambientInterval: TimeInterval?
 
     public init() {}
+
+    /// The cue to render first: an event cue always wins over ambient.
+    public var displayedCue: PetVisualAcknowledgment? { acknowledgment ?? ambient }
+
+    /// The paused ambient cue to render after the event cue ends (nil
+    /// unless an event has paused ambient).
+    public var resumingCue: PetVisualAcknowledgment? { acknowledgment == nil ? nil : ambient }
+
+    /// The cue visible at `date`, if any (event first, then ambient).
+    public func activeCue(at date: Date) -> PetVisualAcknowledgment? {
+        if let acknowledgment, acknowledgment.state(at: date) != nil { return acknowledgment }
+        if let ambient, ambient.state(at: date) != nil { return ambient }
+        return nil
+    }
+
+    /// The next time a check is useful: a pending event's protection end, an
+    /// event cue's end (ambient resumes then without a check) or the ambient
+    /// end (return to rest). Never in the past; nil when nothing is shown.
+    public func nextDeadline(after now: Date) -> Date? {
+        var deadlines: [Date] = []
+        if let pending { deadlines.append(max(pending.notBefore, now)) }
+        for cue in [acknowledgment, ambient].compactMap({ $0 }) {
+            let end = cue.startedAt.addingTimeInterval(cue.duration)
+            if end > now { deadlines.append(end) }
+        }
+        return deadlines.min()
+    }
+
+    /// One ambient life sample in `ambientDurationRange`; non-finite or
+    /// out-of-range random values are clamped.
+    public static func ambientDuration(_ random: (ClosedRange<Double>) -> Double) -> TimeInterval {
+        let range = ambientDurationRange
+        let value = random(range)
+        guard value.isFinite else { return range.lowerBound }
+        return min(max(value, range.lowerBound), range.upperBound)
+    }
 
     /// Ongoing work/openings/completion text does not imply perpetual movement.
     /// Keep health (and any intentional locomotive rows) independent of calm rest.
@@ -20,69 +113,247 @@ public struct PetVisualRhythm: Sendable {
         }
     }
 
+    /// Cuts the event cue and drops any pending event (never replayed). An
+    /// ambient cue paused behind a cut event is dropped too (no resume).
     public mutating func suspend() {
+        if acknowledgment != nil { ambient = nil }
         acknowledgment = nil
+        pending = nil
+    }
+
+    /// Clears any ambient cue (running or paused) and forgets the wait: the
+    /// next ambient can come only a full interval after eligibility returns.
+    public mutating func resetAmbient() {
+        ambient = nil
+        ambientAnchor = nil
+        ambientCheckedAt = nil
+        ambientInterval = nil
     }
 
     /// Call once with `canAnimate: false` when a surface appears, before allowing
     /// subsequent snapshots to play. This consumes the visible snapshot as a
     /// baseline, including events that arrived while the surface was absent.
+    /// Calling again with an unchanged snapshot only advances time (retires
+    /// an ended event cue, starts a pending event whose protection ended).
     public mutating func observe(
         _ snapshot: PetExpressionSnapshot?, factualState: PetAnimationState,
-        completionReactions: Bool, canAnimate: Bool, now: Date
+        completionReactions: Bool, canAnimate: Bool, now: Date,
+        reactionCooldown: TimeInterval = Self.cooldown
     ) {
         let events = snapshot.map {
             detector.observe($0, completionReactions: completionReactions)
         } ?? []
-        let age = snapshot.map { now.timeIntervalSince($0.generatedAt) }
-        guard canAnimate, factualState != .waiting, factualState != .failed,
-              let snapshot, !snapshot.frame.ingestionPaused, !snapshot.backfillInProgress,
-              let age, age >= 0, age <= PetTransitionDetector.freshness else {
+        // An ended reaction is retired first: a resumed ambient then belongs
+        // to no reaction and only ambient rules can clear it.
+        if let acknowledgment, acknowledgment.state(at: now) == nil { self.acknowledgment = nil }
+        guard canAnimate, factualState != .waiting, factualState != .failed else {
+            suspend()
+            resetAmbient()
+            return
+        }
+        // Existing eligibility: no data, paused ingestion or a pending
+        // backfill end event cues at once (ambient never depends on events).
+        guard let snapshot, !snapshot.frame.ingestionPaused, !snapshot.backfillInProgress else {
             suspend()
             return
         }
-        if let acknowledgment,
-           acknowledgment.state(at: now) == nil
-            || (!completionReactions && acknowledgment.row == .jumping) {
-            suspend()
+        if !completionReactions, acknowledgment?.row == .jumping {
+            suspend() // settings invalidation: no resume of a paused ambient
         }
-        // Events during a cue/cooldown are already consumed above: no chaining,
-        // retries, delayed playback or extending the current cycle.
-        guard acknowledgment == nil,
-              lastAcknowledgedAt.map({ now.timeIntervalSince($0) >= Self.cooldown }) ?? true,
-              let event = PetTransitionDetector.mostSignificant(events) else { return }
-        let row: PetAnimationState
-        switch event {
-        case .subagentCompleted: row = .jumping
-        case .workStarted, .workAdded, .subagentActive: row = .running
-        case .sessionOpened: row = .waving
+        if !completionReactions, pending?.row == .jumping { pending = nil }
+        // Invalid inputs retain the original cadence; no input goes below 6 s.
+        let interval = reactionCooldown.isFinite
+            ? min(Self.cooldown, max(Self.minimumCooldown, reactionCooldown)) : Self.cooldown
+        // Snapshot age gates only new events (0–30 s at acceptance); an older
+        // snapshot never cuts a cue that is already visible.
+        let age = now.timeIntervalSince(snapshot.generatedAt)
+        if age >= 0, age <= PetTransitionDetector.freshness,
+           let event = PetTransitionDetector.mostSignificant(events) {
+            offer(
+                PetVisualPendingCue(event: event, observedAt: now, passAt: snapshot.generatedAt, notBefore: now),
+                now: now, interval: interval
+            )
         }
-        acknowledgment = PetVisualAcknowledgment(row: row, startedAt: now)
+        promote(now: now, interval: interval)
+    }
+
+    /// Events during an event cue or the cooldown are consumed; during
+    /// ambient protection only the most recent one may wait, if the cooldown
+    /// will allow it when protection ends. No chaining, retries or replay.
+    private mutating func offer(_ candidate: PetVisualPendingCue, now: Date, interval: TimeInterval) {
+        guard let hold = holdEnd(now: now) else {
+            pending = candidate
+            return
+        }
+        guard hold.timeIntervalSince(now) <= Self.pendingMaximumAge,
+              cooldownAllows(at: hold, interval: interval) else { return }
+        pending = candidate.waiting(until: hold)
+    }
+
+    private mutating func promote(now: Date, interval: TimeInterval) {
+        guard let cue = pending else { return }
+        let age = now.timeIntervalSince(cue.observedAt)
+        let passAge = now.timeIntervalSince(cue.passAt)
+        guard age >= 0, age <= Self.pendingMaximumAge,
+              passAge >= 0, passAge <= PetTransitionDetector.freshness else {
+            pending = nil
+            return
+        }
+        if let hold = holdEnd(now: now) {
+            pending = hold.timeIntervalSince(cue.observedAt) > Self.pendingMaximumAge ? nil : cue.waiting(until: hold)
+            return
+        }
+        pending = nil
+        guard cooldownAllows(at: now, interval: interval) else { return }
+        let event = PetVisualAcknowledgment(row: cue.row, startedAt: now, duration: Self.eventDuration)
+        if let running = ambient, running.state(at: now) != nil {
+            // Pause at the exact active elapsed time; resume at the event end.
+            let elapsed = now.timeIntervalSince(running.startedAt)
+            ambient = PetVisualAcknowledgment(
+                row: running.row,
+                startedAt: now.addingTimeInterval(Self.eventDuration - elapsed),
+                duration: running.duration
+            )
+        } else {
+            ambient = nil
+        }
+        acknowledgment = event
         lastAcknowledgedAt = now
+        // The ambient wait restarts from the real cue.
+        if ambientAnchor != nil { ambientAnchor = now }
+    }
+
+    /// End of the current protection: an event cue (its whole 3 s; the
+    /// cooldown is always longer) or ambient's first 3 active seconds.
+    private func holdEnd(now: Date) -> Date? {
+        if let acknowledgment, acknowledgment.state(at: now) != nil {
+            return acknowledgment.startedAt.addingTimeInterval(acknowledgment.duration)
+        }
+        if let ambient, ambient.state(at: now) != nil {
+            let protected = ambient.startedAt.addingTimeInterval(Self.ambientProtectedTime)
+            if protected > now { return protected }
+        }
+        return nil
+    }
+
+    private func cooldownAllows(at date: Date, interval: TimeInterval) -> Bool {
+        lastAcknowledgedAt.map { date.timeIntervalSince($0) >= interval } ?? true
+    }
+
+    /// Ambient resting cue, checked on a surface's existing refreshes
+    /// (header 1 s timeline, desktop 5 s activity tick, activity changes and
+    /// the desktop one-shot cue check). `interval` nil (Discreet), non-finite
+    /// or not positive means off.
+    ///
+    /// Eligible only while `canAnimate` (the caller's visible, unoccluded,
+    /// not hovered/dragged/busy/Reduce Motion/locomotion conditions) and the
+    /// factual state rests on Idle (Idle or ongoing Working/opened/completion
+    /// text; never startup/stale/paused health rows). While eligible and no
+    /// event cue is shown or pending, one Idle-row cue (life 3–10 s, sampled
+    /// once) starts on the first check at least `interval` after the anchor;
+    /// the anchor then moves to that start. Any ineligibility clears the cue
+    /// (also a paused one) and the wait; eligibility start, an interval
+    /// change, a check gap over `ambientMaximumCheckGap` or a clock moving
+    /// backwards restarts the wait from now. At most one new cue per
+    /// interval, never a backlog, catch-up, chaining or continuous loop.
+    public mutating func observeAmbient(
+        interval: TimeInterval?, factualState: PetAnimationState, canAnimate: Bool, now: Date,
+        random: (ClosedRange<Double>) -> Double = { Double.random(in: $0) }
+    ) {
+        // Retire an ended event cue (a paused ambient then resumes exactly
+        // as scheduled); never changes the event cooldown or a pending event.
+        if let acknowledgment, acknowledgment.state(at: now) == nil { self.acknowledgment = nil }
+        guard let interval, interval.isFinite, interval > 0, canAnimate,
+              Self.restState(for: factualState) == .idle else {
+            resetAmbient()
+            return
+        }
+        let gap = max(Self.ambientMinimumInterval, interval)
+        let continuous = ambientCheckedAt.map {
+            now >= $0 && now.timeIntervalSince($0) <= Self.ambientMaximumCheckGap
+        } ?? false
+        ambientCheckedAt = now
+        guard continuous, ambientInterval == gap, let anchor = ambientAnchor, now >= anchor else {
+            ambient = nil
+            ambientInterval = gap
+            ambientAnchor = now
+            return
+        }
+        // An event cue is shown: keep a paused ambient, start nothing.
+        guard acknowledgment == nil else { return }
+        if let ambient, now.timeIntervalSince(ambient.startedAt) < ambient.duration { return }
+        ambient = nil
+        guard pending == nil, now.timeIntervalSince(anchor) >= gap else { return }
+        ambient = PetVisualAcknowledgment(row: .idle, startedAt: now, duration: Self.ambientDuration(random))
+        ambientAnchor = now
     }
 }
 
-/// Exactly one canonical atlas cycle, timed from acceptance, not wall-clock phase.
-/// The existing SwiftUI animation timeline resolves expiry without a native timer.
+/// A fresh event held during ambient protection (never displayed).
+public struct PetVisualPendingCue: Sendable, Equatable {
+    public let event: PetExpressionEvent
+    /// When this surface accepted the event as fresh.
+    public let observedAt: Date
+    /// The committed pass (snapshot) that carried it.
+    public let passAt: Date
+    /// Earliest start (the protection end).
+    public let notBefore: Date
+
+    public init(event: PetExpressionEvent, observedAt: Date, passAt: Date, notBefore: Date) {
+        self.event = event
+        self.observedAt = observedAt
+        self.passAt = passAt
+        self.notBefore = notBefore
+    }
+
+    public var row: PetAnimationState {
+        switch event {
+        case .subagentCompleted: return .jumping
+        case .workStarted, .workAdded, .subagentActive: return .running
+        case .sessionOpened: return .waving
+        }
+    }
+
+    func waiting(until date: Date) -> PetVisualPendingCue {
+        PetVisualPendingCue(event: event, observedAt: observedAt, passAt: passAt, notBefore: date)
+    }
+}
+
+/// One row looped for `duration`, timed from (virtual) start, not wall-clock
+/// phase. A resumed ambient cue has a start shifted by its pause, so elapsed
+/// time and frames continue exactly. The existing SwiftUI animation
+/// timeline resolves expiry without a native timer.
 public struct PetVisualAcknowledgment: Sendable, Equatable {
     public let row: PetAnimationState
     public let startedAt: Date
+    public let duration: TimeInterval
 
+    /// Exactly one canonical atlas cycle.
     public init(row: PetAnimationState, startedAt: Date) {
-        self.row = row
-        self.startedAt = startedAt
+        self.init(row: row, startedAt: startedAt, duration: Double(row.loopMilliseconds) / 1_000)
     }
 
-    public var duration: TimeInterval { Double(row.loopMilliseconds) / 1_000 }
+    /// Non-finite or non-positive durations fall back to one atlas cycle.
+    public init(row: PetAnimationState, startedAt: Date, duration: TimeInterval) {
+        self.row = row
+        self.startedAt = startedAt
+        let cycle = Double(row.loopMilliseconds) / 1_000
+        self.duration = duration.isFinite && duration > 0 ? duration : cycle
+    }
 
     public func state(at now: Date) -> PetAnimationState? {
         let elapsed = now.timeIntervalSince(startedAt)
         return elapsed >= 0 && elapsed < duration ? row : nil
     }
 
+    /// Loops the row's canonical cycle from the (virtual) start; at or after
+    /// the end it holds the last frame (the cue is no longer shown then).
     public func frameIndex(at now: Date) -> Int {
         let elapsed = now.timeIntervalSince(startedAt)
         guard elapsed.isFinite, elapsed > 0 else { return 0 }
-        return min(Int(min(elapsed / duration, 1) * Double(row.frameCount)), row.frameCount - 1)
+        guard elapsed < duration else { return row.frameCount - 1 }
+        let cycle = Double(row.loopMilliseconds) / 1_000
+        let position = elapsed.truncatingRemainder(dividingBy: cycle)
+        return min(max(Int(position / cycle * Double(row.frameCount)), 0), row.frameCount - 1)
     }
 }

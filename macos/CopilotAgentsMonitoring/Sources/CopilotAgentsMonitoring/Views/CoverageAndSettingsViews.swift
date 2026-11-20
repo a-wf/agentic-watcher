@@ -169,7 +169,10 @@ struct SettingsCard: View {
     private static let recordBounds = [64 << 10, 256 << 10, 1 << 20, 4 << 20, 16 << 20]
     private static let passBudgets = [4 << 20, 16 << 20, 64 << 20, 256 << 20]
     private static let windows = [1, 7, 14, 30, 90, 180, 365]
-    private static let polls = [2, 5, 10, 30, 60, 300]
+    /// Collector journal-scan fallback (file events still trigger passes at
+    /// once); unrelated to pet cue timing. A stored value outside this list
+    /// is still shown and kept (see `picker`).
+    private static let polls = [2, 5, 6, 10, 30, 60, 300]
     private static let retentions = [30, 90, 180, 365, 730]
 
     var body: some View {
