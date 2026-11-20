@@ -231,21 +231,53 @@ public enum PetExpressionPrompt {
     }
 }
 
-/// Strict validation of an Ollama `/api/generate` non-streaming reply.
+/// Strict validation of model output (every engine uses the same rule).
 public enum PetExpressionResponse {
-    static let maxModelTextBytes = 256
+    public static let maxModelTextBytes = 256
 
     /// The chosen expression, or nil for anything not exactly
-    /// `{"expression":"<allowed>"}` inside a completed reply.
+    /// `{"expression":"<allowed>"}` inside a completed Ollama
+    /// `/api/generate` non-streaming reply.
     public static func expression(from body: Data, event: PetExpressionEvent) -> PetExpression? {
         guard body.count <= OllamaExpressionClient.maxResponseBytes,
               let outer = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let done = outer["done"] as? NSNumber, CFGetTypeID(done) == CFBooleanGetTypeID(), done.boolValue,
-              let text = outer["response"] as? String, text.utf8.count <= maxModelTextBytes,
+              let text = outer["response"] as? String else { return nil }
+        return expression(fromModelText: text, event: event)
+    }
+
+    /// The chosen expression from a local engine's raw text (Apple
+    /// Intelligence or the integrated Qwen model): at most 256 bytes that
+    /// parse as exactly `{"expression":"<allowed>"}` (surrounding whitespace
+    /// only; no code fences, prose or extra keys). Anything else is nil.
+    public static func expression(fromModelText text: String, event: PetExpressionEvent) -> PetExpression? {
+        guard text.utf8.count <= maxModelTextBytes,
               let inner = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
               inner.count == 1, let raw = inner["expression"] as? String,
               let expression = PetExpression(rawValue: raw),
               event.allowedExpressions.contains(expression) else { return nil }
         return expression
+    }
+}
+
+/// Shared bounds for the on-device engines (same budget as the legacy
+/// Ollama request: one fixed category prompt, 32 generated tokens, 3 s).
+public enum PetLocalEngineLimits {
+    /// Inference deadline per request (excludes a separately bounded,
+    /// cancellable first model load for the integrated engine).
+    public static let deadline: TimeInterval = OllamaExpressionClient.deadline
+    public static let maxGeneratedTokens = OllamaExpressionClient.maxGeneratedTokens
+    public static let temperature = 0.7
+}
+
+/// Chat framing for the integrated Qwen engine.
+public enum PetExpressionLocalPrompt {
+    /// Qwen2.5's ChatML turn around the fixed category prompt and nothing
+    /// else (no session text exists to include). nil if the prompt is not a
+    /// bounded category prompt or could contain chat control markers.
+    public static func qwenChatML(_ prompt: String) -> String? {
+        guard !prompt.isEmpty, prompt.utf8.count <= PetExpressionPrompt.maxBytes,
+              !prompt.contains("<|"), !prompt.contains("|>") else { return nil }
+        return "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n\(prompt)<|im_end|>\n<|im_start|>assistant\n"
     }
 }

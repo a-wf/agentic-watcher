@@ -2,9 +2,9 @@ import AppKit
 import CAMCore
 import SwiftUI
 
-/// Anchored menu-bar popover root. Two tabs toggled from the header: Agents (all observed
-/// sessions, each with its observed sub-agent invocations nested beneath it)
-/// and Tokens (see `TokensTabView`). Every primary usage figure (Agents
+/// Anchored menu-bar popover root. Pages toggled from the header: Agents (all observed
+/// sessions, each with its observed sub-agent invocations nested beneath it),
+/// Tokens (see `TokensTabView`), and Pets (see `PetPageView`). Every primary usage figure (Agents
 /// Today/history/session usage, header, Tokens) is a projection of the one
 /// shared usage-record frame (`AppModel.accounting`).
 struct PanelView: View {
@@ -30,6 +30,8 @@ struct PanelView: View {
                 FooterBar(model: model)
             case .tokens:
                 TokensTabView(model: model, openSettings: openSettings)
+            case .pets:
+                PetPageView(model: model)
             }
         }
         .frame(width: Self.contentWidth, height: Self.contentHeight)

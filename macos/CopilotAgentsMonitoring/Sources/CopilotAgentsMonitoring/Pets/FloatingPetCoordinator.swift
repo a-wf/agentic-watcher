@@ -8,6 +8,9 @@ import SwiftUI
 struct FloatingPetActivitySource {
     var presentation: @MainActor (Date) -> PetActivityPresentation
     var changes: AnyPublisher<Void, Never>
+    /// Anonymous, already committed categories; absent for presentation-only sources.
+    var rhythmSnapshot: @MainActor () -> PetExpressionSnapshot? = { nil }
+    var completionReactions: @MainActor () -> Bool = { false }
 
     @MainActor
     static func model(_ model: AppModel) -> FloatingPetActivitySource {
@@ -18,7 +21,11 @@ struct FloatingPetActivitySource {
                 }
                 return PetHeaderButton.presentation(model: model, now: now)
             },
-            changes: model.objectWillChange.map { _ in () }.eraseToAnyPublisher()
+            changes: model.objectWillChange.map { _ in () }.eraseToAnyPublisher(),
+            rhythmSnapshot: { [weak model] in
+                model.flatMap { PetHeaderButton.rhythmSnapshot(model: $0) }
+            },
+            completionReactions: { [weak model] in model?.petCompletionReactions ?? false }
         )
     }
 }
@@ -155,9 +162,10 @@ typealias FloatingPetSurfaceFactory = @MainActor (_ frame: CGRect, _ content: Fl
 @MainActor
 final class FloatingPetContent: ObservableObject {
     @Published fileprivate(set) var sheet: PetSpriteSheet?
-    /// Shown row: directional running only while roaming actually moves
-    /// the pet, otherwise the Copilot activity state.
+    /// Rest/health row, or directional running only during actual roaming.
+    /// Factual activity remains private to the coordinator for roaming eligibility.
     @Published fileprivate(set) var state: PetAnimationState = .idle
+    @Published fileprivate(set) var acknowledgment: PetVisualAcknowledgment?
     @Published var isOccluded = false
     /// A drag of the sprite is in progress (mirrors the coordinator; read
     /// by the optional expression accents, which never show during a drag).
@@ -246,8 +254,9 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     private var shownObservers: [AnyCancellable] = []
     private(set) var isShutDown = false
 
-    /// Latest Copilot activity state (shown unless the pet is walking).
+    /// Latest factual Copilot activity state; calm appearance cannot enable roaming.
     private var statusState: PetAnimationState = .idle
+    private var rhythm = PetVisualRhythm()
     private(set) var roam = FloatingPetRoamState()
     private var roamTick: AnyCancellable?
     private var reduceMotionChanges: AnyCancellable?
@@ -465,14 +474,15 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
             hide()
             return
         }
-        if content.sheet?.image !== sheet.image { content.sheet = sheet }
+        let sheetChanged = content.sheet?.image !== sheet.image
+        if sheetChanged { content.sheet = sheet }
         if homeFrame != target.frame || homeVisibleFrame != target.visibleFrame {
             // New home (display, size or anchor): roaming restarts from it.
             roam.reset()
         }
         homeFrame = target.frame
         homeVisibleFrame = target.visibleFrame
-        refreshActivity()
+        refreshActivity(allowAcknowledgment: !sheetChanged)
         let frame = drag?.frame ?? displayedFrame() ?? target.frame
         if surface != nil {
             applyFrame(frame)
@@ -516,9 +526,20 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         surface.setFrame(frame)
     }
 
-    private func refreshActivity() {
+    private func refreshActivity(allowAcknowledgment: Bool = true) {
         guard !isShutDown else { return }
-        statusState = activity.presentation(now()).state
+        let date = now()
+        statusState = activity.presentation(date).state
+        rhythm.observe(
+            activity.rhythmSnapshot(), factualState: statusState,
+            completionReactions: activity.completionReactions(),
+            canAnimate: allowAcknowledgment && surface != nil && !content.isOccluded
+                && drag == nil && !capturesPointer && !pets.isBusy && !motion.reduceMotion(),
+            now: date
+        )
+        if content.acknowledgment != rhythm.acknowledgment {
+            content.acknowledgment = rhythm.acknowledgment
+        }
         applyDisplayedState()
     }
 
@@ -528,7 +549,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     }
 
     private func applyDisplayedState() {
-        let state = roam.locomotion?.animationState ?? statusState
+        let state = roam.locomotion?.animationState ?? PetVisualRhythm.restState(for: statusState)
         if content.state != state { content.state = state }
     }
 
@@ -550,12 +571,14 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in
                     guard let self, self.surface != nil else { return }
-                    self.updateRoaming()
+                    self.activityChanged()
                 }
         ]
     }
 
     private func hide() {
+        rhythm.suspend()
+        content.acknowledgment = nil
         drag = nil
         stopPointerProbe()
         stopRoaming()
@@ -607,17 +630,19 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     private var mayRoam: Bool {
         guard roams, !isShutDown, isEnabled, surface != nil, drag == nil, !capturesPointer,
               statusState == .idle, !content.isOccluded, !pets.isBusy,
+              rhythm.acknowledgment?.state(at: now()) == nil,
               let home = homeFrame, let visible = homeVisibleFrame,
               FloatingPetPlacement.fits(home.size, in: visible) else { return false }
         return !motion.reduceMotion()
     }
 
     private func updateRoaming() {
-        let observesReduceMotion = roams && surface != nil && !isShutDown
+        // Reuse the existing display-options observer for cues even with wandering off.
+        let observesReduceMotion = surface != nil && !isShutDown
         if observesReduceMotion, reduceMotionChanges == nil {
             reduceMotionChanges = motion.reduceMotionChanges
                 .receive(on: DispatchQueue.main)
-                .sink { [weak self] _ in self?.updateRoaming() }
+                .sink { [weak self] _ in self?.activityChanged() }
         } else if !observesReduceMotion {
             reduceMotionChanges?.cancel()
             reduceMotionChanges = nil
@@ -707,12 +732,15 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         guard captures != capturesPointer else { return }
         capturesPointer = captures
         surface?.setCapturesPointer(captures)
+        refreshActivity()
         updateRoaming()
     }
 
     private func hitsSprite(_ pointer: CGPoint, in frame: CGRect) -> Bool {
+        let row = !motion.reduceMotion() && !content.isOccluded
+            ? content.acknowledgment?.state(at: now()) ?? content.state : content.state
         guard FloatingPetPlacement.contains(frame, pointer), let sheet = content.sheet,
-              let mask = mask(for: sheet, state: content.state) else { return false }
+              let mask = mask(for: sheet, state: row) else { return false }
         return mask.contains(CGPoint(x: pointer.x - frame.minX, y: pointer.y - frame.minY), in: frame.size)
     }
 

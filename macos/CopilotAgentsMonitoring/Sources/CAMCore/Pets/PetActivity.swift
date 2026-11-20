@@ -290,8 +290,8 @@ public struct PetActivityFrame: Sendable, Equatable {
     /// Recent anonymous completion reactions (kind, time, token only; see
     /// `PetReactions.swift`). Never changes session states or counts.
     public var reactions: [PetReaction]
-    /// Recent anonymous live categories, oldest first (only for the optional
-    /// expression accents; see `PetLiveEvents.swift`). Never changes states.
+    /// Recent anonymous live categories, oldest first (visual acknowledgments
+    /// and optional expression accents; see `PetLiveEvents.swift`). Never changes states.
     public var liveEvents: [PetLiveEvent]
 
     public init(
@@ -332,7 +332,8 @@ public struct PetActivitySummary: Sendable, Equatable {
     public func count(_ state: PetSessionActivityState) -> Int { counts[state] ?? 0 }
 }
 
-/// Pet animation + text for the current watcher state.
+/// Factual pet activity + text. Surfaces may choose a calmer visual pose
+/// via `PetVisualRhythm`, without changing this state or its health precedence.
 public struct PetActivityPresentation: Sendable, Equatable {
     public let state: PetAnimationState
     public let headline: String

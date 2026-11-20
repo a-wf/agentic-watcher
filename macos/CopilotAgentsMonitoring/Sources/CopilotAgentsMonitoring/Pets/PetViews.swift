@@ -2,8 +2,8 @@ import AppKit
 import CAMCore
 import SwiftUI
 
-/// Header button between Tokens and Pin: the selected pet (one frame of
-/// the row for the current watcher activity) or a paw symbol. It animates
+/// Header button between Tokens and Pin: the selected pet at calm rest,
+/// with bounded live acknowledgments, or a paw symbol. It animates
 /// only while the menu-bar popover is open and Reduce Motion is off; with
 /// Reduce Motion the first frame of the row is shown. The optional floating
 /// desktop pet (off by default, toggled in the pet panel with its size,
@@ -11,25 +11,26 @@ import SwiftUI
 /// `FloatingPetCoordinator`.
 ///
 /// The controllers are injected as environment objects by the popover host
-/// (`CopilotAgentsMonitoringApp.swift`), so `AppModel` stays unchanged.
+/// (`CopilotAgentsMonitoringApp.swift`); navigation uses `AppModel.panelTab`.
 struct PetHeaderButton: View {
     @ObservedObject var model: AppModel
     @EnvironmentObject private var pets: PetController
-    @EnvironmentObject private var floatingPet: FloatingPetCoordinator
     @EnvironmentObject private var expressions: PetExpressionController
     let now: Date
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var rhythm = PetVisualRhythm()
 
     static let size = CGSize(width: 22, height: 24)
 
     var body: some View {
         let presentation = Self.presentation(model: model, now: now)
         Button {
-            pets.showsManager.toggle()
+            model.panelTab = model.panelTab == .pets ? .agents : .pets
         } label: {
             PetSpriteView(
-                sheet: pets.displaySheet, state: presentation.state,
-                animate: pets.popoverVisible && !reduceMotion
+                sheet: pets.displaySheet, state: PetVisualRhythm.restState(for: presentation.state),
+                animate: pets.popoverVisible && !reduceMotion,
+                acknowledgment: rhythm.acknowledgment
             )
             .frame(width: Self.size.width, height: Self.size.height)
             .modifier(PetExpressionAccent(
@@ -42,14 +43,49 @@ struct PetHeaderButton: View {
                 }
             }
             .contentShape(Rectangle())
+            .overlay {
+                RoundedRectangle(cornerRadius: 4)
+                    .stroke(model.panelTab == .pets ? Theme.textSecondary : .clear, lineWidth: 1)
+                    .accessibilityHidden(true)
+            }
         }
         .buttonStyle(.borderless)
-        .help(helpText(presentation))
+        .help(helpText(presentation) + (model.panelTab == .pets ? "\nShow agents" : "\nShow pets"))
         .accessibilityLabel(accessibilityText(presentation))
-        .accessibilityHint("Shows the pet panel: load, select, hide or remove pets.")
-        .popover(isPresented: $pets.showsManager, arrowEdge: .bottom) {
-            PetManagerView(
-                model: model, pets: pets, floatingPet: floatingPet, expressions: expressions, presentation: presentation
+        .accessibilityValue(model.panelTab == .pets ? "Selected" : "Not selected")
+        .accessibilityHint(model.panelTab == .pets
+                           ? "Returns to the Agents page."
+                           : "Shows the Pets page: load, select, hide or remove pets.")
+        .onAppear { observeRhythm(canAnimate: false) }
+        .onDisappear { rhythm.suspend() }
+        .onChange(of: model.snapshot?.generatedAt) { _ in observeRhythm(canAnimate: canAnimate) }
+        .onChange(of: pets.popoverVisible) { _ in observeRhythm(canAnimate: false) }
+        .onChange(of: pets.library.selectedID) { _ in observeRhythm(canAnimate: false) }
+        .onChange(of: pets.displaySheet != nil) { _ in observeRhythm(canAnimate: false) }
+        .onChange(of: pets.isBusy) { _ in observeRhythm(canAnimate: false) }
+        .onChange(of: reduceMotion) { _ in observeRhythm(canAnimate: false) }
+        .onChange(of: presentation.state) { _ in observeRhythm(canAnimate: canAnimate) }
+        .onChange(of: model.petCompletionReactions) { _ in observeRhythm(canAnimate: canAnimate) }
+    }
+
+    private var canAnimate: Bool {
+        pets.popoverVisible && pets.displaySheet != nil && !reduceMotion && !pets.isBusy
+    }
+
+    private func observeRhythm(canAnimate: Bool) {
+        // The header's periodic text date can precede an arriving snapshot.
+        // Acceptance uses actual arrival time; animation still uses its timeline.
+        let date = Date()
+        rhythm.observe(
+            Self.rhythmSnapshot(model: model), factualState: Self.presentation(model: model, now: date).state,
+            completionReactions: model.petCompletionReactions, canAnimate: canAnimate, now: date
+        )
+    }
+
+    static func rhythmSnapshot(model: AppModel) -> PetExpressionSnapshot? {
+        model.snapshot.map {
+            PetExpressionSnapshot(
+                frame: $0.petActivity, generatedAt: $0.generatedAt, backfillInProgress: $0.backfillInProgress
             )
         }
     }
@@ -74,25 +110,32 @@ struct PetHeaderButton: View {
         guard let pet = pets.library.selected, pets.library.showsPet else {
             return "Pets, no pet shown, watcher \(presentation.headline)\(attention)"
         }
-        return "Pet \(pet.displayName), \(presentation.state.displayName) animation, watcher \(presentation.headline)\(attention)"
+        return "Pet \(pet.displayName), watcher \(presentation.headline)\(attention). \(presentation.detail)"
     }
 }
 
-/// One canonical frame of `state`'s row. `TimelineView` only while
-/// `animate`; otherwise a static first frame.
+/// Calm Idle is a static first frame, not a fake sleep row. Live cues use
+/// one cycle from their own start; health/intentional locomotion keep their rows.
 struct PetSpriteView: View {
     let sheet: PetSpriteSheet?
     let state: PetAnimationState
     let animate: Bool
+    var acknowledgment: PetVisualAcknowledgment? = nil
 
     var body: some View {
         if let sheet {
-            if animate {
+            if animate && (state != .idle || acknowledgment != nil) {
                 TimelineView(.animation(minimumInterval: 1.0 / 20, paused: false)) { context in
-                    frame(sheet, index: state.frameIndex(elapsed: context.date.timeIntervalSinceReferenceDate))
+                    if state != .waiting, state != .failed,
+                       let acknowledgment, let row = acknowledgment.state(at: context.date) {
+                        frame(sheet, state: row, index: acknowledgment.frameIndex(at: context.date))
+                    } else {
+                        frame(sheet, state: state, index: state == .idle ? 0
+                              : state.frameIndex(elapsed: context.date.timeIntervalSinceReferenceDate))
+                    }
                 }
             } else {
-                frame(sheet, index: 0)
+                frame(sheet, state: state, index: 0)
             }
         } else {
             Image(systemName: "pawprint")
@@ -104,7 +147,7 @@ struct PetSpriteView: View {
     }
 
     @ViewBuilder
-    private func frame(_ sheet: PetSpriteSheet, index: Int) -> some View {
+    private func frame(_ sheet: PetSpriteSheet, state: PetAnimationState, index: Int) -> some View {
         if let image = sheet.frame(state, index: index) {
             Image(decorative: image, scale: 1)
                 .resizable()
@@ -116,7 +159,25 @@ struct PetSpriteView: View {
     }
 }
 
-/// Pet popover: current pet + attribution, local library (select, hide,
+/// Inline page below the shared panel header, with activity refreshed on
+/// the same one-second cadence as the header.
+struct PetPageView: View {
+    @ObservedObject var model: AppModel
+    @EnvironmentObject private var pets: PetController
+    @EnvironmentObject private var floatingPet: FloatingPetCoordinator
+    @EnvironmentObject private var expressions: PetExpressionController
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            PetManagerView(
+                model: model, pets: pets, floatingPet: floatingPet, expressions: expressions,
+                presentation: PetHeaderButton.presentation(model: model, now: context.date)
+            )
+        }
+    }
+}
+
+/// Pet page content: current pet + attribution, local library (select, hide,
 /// remove), and the single "Load a Pet" entry point (ZIP file or Petdex
 /// page address). No store browsing.
 struct PetManagerView: View {
@@ -130,6 +191,9 @@ struct PetManagerView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
+                Text("Pets")
+                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .accessibilityAddTraits(.isHeader)
                 current
                 Divider().overlay(Theme.stroke)
                 libraryList
@@ -137,9 +201,10 @@ struct PetManagerView: View {
                 Divider().overlay(Theme.stroke)
                 importSection
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
         }
-        .frame(width: 340, height: 460)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.background)
         .foregroundStyle(Theme.textPrimary)
         .environment(\.colorScheme, .dark)
@@ -150,7 +215,9 @@ struct PetManagerView: View {
     private var current: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 10) {
-                PetSpriteView(sheet: pets.displaySheet, state: presentation.state, animate: false)
+                PetSpriteView(
+                    sheet: pets.displaySheet, state: PetVisualRhythm.restState(for: presentation.state), animate: false
+                )
                     .frame(width: 48, height: 52)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
@@ -176,21 +243,13 @@ struct PetManagerView: View {
             Toggle("React when a sub-agent finishes", isOn: $model.petCompletionReactions)
                 .toggleStyle(.checkbox)
                 .font(.system(size: 11))
-                .help("The pet briefly jumps when a sub-agent reports completion. Ongoing work still shows as working.")
+                .help("The pet may jump once for a fresh verified sub-agent completion. Working status stays unchanged.")
                 .accessibilityHint("Briefly acknowledges a verified sub-agent completion seen while the watcher is running. It never means a session is done.")
             if model.petCompletionReactions {
-                note("Only completions logged while the watcher is running and caught up count (never history, restarts or re-reads). If any session is working, the pet keeps working and only this text mentions it.")
+                note("Only fresh completions logged while the watcher is running and caught up count (never history, restarts or re-reads). A single jump acknowledges that sub-agent, not overall success; Working text stays factual. Hidden surfaces and events during the 15-second visual cooldown do not replay.")
             }
-            Toggle("Expressive touches from a local model", isOn: Binding(
-                get: { expressions.isEnabled },
-                set: { expressions.setEnabled($0) }
-            ))
-            .toggleStyle(.checkbox)
-            .font(.system(size: 11))
-            .help("When the watcher sees new work or a finished sub-agent, a model on this Mac may add a brief nod or small symbol. The pet's status is unchanged.")
-            .accessibilityHint("Off by default. Uses only a local Ollama model and sends only event categories.")
-            if expressions.isEnabled {
-                note("Needs Ollama running on this Mac with the qwen2.5:1.5b model installed (for example `ollama pull qwen2.5:1.5b`); the app never installs or starts it. Only categories such as “work started” are sent to 127.0.0.1; no text, names, IDs or paths. Without the model nothing changes. Choices are not quality-tested.")
+            if let localModels = expressions.localModels {
+                PetExpressionSettingsView(expressions: expressions, localModels: localModels)
             }
             Toggle("Show pet on the desktop", isOn: Binding(
                 get: { floatingPet.isEnabled },

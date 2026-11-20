@@ -62,5 +62,56 @@ enum PresentationPreferencesChecks {
         assert(!PresentationPreferences.loadIconOnly(defaults: defaults))
         assert(defaults.data(forKey: numericKey) == numericJSON)
         print("PASS numeric settings JSON independence")
+
+        let providerKey = PresentationPreferences.petExpressionProviderKey
+        let legacyKey = PresentationPreferences.petExpressionsKey
+        let activationKey = PresentationPreferences.petQwenActivationKey
+        assert(providerKey == "petExpressionProvider.v1")
+        assert(legacyKey == "petExpressions.v1")
+        assert(activationKey == "petQwenActivation.v1")
+        assert(PresentationPreferences.loadPetExpressionProvider(defaults: otherDefaults) == .off)
+        assert(!PresentationPreferences.loadPetQwenActivation(defaults: otherDefaults))
+        assert(otherDefaults.persistentDomain(forName: otherSuite) == nil)
+        let invalidBooleans: [Any] = [false, 1, 1.0, 0, "true", ["enabled": true]]
+        for value in invalidBooleans {
+            otherDefaults.set(value, forKey: legacyKey)
+            assert(PresentationPreferences.loadPetExpressionProvider(defaults: otherDefaults) == .off)
+            otherDefaults.set(value, forKey: activationKey)
+            assert(!PresentationPreferences.loadPetQwenActivation(defaults: otherDefaults))
+        }
+        otherDefaults.removePersistentDomain(forName: otherSuite)
+        otherDefaults.set(true, forKey: legacyKey)
+        let beforeLoad = otherDefaults.persistentDomain(forName: otherSuite)! as NSDictionary
+        assert(PresentationPreferences.loadPetExpressionProvider(defaults: otherDefaults) == .legacyOllama)
+        assert(otherDefaults.persistentDomain(forName: otherSuite)! as NSDictionary == beforeLoad,
+               "Legacy migration is read-only until an explicit choice")
+        otherDefaults.set("integrated-qwen", forKey: "petExpressionProvider.v2")
+        assert(PresentationPreferences.loadPetExpressionProvider(defaults: otherDefaults) == .legacyOllama,
+               "An unknown schema version does not silently migrate")
+        let invalidProviders: [Any] = [true, 1, ["provider": "integrated-qwen"], "unknown", "legacy-ollama", ""]
+        for value in invalidProviders {
+            otherDefaults.set(value, forKey: providerKey)
+            assert(PresentationPreferences.loadPetExpressionProvider(defaults: otherDefaults) == .off,
+                   "Malformed explicit choices cannot fall back to legacy true")
+        }
+        otherDefaults.removePersistentDomain(forName: otherSuite)
+        for provider in [PetExpressionProvider.off, .appleIntelligence, .integratedQwen] {
+            otherDefaults.set(true, forKey: legacyKey)
+            PresentationPreferences.savePetExpressionProvider(provider, defaults: otherDefaults)
+            assert(PresentationPreferences.loadPetExpressionProvider(defaults: UserDefaults(suiteName: otherSuite)!) == provider)
+            assert(otherDefaults.string(forKey: providerKey) == provider.rawValue)
+            assert(!PresentationPreferences.loadPetExpressions(defaults: otherDefaults),
+                   "An older build must not resume Ollama after an explicit choice")
+            let stored = otherDefaults.persistentDomain(forName: otherSuite)! as NSDictionary
+            PresentationPreferences.savePetExpressionProvider(.legacyOllama, defaults: otherDefaults)
+            assert(otherDefaults.persistentDomain(forName: otherSuite)! as NSDictionary == stored)
+        }
+        PresentationPreferences.savePetQwenActivation(true, defaults: otherDefaults)
+        assert(PresentationPreferences.loadPetQwenActivation(defaults: UserDefaults(suiteName: otherSuite)!))
+        PresentationPreferences.savePetQwenActivation(false, defaults: otherDefaults)
+        assert(!PresentationPreferences.loadPetQwenActivation(defaults: otherDefaults))
+        assert(Set(otherDefaults.persistentDomain(forName: otherSuite)!.keys) == [providerKey, legacyKey, activationKey])
+        assert(defaults.data(forKey: numericKey) == numericJSON)
+        print("PASS versioned provider defaults, strict types, legacy migration, choices and activation")
     }
 }

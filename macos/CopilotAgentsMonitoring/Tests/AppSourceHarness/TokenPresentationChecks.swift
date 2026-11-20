@@ -271,6 +271,34 @@ enum TokenPresentationChecks {
         check(PresentationPreferences.tokensPeriodKey, TokenPeriod.day)
         check(PresentationPreferences.headerTokenPeriodKey, HeaderTokenPeriod.defaultValue)
         check(PresentationPreferences.completedSubagentSortKey, CompletedSubagentSort.defaultValue)
+        // Pets is a persisted destination, not transient manager visibility.
+        // Existing Tokens choices survive every page change and can change
+        // without replacing the selected Pets destination.
+        PresentationPreferences.saveChoice(
+            PanelTab.pets, key: PresentationPreferences.panelTabKey, defaults: defaults
+        )
+        PresentationPreferences.saveChoice(
+            TokensView.tools, key: PresentationPreferences.tokensViewKey, defaults: defaults
+        )
+        PresentationPreferences.saveChoice(
+            TokenPeriod.total, key: PresentationPreferences.tokensPeriodKey, defaults: defaults
+        )
+        assert(defaults.persistentDomain(forName: suite)?[PresentationPreferences.panelTabKey] as? String == "pets")
+        for destination in [PanelTab.pets, .tokens, .agents, .pets] {
+            PresentationPreferences.saveChoice(
+                destination, key: PresentationPreferences.panelTabKey, defaults: defaults
+            )
+            let restored = UserDefaults(suiteName: suite)!
+            assert(PresentationPreferences.loadChoice(
+                PresentationPreferences.panelTabKey, fallback: PanelTab.agents, defaults: restored
+            ) == destination)
+            assert(PresentationPreferences.loadChoice(
+                PresentationPreferences.tokensViewKey, fallback: TokensView.home, defaults: restored
+            ) == .tools)
+            assert(PresentationPreferences.loadChoice(
+                PresentationPreferences.tokensPeriodKey, fallback: TokenPeriod.day, defaults: restored
+            ) == .total)
+        }
         defaults.set("total", forKey: "headerTokenPeriod.v1")
         assert(PresentationPreferences.loadChoice(
             PresentationPreferences.headerTokenPeriodKey, fallback: HeaderTokenPeriod.defaultValue, defaults: defaults

@@ -82,13 +82,23 @@ struct PetExpressionInputs {
     }
 }
 
-/// Asks the local model for one expression; nil on any failure.
+/// Asks the selected local engine for one expression; nil on any failure.
+/// Must return only after its work has actually stopped (also when the
+/// calling task is cancelled).
 typealias PetExpressionRequester = @Sendable (PetExpressionEvent, String) async -> PetExpression?
 /// Cancellable delay (returns early when the task is cancelled).
 typealias PetExpressionSleeper = @Sendable (TimeInterval) async -> Void
 
 /// Optional local-model accents for the pet (off by default; see
-/// `PetExpression.swift` and `OllamaExpressionClient.swift`).
+/// `PetExpression.swift`, `PetLocalModelCenter.swift` and
+/// `OllamaExpressionClient.swift`).
+///
+/// - Engine choice (`PetExpressionProvider`): Off, Apple Intelligence
+///   (on-device only) or the integrated Qwen model. Existing users whose
+///   legacy boolean was on stay on the labelled legacy Ollama behaviour
+///   until their first explicit choice; nothing is migrated silently and no
+///   choice falls back to another engine. An engine that is not usable now
+///   (unavailable, not installed/activated, low power, ...) starts nothing.
 ///
 /// - Only a new reaction-worthy transition (never a timer, never an
 ///   unchanged snapshot) may start a request, and only while enabled, the
@@ -101,24 +111,28 @@ typealias PetExpressionSleeper = @Sendable (TimeInterval) async -> Void
 ///   after the previous start. Meanwhile only the latest event is kept and
 ///   dropped once older than `applyFreshness`. No retries, no visible errors.
 /// - A result is applied only if its generation is current and, at that
-///   moment, it is still fresh and presentable. Disabling, losing the
+///   moment, it is still fresh and presentable. Switching or disabling the
+///   engine, the engine becoming unusable (e.g. model removal), losing the
 ///   surface, a drag, a starting/stale/paused status or shutdown cancels the
 ///   request, drops pending work and clears the accent.
 /// - Memory only: the ephemeral timeline (`PetExpressionTimeline`) is
-///   cleared on disable; only the on/off choice is stored.
+///   cleared on every switch; only the engine choice is stored.
 @MainActor
 final class PetExpressionController: ObservableObject {
     static let cooldown: TimeInterval = 10
     static let applyFreshness: TimeInterval = 6
     static let accentLifetime: TimeInterval = 2.5
 
-    @Published private(set) var isEnabled: Bool
+    @Published private(set) var provider: PetExpressionProvider
     @Published private(set) var overlay: PetExpressionOverlay? {
         didSet { floatingContent?.expression = overlay }
     }
 
     private let inputs: PetExpressionInputs
-    private let requester: PetExpressionRequester
+    /// On-device engines (nil in tests that inject `requester`).
+    let localModels: PetLocalModelCenter?
+    /// Test seam: used for any enabled provider instead of the engines.
+    private let requesterOverride: PetExpressionRequester?
     private let sleeper: PetExpressionSleeper
     private let defaults: UserDefaults
     private let now: @MainActor () -> Date
@@ -147,9 +161,8 @@ final class PetExpressionController: ObservableObject {
     init(
         inputs: PetExpressionInputs,
         floatingContent: FloatingPetContent? = nil,
-        requester: @escaping PetExpressionRequester = { event, prompt in
-            await OllamaExpressionClient().expression(for: event, prompt: prompt)
-        },
+        localModels: PetLocalModelCenter? = nil,
+        requester: PetExpressionRequester? = nil,
         sleeper: @escaping PetExpressionSleeper = { seconds in
             try? await Task.sleep(nanoseconds: UInt64(max(seconds, 0) * 1_000_000_000))
         },
@@ -158,30 +171,41 @@ final class PetExpressionController: ObservableObject {
     ) {
         self.inputs = inputs
         self.floatingContent = floatingContent
-        self.requester = requester
+        self.localModels = localModels
+        requesterOverride = requester
         self.sleeper = sleeper
         self.defaults = defaults
         self.now = now
-        isEnabled = PresentationPreferences.loadPetExpressions(defaults: defaults)
+        provider = PresentationPreferences.loadPetExpressionProvider(defaults: defaults)
+        localModels?.activate(provider: provider)
         if isEnabled { start() }
     }
 
+    /// Any engine (including legacy Ollama) is chosen.
+    var isEnabled: Bool { provider != .off }
+
     var hasRequestInFlight: Bool { inFlight != nil }
 
-    /// Persists the choice. Enabling starts from a fresh baseline: nothing
-    /// observed before (or while off) can become a new event.
-    func setEnabled(_ value: Bool) {
-        guard !isShutDown, value != isEnabled else { return }
-        isEnabled = value
-        PresentationPreferences.savePetExpressions(value, defaults: defaults)
-        if value { start() } else { stop() }
+    /// Persists an explicit choice (never the legacy option, which can only
+    /// be left). Every switch cancels the running request (a new one still
+    /// waits until it has returned), drops pending work and the accent, and
+    /// starts from a fresh baseline: nothing observed before (or while off
+    /// or under another engine) can become a new event.
+    func setProvider(_ value: PetExpressionProvider) {
+        guard !isShutDown, value.isSelectable, value != provider else { return }
+        PresentationPreferences.savePetExpressionProvider(value, defaults: defaults)
+        if isEnabled { stop() }
+        provider = value
+        localModels?.activate(provider: value)
+        if isEnabled { start() }
     }
 
-    /// Idempotent; keeps the stored choice.
+    /// Idempotent; keeps the stored choice. Stops the on-device engines.
     func shutdown() {
         guard !isShutDown else { return }
         isShutDown = true
         stop()
+        localModels?.shutdown()
     }
 
     // MARK: - Internals
@@ -189,14 +213,33 @@ final class PetExpressionController: ObservableObject {
     private func start() {
         detector = PetTransitionDetector()
         timeline.removeAll()
+        var changes = inputs.changes
+        if let localModels {
+            changes = Publishers.Merge(changes, localModels.objectWillChange.map { _ in () })
+                .eraseToAnyPublisher()
+        }
         subscriptions = [
             inputs.snapshots
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] in self?.receive($0) },
-            inputs.changes
+            changes
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in self?.recheck() }
         ]
+    }
+
+    /// The requester for the current choice, or nil when it may not run
+    /// now. Never substitutes another engine.
+    private func currentRequester() -> PetExpressionRequester? {
+        guard isEnabled, !isShutDown else { return nil }
+        if let requesterOverride { return requesterOverride }
+        switch provider {
+        case .off: return nil
+        case .legacyOllama:
+            return { event, prompt in await OllamaExpressionClient().expression(for: event, prompt: prompt) }
+        case .appleIntelligence, .integratedQwen:
+            return localModels?.requester(for: provider)
+        }
     }
 
     private func stop() {
@@ -218,7 +261,7 @@ final class PetExpressionController: ObservableObject {
         let at = now()
         // Collector order is kept; the timeline holds categories only.
         events.forEach { timeline.record($0, at: at) }
-        guard canPresent(at: at),
+        guard canPresent(at: at), currentRequester() != nil,
               let prompt = PetExpressionPrompt.make(
                   event: event, status: detector.status,
                   sequence: timeline.sequence(now: at), recent: timeline.buckets(now: at)
@@ -247,11 +290,14 @@ final class PetExpressionController: ObservableObject {
             }
             return
         }
+        guard let requester = currentRequester() else {
+            pending = nil
+            return
+        }
         pending = nil
         lastStartAt = at
         requestsStarted += 1
         let current = generation
-        let requester = self.requester
         inFlight = Task { [weak self] in
             let result = await requester(candidate.event, candidate.prompt)
             self?.finish(result, candidate: candidate, generation: current)
@@ -284,7 +330,7 @@ final class PetExpressionController: ObservableObject {
     /// Something changed: drop everything that is no longer presentable.
     private func recheck() {
         guard isEnabled, !isShutDown else { return }
-        if !canPresent(at: now()) { invalidate() }
+        if !canPresent(at: now()) || currentRequester() == nil { invalidate() }
     }
 
     /// Cancels the request (its task still runs to completion before a new

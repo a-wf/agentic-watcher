@@ -61,8 +61,15 @@ final class MultiPetZipC1Tests: XCTestCase {
         let pets = controller(store: store)
         defer { pets.shutdown() }
         try await waitUntil { pets.libraryLoaded }
+        XCTAssertFalse(pets.popoverVisible)
         pets.checkLocalZipFiles(urls)
         XCTAssertEqual(pets.phase, .reviewLocalBatch(urls))
+        XCTAssertFalse(pets.popoverVisible, "ZIP selection must not open the panel")
+        pets.setPopoverVisible(true)
+        XCTAssertTrue(pets.popoverVisible)
+        pets.setPopoverVisible(false)
+        XCTAssertFalse(pets.popoverVisible)
+        XCTAssertEqual(pets.phase, .reviewLocalBatch(urls), "Closing the panel must preserve batch review")
         XCTAssertFalse(pets.acknowledgesUnknownLicense)
         XCTAssertTrue(pets.needsAttention)
         pets.confirmLocalBatch()
@@ -270,8 +277,17 @@ final class MultiPetZipC1Tests: XCTestCase {
         let pets = controller(store: store)
         defer { pets.shutdown() }
         try await waitUntil { pets.libraryLoaded }
+        XCTAssertFalse(pets.popoverVisible)
         pets.checkLocalZipFiles([file])
         try await waitUntil { if case .reviewLocal = pets.phase { return true }; return false }
+        XCTAssertFalse(pets.popoverVisible, "ZIP validation must not open the panel")
+        let review = pets.phase
+        pets.setPopoverVisible(true)
+        XCTAssertTrue(pets.popoverVisible)
+        pets.setPopoverVisible(false)
+        XCTAssertFalse(pets.popoverVisible)
+        XCTAssertEqual(pets.phase, review, "Closing the panel must preserve the validated single-ZIP review")
+        XCTAssertTrue(pets.needsAttention)
         XCTAssertFalse(pets.acknowledgesUnknownLicense)
         pets.confirmLocal()
         XCTAssertEqual(pets.library.pets.map(\.id), [previous.id])

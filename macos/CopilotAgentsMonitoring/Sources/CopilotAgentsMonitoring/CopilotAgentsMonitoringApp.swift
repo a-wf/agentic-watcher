@@ -36,7 +36,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let floatingPet = FloatingPetCoordinator(pets: pets, activity: .model(model))
         self.floatingPet = floatingPet
         let expressions = PetExpressionController(
-            inputs: .app(model: model, pets: pets, floatingPet: floatingPet), floatingContent: floatingPet.content
+            inputs: .app(model: model, pets: pets, floatingPet: floatingPet), floatingContent: floatingPet.content,
+            localModels: PetLocalModelCenter()
         )
         self.expressions = expressions
         statusController = StatusPopoverController(
@@ -52,7 +53,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The floating pet goes first (panel, clock, observers), so nothing
         // reacts to the pet shutdown below. Quit has already stopped the
         // collector (`AppModel.quit()`) before termination. Expression
-        // accents go first of all (cancels any local-model request).
+        // accents go first of all (cancels any model request, stops a model
+        // download and waits briefly for native model work to return).
         expressions?.shutdown()
         floatingPet?.shutdown()
         pets?.shutdown()

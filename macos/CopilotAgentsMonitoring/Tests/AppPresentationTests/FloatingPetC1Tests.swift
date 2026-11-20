@@ -34,6 +34,21 @@ final class FloatingPetC1Tests: XCTestCase {
     }
 
     @MainActor
+    private func publishLive(
+        _ kind: PetExpressionEvent, token: UInt64, after seconds: TimeInterval,
+        in harness: FloatingPetC1Harness
+    ) async throws {
+        harness.time = harness.time.addingTimeInterval(seconds)
+        harness.generatedAt = harness.time
+        harness.frame.liveEvents.append(.init(kind: kind, at: harness.time, token: token))
+        if kind == .subagentCompleted {
+            harness.frame.reactions.append(.init(kind: .subagentCompleted, at: harness.time, token: token))
+        }
+        harness.activityChanges.send(())
+        try await drain()
+    }
+
+    @MainActor
     private func pets(
         _ store: PetLibraryStore,
         transport: AnyClass = FloatingPetC1BlockedTransport.self
@@ -348,7 +363,8 @@ final class FloatingPetC1Tests: XCTestCase {
         coordinator.setEnabled(true)
         try await waitUntil { coordinator.isShowing }
         XCTAssertFalse(pets.popoverVisible)
-        XCTAssertEqual(coordinator.content.state, .running)
+        XCTAssertEqual(coordinator.content.state, .idle, "Working now rests visually without changing activity")
+        XCTAssertEqual(harness.frame.summary(now: harness.time).count(.working), 1)
         XCTAssertEqual(harness.presentationDates.last, FloatingPetC1Harness.epoch)
         harness.time = harness.time.addingTimeInterval(121)
         harness.tick()
@@ -359,7 +375,12 @@ final class FloatingPetC1Tests: XCTestCase {
             ingestionPaused: false
         )
         harness.activityChanges.send(())
-        try await waitUntil { coordinator.content.state == .waving }
+        try await drain()
+        XCTAssertEqual(coordinator.content.state, .idle, "A factual opening alone is not a live wave")
+        XCTAssertEqual(PetActivityResolver.resolve(
+            frame: harness.frame, generatedAt: harness.generatedAt,
+            pollIntervalSeconds: harness.pollInterval, now: harness.time
+        ).state, .waving)
         harness.pollInterval = 1000 // Keep snapshot fresh while testing the 600-second expiry.
         harness.time = harness.time.addingTimeInterval(600)
         harness.tick()
@@ -1025,7 +1046,7 @@ final class FloatingPetC1Tests: XCTestCase {
         XCTAssertNil(coordinator.roam.locomotion)
         XCTAssertEqual(coordinator.content.state, .idle)
         XCTAssertFalse(coordinator.isRoaming)
-        XCTAssertEqual(harness.reduceMotionSubscriptions, 0)
+        XCTAssertEqual(harness.reduceMotionSubscriptions, 1, "Shown cues still observe Reduce Motion with roaming off")
         XCTAssertTrue(harness.activeMotionTicks.isEmpty)
     }
 
@@ -1087,7 +1108,7 @@ final class FloatingPetC1Tests: XCTestCase {
             harness.activityChanges.send(())
             try await waitUntil { !coordinator.isRoaming }
             XCTAssertNil(coordinator.roam.locomotion)
-            XCTAssertEqual(coordinator.content.state, status)
+            XCTAssertEqual(coordinator.content.state, PetVisualRhythm.restState(for: status))
             harness.time = harness.time.addingTimeInterval(1000)
             harness.deliverOldMotionTicks()
             XCTAssertEqual(coordinator.surfaceFrame, pausedFrame)
@@ -1353,6 +1374,276 @@ final class FloatingPetC1Tests: XCTestCase {
         XCTAssertEqual(harness.screenReads, screenReads)
         XCTAssertEqual(harness.pointerReads, pointerReads)
         XCTAssertEqual(harness.presentationDates.count, presentations)
+    }
+
+    // Standard rhythm integration: real controller/coordinator predicates,
+    // fake surface and committed snapshots. No expression controller is created.
+    @MainActor
+    func testRhythmWorkingRestsAndLiveWorkExpiresBeforePollingWithoutEnablingRoaming() async throws {
+        let pets = try await pets(library())
+        let harness = FloatingPetC1Harness()
+        let coordinator = harness.coordinator(pets)
+        defer { coordinator.shutdown(); pets.shutdown() }
+        coordinator.setEnabled(true)
+        try await waitUntil { coordinator.isShowing }
+        coordinator.setRoams(true)
+        XCTAssertEqual(coordinator.content.state, .idle)
+        XCTAssertNil(coordinator.content.acknowledgment)
+        XCTAssertFalse(coordinator.isRoaming, "Calm appearance must not turn factual Working into roam eligibility")
+        try await publishLive(.workStarted, token: 1, after: 1, in: harness)
+        let cue = try XCTUnwrap(coordinator.content.acknowledgment)
+        XCTAssertEqual(cue.row, .running)
+        XCTAssertEqual(cue.startedAt, harness.time)
+        XCTAssertEqual(cue.frameIndex(at: harness.time), 0)
+        XCTAssertEqual(coordinator.content.state, .idle, "The live row is a bounded overlay, not factual state")
+        XCTAssertFalse(coordinator.isRoaming)
+        let frame = coordinator.surfaceFrame
+        harness.time = harness.time.addingTimeInterval(0.821)
+        XCTAssertNil(cue.state(at: harness.time), "Pure expiry must not wait for the five-second ticker")
+        XCTAssertEqual(coordinator.content.acknowledgment, cue, "No activity tick has occurred")
+        harness.deliverOldMotionTicks()
+        XCTAssertEqual(coordinator.surfaceFrame, frame)
+        XCTAssertFalse(coordinator.isRoaming)
+        harness.tick()
+        XCTAssertNil(coordinator.content.acknowledgment)
+        XCTAssertEqual(coordinator.content.state, .idle)
+        XCTAssertEqual(harness.frame.summary(now: harness.time).count(.working), 1)
+        XCTAssertEqual(harness.tickerIntervals, [5], "No extra cue timer")
+        XCTAssertTrue(harness.motionIntervals.isEmpty, "Ongoing work cannot start a movement timer")
+    }
+
+    @MainActor
+    func testRhythmFirstAndReopenedDesktopBaselineHiddenEventsRatherThanReplay() async throws {
+        let pets = try await pets(library())
+        let harness = FloatingPetC1Harness()
+        harness.frame.liveEvents = [.init(kind: .workStarted, at: harness.time, token: 1)]
+        let coordinator = harness.coordinator(pets)
+        defer { coordinator.shutdown(); pets.shutdown() }
+        coordinator.setEnabled(true)
+        try await waitUntil { coordinator.isShowing }
+        try await drain()
+        XCTAssertNil(coordinator.content.acknowledgment, "Initial eligible live data is still a baseline")
+        try await publishLive(.workAdded, token: 2, after: 1, in: harness)
+        XCTAssertEqual(coordinator.content.acknowledgment?.row, .running)
+        coordinator.setEnabled(false)
+        assertHidden(coordinator, harness)
+        XCTAssertNil(coordinator.content.acknowledgment, "Closing cancels the in-progress cycle")
+        try await publishLive(.sessionOpened, token: 3, after: 20, in: harness)
+        XCTAssertNil(coordinator.content.acknowledgment)
+        coordinator.setEnabled(true)
+        try await waitUntil { coordinator.isShowing }
+        try await drain()
+        XCTAssertNil(coordinator.content.acknowledgment, "An event arriving while absent is not replayed")
+        harness.activityChanges.send(())
+        harness.tick()
+        try await drain()
+        XCTAssertNil(coordinator.content.acknowledgment, "Duplicate callbacks do not make an acknowledgment")
+        try await publishLive(.sessionOpened, token: 4, after: 1, in: harness)
+        XCTAssertEqual(coordinator.content.acknowledgment?.row, .waving)
+        XCTAssertEqual(harness.surfaces.count, 2)
+        XCTAssertEqual(harness.surfaces.first?.closeCount, 1)
+        XCTAssertEqual(harness.activeTicks.count, 1)
+    }
+
+    @MainActor
+    func testRhythmCompletionOptInCancelsOnDisableAndNeverChangesWorkingOrQueuesLowerPriority() async throws {
+        let pets = try await pets(library())
+        let harness = FloatingPetC1Harness()
+        let coordinator = harness.coordinator(pets)
+        defer { coordinator.shutdown(); pets.shutdown() }
+        coordinator.setEnabled(true)
+        try await waitUntil { coordinator.isShowing }
+        try await publishLive(.subagentCompleted, token: 1, after: 1, in: harness)
+        XCTAssertNil(coordinator.content.acknowledgment)
+        harness.completionReactions = true
+        harness.activityChanges.send(())
+        try await drain()
+        XCTAssertNil(coordinator.content.acknowledgment, "Enabling must not replay the consumed completion")
+        try await publishLive(.subagentCompleted, token: 2, after: 1, in: harness)
+        XCTAssertEqual(coordinator.content.acknowledgment?.row, .jumping)
+        XCTAssertEqual(coordinator.content.acknowledgment?.duration, 0.840)
+        let factual = PetActivityResolver.resolve(
+            frame: harness.frame, generatedAt: harness.generatedAt,
+            pollIntervalSeconds: 5, now: harness.time, acknowledgesCompletions: true
+        )
+        XCTAssertEqual(factual.state, .running)
+        XCTAssertEqual(factual.headline, "Working")
+        XCTAssertTrue(factual.detail.contains("work continues"))
+        XCTAssertEqual(harness.frame.summary(now: harness.time).count(.working), 1)
+        XCTAssertEqual(harness.frame.summary(now: harness.time).count(.idle), 0)
+        try await publishLive(.workAdded, token: 3, after: 0.1, in: harness)
+        XCTAssertEqual(coordinator.content.acknowledgment?.row, .jumping, "No queue, replacement or extension")
+        harness.completionReactions = false
+        harness.activityChanges.send(())
+        try await drain()
+        XCTAssertNil(coordinator.content.acknowledgment)
+        harness.completionReactions = true
+        harness.time = harness.time.addingTimeInterval(16)
+        harness.tick()
+        XCTAssertNil(coordinator.content.acknowledgment, "Neither the completion nor work cue can replay")
+        try await publishLive(.subagentCompleted, token: 4, after: 1, in: harness)
+        XCTAssertEqual(coordinator.content.acknowledgment?.row, .jumping)
+        XCTAssertEqual(coordinator.content.state, .idle)
+    }
+
+    @MainActor
+    func testRhythmReduceMotionOcclusionAndBackfillCancelAndDiscardWithRoamingOff() async throws {
+        let pets = try await pets(library())
+        let harness = FloatingPetC1Harness()
+        let coordinator = harness.coordinator(pets)
+        defer { coordinator.shutdown(); pets.shutdown() }
+        coordinator.setEnabled(true)
+        try await waitUntil { coordinator.isShowing }
+        XCTAssertFalse(coordinator.roams)
+        XCTAssertEqual(harness.reduceMotionSubscriptions, 1)
+        var token: UInt64 = 0
+        for reason in ["reduceMotion", "occlusion", "backfill"] {
+            token += 1
+            try await publishLive(.workStarted, token: token, after: 16, in: harness)
+            XCTAssertNotNil(coordinator.content.acknowledgment, reason)
+            switch reason {
+            case "reduceMotion":
+                harness.reducesMotion = true
+                harness.reduceMotionChanges.send(())
+            case "occlusion": coordinator.content.isOccluded = true
+            default:
+                harness.backfillInProgress = true
+                harness.activityChanges.send(())
+            }
+            try await drain()
+            XCTAssertNil(coordinator.content.acknowledgment, "Current cycle cancels for \(reason)")
+            token += 1
+            try await publishLive(.workAdded, token: token, after: 1, in: harness)
+            XCTAssertNil(coordinator.content.acknowledgment, reason)
+            harness.reducesMotion = false
+            coordinator.content.isOccluded = false
+            harness.backfillInProgress = false
+            harness.reduceMotionChanges.send(())
+            harness.activityChanges.send(())
+            try await drain()
+            harness.time = harness.time.addingTimeInterval(16)
+            harness.tick()
+            XCTAssertNil(coordinator.content.acknowledgment, "Recovery/cooldown cannot replay \(reason)")
+        }
+        XCTAssertEqual(coordinator.content.state, .idle)
+        XCTAssertEqual(harness.tickerIntervals, [5])
+        XCTAssertTrue(harness.motionIntervals.isEmpty)
+    }
+
+    @MainActor
+    func testRhythmHoverAndDragCancelAndConsumeEventsWithoutReplayOnRelease() async throws {
+        let pets = try await pets(library(sparse: true))
+        let harness = FloatingPetC1Harness()
+        let coordinator = harness.coordinator(pets)
+        defer { coordinator.shutdown(); pets.shutdown() }
+        coordinator.setEnabled(true)
+        try await waitUntil { coordinator.isShowing }
+        coordinator.setClickThrough(false)
+        try await publishLive(.workStarted, token: 1, after: 1, in: harness)
+        XCTAssertNotNil(coordinator.content.acknowledgment)
+        let frame = try XCTUnwrap(coordinator.surfaceFrame)
+        harness.pointer = CGPoint(x: frame.midX, y: frame.midY)
+        harness.tickMotion(interval: FloatingPetClock.probeFarInterval)
+        XCTAssertTrue(coordinator.capturesPointer)
+        XCTAssertNil(coordinator.content.acknowledgment, "Hover cancels an active cue")
+        try await publishLive(.workAdded, token: 2, after: 1, in: harness)
+        XCTAssertNil(coordinator.content.acknowledgment, "Hover consumes live tokens")
+        harness.buttonDown = true
+        XCTAssertTrue(coordinator.floatingPetDragBegan(at: harness.pointer))
+        XCTAssertTrue(coordinator.isDragging)
+        try await publishLive(.workStarted, token: 3, after: 1, in: harness)
+        XCTAssertNil(coordinator.content.acknowledgment, "Dragging consumes live tokens")
+        harness.buttonDown = false
+        coordinator.floatingPetDragEnded(at: harness.pointer)
+        harness.pointer = CGPoint(x: frame.maxX + 200, y: frame.midY)
+        harness.tickMotion(interval: FloatingPetClock.probeNearInterval)
+        XCTAssertFalse(coordinator.isDragging)
+        XCTAssertFalse(coordinator.capturesPointer)
+        harness.time = harness.time.addingTimeInterval(16)
+        harness.tick()
+        XCTAssertNil(coordinator.content.acknowledgment, "Release/hover exit cannot replay")
+        try await publishLive(.workAdded, token: 4, after: 1, in: harness)
+        XCTAssertNotNil(coordinator.content.acknowledgment)
+        // Direct headless drag delivery also cancels without requiring a prior hover.
+        harness.buttonDown = true
+        XCTAssertTrue(coordinator.floatingPetDragBegan(at: CGPoint(x: frame.midX, y: frame.midY)))
+        XCTAssertNil(coordinator.content.acknowledgment)
+    }
+
+    @MainActor
+    func testRhythmBusyImportDiscardsCuesUntilSyntheticWorkerUnwinds() async throws {
+        let pets = try await pets(library(), transport: FloatingPetC1HeldTransport.self)
+        let harness = FloatingPetC1Harness()
+        let coordinator = harness.coordinator(pets)
+        defer {
+            FloatingPetC1HeldTransport.fail()
+            coordinator.shutdown()
+            pets.shutdown()
+        }
+        coordinator.setEnabled(true)
+        try await waitUntil { coordinator.isShowing }
+        try await publishLive(.workStarted, token: 1, after: 1, in: harness)
+        XCTAssertNotNil(coordinator.content.acknowledgment)
+        // Existing in-process URLProtocol sentinel; no transport reaches a provider.
+        pets.urlText = "https://petdex.dev/pets/synthetic-pet"
+        pets.lookUp()
+        XCTAssertTrue(pets.isBusy)
+        try await waitUntil { FloatingPetC1HeldTransport.isHolding }
+        try await drain()
+        XCTAssertNil(coordinator.content.acknowledgment, "Busy cancels the active cycle")
+        try await publishLive(.workAdded, token: 2, after: 1, in: harness)
+        XCTAssertNil(coordinator.content.acknowledgment)
+        FloatingPetC1HeldTransport.fail()
+        try await waitUntil { !pets.isBusy }
+        try await drain()
+        harness.time = harness.time.addingTimeInterval(16)
+        harness.tick()
+        XCTAssertNil(coordinator.content.acknowledgment, "Worker recovery must not replay blocked tokens")
+        try await publishLive(.workStarted, token: 3, after: 1, in: harness)
+        XCTAssertEqual(coordinator.content.acknowledgment?.row, .running)
+    }
+
+    @MainActor
+    func testRhythmPointerMaskUsesRestAndEffectiveCueRowAndExpiresWithoutActivityPoll() async throws {
+        let store = PetLibraryStore(location: .inMemory)
+        _ = try await store.setShowsPet(false)
+        _ = try await store.publish(
+            FloatingPetC1Fixture.package(rhythmRows: true), source: .localArchive,
+            usageConfirmedAt: FloatingPetC1Harness.epoch, select: true
+        )
+        let pets = try await pets(store)
+        let harness = FloatingPetC1Harness()
+        let coordinator = harness.coordinator(pets)
+        defer { coordinator.shutdown(); pets.shutdown() }
+        coordinator.setEnabled(true)
+        try await waitUntil { coordinator.isShowing }
+        coordinator.setClickThrough(false)
+        let frame = try XCTUnwrap(coordinator.surfaceFrame)
+        // Disjoint opaque blocks: Running at atlas x=16...47, Idle at x=80...111.
+        let runningOnly = CGPoint(x: frame.minX + 16, y: frame.midY)
+        let idleOnly = CGPoint(x: frame.minX + 48, y: frame.midY)
+        harness.pointer = runningOnly
+        harness.tickMotion(interval: FloatingPetClock.probeFarInterval)
+        XCTAssertFalse(coordinator.capturesPointer, "Factual Working must use the calm Idle mask")
+        try await publishLive(.workStarted, token: 1, after: 1, in: harness)
+        XCTAssertEqual(coordinator.content.acknowledgment?.row, .running)
+        harness.tickMotion(interval: FloatingPetClock.probeNearInterval)
+        XCTAssertTrue(coordinator.capturesPointer, "A live cue uses its own effective row")
+        XCTAssertNil(coordinator.content.acknowledgment, "The resulting hover suppresses the cue")
+        harness.tickMotion(interval: FloatingPetClock.probeNearInterval)
+        XCTAssertFalse(coordinator.capturesPointer, "Returning to rest drops the cue-only hit region")
+        harness.time = harness.time.addingTimeInterval(16)
+        harness.tick()
+        try await publishLive(.workAdded, token: 2, after: 1, in: harness)
+        let cue = try XCTUnwrap(coordinator.content.acknowledgment)
+        harness.time = harness.time.addingTimeInterval(0.821)
+        harness.tickMotion(interval: FloatingPetClock.probeNearInterval)
+        XCTAssertFalse(coordinator.capturesPointer, "Expired cue mask reverts before the five-second activity tick")
+        XCTAssertEqual(coordinator.content.acknowledgment, cue, "No activity poll has retired the stored cue yet")
+        harness.pointer = idleOnly
+        harness.tickMotion(interval: FloatingPetClock.probeNearInterval)
+        XCTAssertTrue(coordinator.capturesPointer, "Rest keeps its own opaque region")
+        XCTAssertNil(coordinator.content.acknowledgment)
     }
 
     // AppModel.init starts the real collector and has no headless initializer,
@@ -1737,6 +2028,8 @@ private final class FloatingPetC1Harness {
     var pointer = CGPoint(x: 100, y: 100)
     var buttonDown = false
     var reducesMotion = false
+    var backfillInProgress = false
+    var completionReactions = false
     var statusOverride: PetAnimationState?
     var time = epoch
     var generatedAt: Date? = epoch
@@ -1784,10 +2077,17 @@ private final class FloatingPetC1Harness {
                         return PetActivityPresentation(state: statusOverride, headline: "Synthetic", detail: "Injected state")
                     }
                     return PetActivityResolver.resolve(
-                        frame: frame, generatedAt: generatedAt, pollIntervalSeconds: pollInterval, now: date
+                        frame: frame, generatedAt: generatedAt, pollIntervalSeconds: pollInterval, now: date,
+                        acknowledgesCompletions: completionReactions
                     )
                 },
-                changes: changes
+                changes: changes,
+                rhythmSnapshot: { [unowned self] in
+                    generatedAt.map {
+                        PetExpressionSnapshot(frame: frame, generatedAt: $0, backfillInProgress: backfillInProgress)
+                    }
+                },
+                completionReactions: { [unowned self] in completionReactions }
             ),
             defaults: defaults,
             screens: FloatingPetScreens(
@@ -1859,17 +2159,19 @@ private enum FloatingPetC1Fixture {
     }
 
     static func package(
-        name: String = "Synthetic floating pet", damaged: Bool = false, sparse: Bool = false
+        name: String = "Synthetic floating pet", damaged: Bool = false, sparse: Bool = false,
+        rhythmRows: Bool = false
     ) throws -> ValidatedPetPackage {
         let png: Data
         if damaged {
             png = Data([1])
-        } else if sparse {
+        } else if sparse || rhythmRows {
             var pixels: [(row: Int, frame: Int, x: Int, y: Int, alpha: UInt8)] = []
             for row in 0..<PetAtlasVersion.v1.rows {
                 for frame in 0..<PetAtlas.columns {
                     for y in 96..<128 {
-                        for x in 80..<112 { pixels.append((row, frame, x, y, 255)) }
+                        let xs = rhythmRows && row == PetAnimationState.running.row ? 16..<48 : 80..<112
+                        for x in xs { pixels.append((row, frame, x, y, 255)) }
                     }
                 }
             }

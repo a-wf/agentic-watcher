@@ -7,6 +7,7 @@ app="$package_dir/build/$app_name"
 destination=""
 install=true
 release_version=""
+llama_runtime=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -21,6 +22,22 @@ while [[ $# -gt 0 ]]; do
         --no-install)
             install=false
             shift
+            ;;
+        --llama-runtime)
+            # Optional: embed the pinned llama.cpp runtime archive (fetched
+            # explicitly by scripts/fetch-llama-runtime.sh) for the integrated
+            # pet-expression engine. Without it, that engine shows as
+            # unavailable; the rest of the app is unchanged.
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "Error: --llama-runtime requires the pinned archive path." >&2
+                exit 1
+            fi
+            if [[ ! -f "$2" ]]; then
+                echo "Error: runtime archive not found: $2" >&2
+                exit 1
+            fi
+            llama_runtime="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
+            shift 2
             ;;
         --release-version)
             if [[ $# -lt 2 || -z "$2" ]]; then
@@ -41,7 +58,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         *)
-            echo "Usage: $0 [--dest DIR] [--no-install] [--release-version 0.1.0[-PRERELEASE]]" >&2
+            echo "Usage: $0 [--dest DIR] [--no-install] [--release-version 0.1.0[-PRERELEASE]] [--llama-runtime ARCHIVE.zip]" >&2
             exit 1
             ;;
     esac
@@ -95,6 +112,11 @@ fi
 /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 13.0" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "$app/Contents/Info.plist"
+if [[ -n "$llama_runtime" ]]; then
+    # Verified (pinned hash before extraction, slice, minimum, install name,
+    # dependencies) and signed as a nested framework before the app is signed.
+    /bin/bash "$package_dir/scripts/embed-llama-runtime.sh" "$llama_runtime" "$app"
+fi
 codesign --force --sign - "$app"
 
 if "$install"; then

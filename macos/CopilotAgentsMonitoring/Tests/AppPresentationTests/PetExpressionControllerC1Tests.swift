@@ -9,22 +9,24 @@ import XCTest
 // No AppModel, GUI, collector service, actual logs or model/network service.
 final class PetExpressionControllerC1Tests: XCTestCase {
     @MainActor
-    func testDisabledDefaultStrictPreferenceAndOnlyBooleanChoiceIsPersisted() async {
+    func testDisabledDefaultStrictPreferenceAndOnlyExplicitProviderChoiceIsPersisted() async {
         let h = ExpressionControllerHarness(enabled: false)
         XCTAssertFalse(h.controller.isEnabled)
         XCTAssertNil(h.defaults.object(forKey: PresentationPreferences.petExpressionsKey))
         h.publish([.workStarted])
         await drainExpressionTasks()
         XCTAssertEqual(h.controller.requestsStarted, 0)
-        h.controller.setEnabled(true)
-        XCTAssertEqual(h.defaults.object(forKey: PresentationPreferences.petExpressionsKey) as? Bool, true)
+        h.controller.setProvider(.appleIntelligence)
+        XCTAssertEqual(h.controller.provider, .appleIntelligence)
+        XCTAssertEqual(h.defaults.string(forKey: PresentationPreferences.petExpressionProviderKey), "apple-intelligence")
+        XCTAssertEqual(h.defaults.object(forKey: PresentationPreferences.petExpressionsKey) as? Bool, false)
         h.publish()
         await drainExpressionTasks()
         XCTAssertEqual(h.controller.requestsStarted, 0, "Enabling takes a fresh baseline")
-        h.controller.setEnabled(false)
+        h.controller.setProvider(.off)
         XCTAssertEqual(h.defaults.object(forKey: PresentationPreferences.petExpressionsKey) as? Bool, false)
         XCTAssertEqual(Set(h.defaults.persistentDomain(forName: h.suiteName)?.keys.map { $0 } ?? []),
-                       [PresentationPreferences.petExpressionsKey])
+                       [PresentationPreferences.petExpressionsKey, PresentationPreferences.petExpressionProviderKey])
         await h.finish()
         // Real defaults accept property-list values only. Absence is checked
         // above; attempting to persist NSNull is an invalid Foundation fixture.
@@ -114,12 +116,12 @@ final class PetExpressionControllerC1Tests: XCTestCase {
         h.publish([.workStarted])
         await drainExpressionTasks()
         XCTAssertTrue(h.controller.hasRequestInFlight)
-        h.controller.setEnabled(false)
+        h.controller.setProvider(.off)
         await drainExpressionTasks()
         XCTAssertTrue(h.controller.hasRequestInFlight, "Cancel is not completion of an uncooperative requester")
         XCTAssertEqual(h.controller.timeline.count, 0)
         h.advance(10)
-        h.controller.setEnabled(true)
+        h.controller.setProvider(.appleIntelligence)
         h.publish()
         await drainExpressionTasks()
         h.advance(1)
@@ -283,12 +285,12 @@ final class PetExpressionControllerC1Tests: XCTestCase {
                     XCTAssertEqual(h.requests.cancelledAtReturn, [true])
                 }
                 h.restore()
-                if gate == 3 { h.controller.setEnabled(true) }
+                if gate == 3 { h.controller.setProvider(.appleIntelligence) }
                 if gate == 4 {
                     h.controller.shutdown()
-                    h.controller.setEnabled(true)
+                    h.controller.setProvider(.appleIntelligence)
                     XCTAssertTrue(h.controller.isShutDown)
-                    XCTAssertTrue(PresentationPreferences.loadPetExpressions(defaults: h.defaults),
+                    XCTAssertEqual(PresentationPreferences.loadPetExpressionProvider(defaults: h.defaults), .legacyOllama,
                                   "Shutdown preserves the saved choice")
                 }
                 h.advance(11)
@@ -335,6 +337,101 @@ final class PetExpressionControllerC1Tests: XCTestCase {
             await h.finish()
         }
     }
+
+    @MainActor
+    func testProviderSwitchCancelsAndJoinsOldRequestDropsPendingAndNeverReplays() async {
+        let h = ExpressionControllerHarness()
+        XCTAssertEqual(h.controller.provider, .legacyOllama)
+        h.publish()
+        await drainExpressionTasks()
+        h.advance(1)
+        h.publish([.workStarted])
+        await drainExpressionTasks()
+        h.advance(1)
+        h.publish([.sessionOpened]) // Pending work belonging to the old engine.
+        await drainExpressionTasks()
+        h.controller.setProvider(.appleIntelligence)
+        XCTAssertEqual(h.controller.timeline.count, 0)
+        h.publish([.subagentActive]) // Fresh baseline, not a request.
+        await drainExpressionTasks()
+        h.controller.setProvider(.integratedQwen)
+        h.publish()
+        await drainExpressionTasks()
+        h.advance(10)
+        h.publish([.workAdded])
+        await drainExpressionTasks()
+        XCTAssertTrue(h.controller.hasRequestInFlight)
+        XCTAssertEqual(h.requests.calls.map(\.event), [.workStarted])
+        h.requests.reply(0, .focus)
+        await drainExpressionTasks()
+        XCTAssertNil(h.controller.overlay, "A cancelled engine's valid result is discarded")
+        XCTAssertEqual(h.requests.cancelledAtReturn, [true])
+        XCTAssertEqual(h.requests.calls.map(\.event), [.workStarted, .workAdded])
+        XCTAssertEqual(h.requests.maximumActive, 1, "Switching must join, not merely cancel")
+        h.requests.reply(1, nil)
+        await drainExpressionTasks()
+        h.advance(20)
+        h.publish()
+        h.delays.wakeAll()
+        await drainExpressionTasks()
+        XCTAssertEqual(h.controller.requestsStarted, 2, "A failed selected provider never retries or falls back")
+        XCTAssertEqual(h.controller.timeline.sequence(now: h.clock), [.workAdded])
+        await h.finish()
+    }
+
+    @MainActor
+    func testSameProviderAndForbiddenLegacyChoiceAreNoOpsAndShutdownIsFinal() async {
+        let h = ExpressionControllerHarness()
+        h.controller.setProvider(.integratedQwen)
+        h.publish()
+        await drainExpressionTasks()
+        h.advance(1)
+        h.publish([.workStarted])
+        await drainExpressionTasks()
+        let saved = h.defaults.persistentDomain(forName: h.suiteName)! as NSDictionary
+        h.controller.setProvider(.integratedQwen)
+        h.controller.setProvider(.legacyOllama)
+        XCTAssertEqual(h.controller.provider, .integratedQwen)
+        XCTAssertEqual(h.defaults.persistentDomain(forName: h.suiteName)! as NSDictionary, saved)
+        XCTAssertEqual(h.controller.timeline.count, 1)
+        h.requests.reply(0, .focus)
+        await drainExpressionTasks()
+        XCTAssertEqual(h.controller.overlay?.expression, .focus, "No-op choices must not cancel")
+        h.controller.shutdown()
+        h.controller.shutdown()
+        h.controller.setProvider(.off)
+        h.advance(20)
+        h.publish([.workAdded])
+        h.delays.wakeAll()
+        await drainExpressionTasks()
+        XCTAssertEqual(h.controller.provider, .integratedQwen)
+        XCTAssertEqual(h.defaults.persistentDomain(forName: h.suiteName)! as NSDictionary, saved)
+        XCTAssertEqual(h.controller.requestsStarted, 1)
+        XCTAssertNil(h.controller.overlay)
+        await h.finish()
+    }
+
+    @MainActor
+    func testUnavailableSelectedProvidersCannotStartOrFallbackWithoutEngineCenter() async {
+        for provider in [PetExpressionProvider.appleIntelligence, .integratedQwen] {
+            let h = ExpressionControllerHarness(enabled: false, injectRequester: false)
+            h.controller.setProvider(provider)
+            h.publish()
+            await drainExpressionTasks()
+            h.advance(1)
+            h.publish([.workStarted])
+            await drainExpressionTasks()
+            h.change()
+            h.advance(20)
+            h.publish()
+            await drainExpressionTasks()
+            XCTAssertEqual(h.controller.provider, provider)
+            XCTAssertEqual(h.controller.requestsStarted, 0)
+            XCTAssertFalse(h.controller.hasRequestInFlight)
+            XCTAssertNil(h.controller.overlay)
+            await h.finish()
+        }
+    }
 }
 
 @MainActor
@@ -359,7 +456,7 @@ private final class ExpressionControllerHarness {
     private var events: [PetLiveEvent] = []
     private(set) var snapshots: [PetExpressionSnapshot] = []
 
-    init(enabled: Bool = true, requester external: PetExpressionRequester? = nil) {
+    init(enabled: Bool = true, requester external: PetExpressionRequester? = nil, injectRequester: Bool = true) {
         defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         if enabled { PresentationPreferences.savePetExpressions(true, defaults: defaults) }
@@ -375,7 +472,7 @@ private final class ExpressionControllerHarness {
                 changes: changes.eraseToAnyPublisher()
             ),
             floatingContent: content,
-            requester: external ?? { event, prompt in await requests.request(event, prompt) },
+            requester: injectRequester ? (external ?? { event, prompt in await requests.request(event, prompt) }) : nil,
             sleeper: { seconds in await delays.sleep(seconds) },
             defaults: defaults, now: { [weak self] in self?.clock ?? .distantPast }
         )
@@ -404,7 +501,7 @@ private final class ExpressionControllerHarness {
         case 0: visible = false
         case 1: dragging = true
         case 2: allowsAccent = false
-        case 3: controller.setEnabled(false)
+        case 3: controller.setProvider(.off)
         default: controller.shutdown()
         }
         change()

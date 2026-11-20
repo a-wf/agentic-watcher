@@ -1,0 +1,25 @@
+# Pinned llama.cpp prebuilt Apple framework for the optional integrated pet
+# expression engine (developer builds only; never fetched by the app).
+#
+# Parsed strictly by scripts/llama-runtime-pin.sh (KEY=VALUE, never sourced
+# or evaluated). Keep in sync with LlamaRuntimePin in
+# Sources/CAMCore/Pets/LocalModels/PetLocalModelPins.swift.
+#
+# Archive: the upstream release asset built by build-xcframework.sh at the
+# tag (macOS slice: universal arm64/x86_64 dynamic framework, minimum macOS
+# 13.3, install name @rpath/llama.framework/Versions/Current/llama). Only the
+# arm64 slice is embedded. License: MIT (see THIRD_PARTY_NOTICES.md).
+# LLAMA_RUNTIME_HEADER_SHA256 is upstream include/llama.h at the tag, from
+# which Sources/CLlamaBridge/llama_b12589_abi.h was transcribed.
+LLAMA_RUNTIME_TAG=b12589
+LLAMA_RUNTIME_URL=https://github.com/ggml-org/llama.cpp/releases/download/b12589/llama-b12589-xcframework.zip
+LLAMA_RUNTIME_ARCHIVE=llama-b12589-xcframework.zip
+LLAMA_RUNTIME_SHA256=598ce106b5cd47af88f7acb3575fea066e4c6516f798db03abcdb11af5a88526
+LLAMA_RUNTIME_BYTES=71198619
+LLAMA_RUNTIME_LICENSE=MIT
+LLAMA_RUNTIME_XCFRAMEWORK=build-apple/llama.xcframework
+LLAMA_RUNTIME_SLICE=macos-arm64_x86_64
+LLAMA_RUNTIME_MACOS_MIN=13.3
+LLAMA_RUNTIME_INSTALL_NAME=@rpath/llama.framework/Versions/Current/llama
+LLAMA_RUNTIME_BUNDLE_ID=org.ggml.llama
+LLAMA_RUNTIME_HEADER_SHA256=81de282d3c3a6e74f876c5954749efc9aabd3dd3fd3014479d5194cb4381298b

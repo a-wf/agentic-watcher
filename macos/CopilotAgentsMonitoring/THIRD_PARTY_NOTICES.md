@@ -63,3 +63,43 @@ SOFTWARE.
 ```
 
 The MIT license covers Petdex's code. It does not license individual pets' artwork: pet licenses are unknown to this app, which shows them as unknown and stores pets only privately after the user confirms local use.
+
+## llama.cpp runtime (integrated pet-expression engine)
+
+Release builds embed the arm64 slice of the prebuilt llama.cpp Apple framework from release tag `b12589` (`llama-b12589-xcframework.zip`, SHA-256 `598ce106b5cd47af88f7acb3575fea066e4c6516f798db03abcdb11af5a88526`, pinned in `ThirdParty/llama-runtime.pin`) as `Contents/Frameworks/llama.framework`, re-signed ad hoc, without its headers. It is used only by the optional integrated Qwen pet-expression engine, loaded at run time from that exact path, and never linked into the app. No llama.cpp source code or binary is stored in this repository; `Sources/CLlamaBridge/llama_b12589_abi.h` reproduces only the subset of declarations from the tag's `include/llama.h` needed to call it.
+
+Source: https://github.com/ggml-org/llama.cpp (tag `b12589`, license file: `LICENSE`)
+
+```
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+The upstream framework statically combines llama.cpp, ggml and llama.cpp's vendored components (see the tag's `vendor/` and `licenses/` folders, for example nlohmann/json under the MIT license in `licenses/LICENSE-jsonhpp`, and the public-domain/MIT-licensed stb, miniaudio and hashing sources). Those components remain under their own upstream terms.
+
+## Qwen2.5-1.5B-Instruct GGUF model (downloaded only on request)
+
+The integrated pet-expression engine can use `qwen2.5-1.5b-instruct-q4_k_m.gguf` from https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF (revision `91cad51170dc346986eccefdc2dd33a9da36ead9`, 1,117,320,736 bytes, SHA-256 `6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e`). The model weights are **not** bundled with the app or stored in this repository: the app downloads them directly from Hugging Face only after the user's explicit consent on the Pet page and keeps them privately in `~/Library/Application Support/CopilotAgentsMonitoring/LocalModels/`. Qwen2.5 is developed by the Qwen team, Alibaba Cloud, and licensed under the Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0; the model repository's `LICENSE` file). This app is not affiliated with or endorsed by the Qwen team or Hugging Face.
+
+## Apple Intelligence
+
+The optional Apple Intelligence pet-expression engine uses Apple's on-device `SystemLanguageModel` through the FoundationModels system framework (macOS 26 or later). No Apple model or framework is bundled; its use is subject to Apple's terms for the operating system.

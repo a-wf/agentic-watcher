@@ -54,8 +54,6 @@ final class PetController: ObservableObject {
     @Published private var hasActiveWorker = false
     /// The menu-bar popover is open (animation runs only then).
     @Published private(set) var popoverVisible = false
-    /// The pet popover inside the panel header.
-    @Published var showsManager = false
     @Published var urlText = ""
     /// Offline validation message for `urlText` (nothing was requested).
     @Published private(set) var urlError: String?
@@ -117,7 +115,7 @@ final class PetController: ObservableObject {
         reloadSheetIfNeeded()
     }
 
-    /// A review or error is waiting in the pet popover.
+    /// A review or error is waiting on the Pets page.
     var needsAttention: Bool {
         switch phase {
         case .reviewLocal, .reviewLocalBatch, .reviewPetdex, .failed, .batchFinished: return true
@@ -128,7 +126,6 @@ final class PetController: ObservableObject {
     func setPopoverVisible(_ visible: Bool) {
         guard popoverVisible != visible else { return }
         popoverVisible = visible
-        if !visible { showsManager = false }
     }
 
     // MARK: - Import: local ZIP
@@ -153,7 +150,6 @@ final class PetController: ObservableObject {
     /// Both single and batch paths keep the same guards and explicit review.
     func checkLocalZipFiles(_ urls: [URL]) {
         guard canStartImport, !urls.isEmpty else { return }
-        showsManager = popoverVisible
         cancelOperation()
         acknowledgesUnknownLicense = false
         guard urls.count <= Self.maxLocalSelection, urls.allSatisfy(\.isFileURL) else {

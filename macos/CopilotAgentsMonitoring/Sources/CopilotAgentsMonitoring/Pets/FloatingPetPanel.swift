@@ -143,16 +143,19 @@ final class FloatingPetInteractionView: NSView {
     override func menu(for event: NSEvent) -> NSMenu? { nil }
 }
 
-/// The shared sprite view, filling the panel (aspect-fit). It animates
-/// unless Reduce Motion is on (first frame of the row) or the panel is
-/// occluded. No SwiftUI hit testing; pointer handling is AppKit's.
+/// Shared calm rest/live cue renderer, filling the panel (aspect-fit).
+/// Reduce Motion and occlusion suppress cues. No SwiftUI hit testing;
+/// pointer handling and factual roaming eligibility remain with AppKit.
 struct FloatingPetView: View {
     @ObservedObject var content: FloatingPetContent
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { geometry in
-            PetSpriteView(sheet: content.sheet, state: content.state, animate: !reduceMotion && !content.isOccluded)
+            PetSpriteView(
+                sheet: content.sheet, state: content.state, animate: !reduceMotion && !content.isOccluded,
+                acknowledgment: content.isDragging ? nil : content.acknowledgment
+            )
                 .frame(width: geometry.size.width, height: geometry.size.height)
                 // Optional local-model accent; never during a drag.
                 .modifier(PetExpressionAccent(

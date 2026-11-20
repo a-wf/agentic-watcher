@@ -41,11 +41,12 @@ final class PetControllerTests: XCTestCase {
         XCTAssertNotNil(pets.urlError)
         XCTAssertEqual(pets.phase, .enteringURL)
         XCTAssertTrue(PetControllerHTTPStub.requests.isEmpty)
+        XCTAssertFalse(pets.popoverVisible)
         pets.setPopoverVisible(true)
-        pets.showsManager = true
+        XCTAssertTrue(pets.popoverVisible)
         pets.setPopoverVisible(false)
         XCTAssertFalse(pets.popoverVisible)
-        XCTAssertFalse(pets.showsManager)
+        XCTAssertEqual(pets.phase, .enteringURL)
         pets.dismissImport()
         XCTAssertEqual(pets.phase, .idle)
     }

@@ -20,6 +20,35 @@ struct ReadFailureIdentity: Codable, Hashable {
     }
 }
 
+/// The pet-expression engine choice (Pet page). Foundation-only so the
+/// preference harnesses can compile it without CAMCore.
+///
+/// New installs are `.off`. No choice ever falls back to another engine or
+/// to any network service; an unavailable engine simply adds nothing.
+enum PetExpressionProvider: String, CaseIterable, Equatable, Sendable {
+    case off
+    /// Apple's on-device `SystemLanguageModel` (macOS 26+, when available).
+    case appleIntelligence = "apple-intelligence"
+    /// The pinned Qwen GGUF run by the privately bundled llama.cpp runtime,
+    /// after explicit download consent and explicit activation.
+    case integratedQwen = "integrated-qwen"
+    /// Never stored: derived from the legacy boolean for existing enabled
+    /// users and kept only until their first explicit choice.
+    case legacyOllama = "legacy-ollama"
+
+    /// Choices the user can pick (legacy is shown only while active).
+    var isSelectable: Bool { self != .legacyOllama }
+
+    var label: String {
+        switch self {
+        case .off: return "Off"
+        case .appleIntelligence: return "Apple Intelligence (on this Mac)"
+        case .integratedQwen: return "Integrated Qwen model (on this Mac)"
+        case .legacyOllama: return "Legacy: local Ollama (previous setting)"
+        }
+    }
+}
+
 /// Presentation only; independent of numeric collector settings and history.
 /// Injectable defaults keep synthetic preference checks out of the user's suite.
 enum PresentationPreferences {
@@ -109,8 +138,12 @@ enum PresentationPreferences {
         defaults.set(value, forKey: petCompletionReactionsKey)
     }
 
-    /// Optional local-model pet accents, off by default. Only this boolean
-    /// is stored (the recent-event timeline is memory only).
+    /// Legacy optional local-model pet accents (Ollama), off by default.
+    /// Only this boolean is stored (the recent-event timeline is memory
+    /// only). Superseded by `petExpressionProviderKey`: it is read only to
+    /// keep an existing enabled user on the visibly labelled legacy Ollama
+    /// behaviour until their first explicit provider choice, and is never
+    /// migrated silently to a new provider.
     static let petExpressionsKey = "petExpressions.v1"
 
     /// Same strict rule as `loadRTKDiagnosticsEnabled`.
@@ -122,6 +155,46 @@ enum PresentationPreferences {
 
     static func savePetExpressions(_ value: Bool, defaults: UserDefaults = .standard) {
         defaults.set(value, forKey: petExpressionsKey)
+    }
+
+    /// The explicit pet-expression engine choice (raw string).
+    static let petExpressionProviderKey = "petExpressionProvider.v1"
+
+    /// Stored explicit choice if present: an unknown or wrongly typed value
+    /// loads as `.off` (fails closed, never falls back to another engine).
+    /// Without an explicit choice, a stored legacy `true` loads as
+    /// `.legacyOllama`; everything else (including new installs) is `.off`.
+    /// Loading never persists anything.
+    static func loadPetExpressionProvider(defaults: UserDefaults = .standard) -> PetExpressionProvider {
+        if defaults.object(forKey: petExpressionProviderKey) != nil {
+            guard let raw = defaults.object(forKey: petExpressionProviderKey) as? String,
+                  let provider = PetExpressionProvider(rawValue: raw), provider.isSelectable else { return .off }
+            return provider
+        }
+        return loadPetExpressions(defaults: defaults) ? .legacyOllama : .off
+    }
+
+    /// Records an explicit choice (never `.legacyOllama`). The legacy
+    /// boolean is set to `false` so an older build does not resume Ollama
+    /// after the user chose something else.
+    static func savePetExpressionProvider(_ provider: PetExpressionProvider, defaults: UserDefaults = .standard) {
+        guard provider.isSelectable else { return }
+        defaults.set(provider.rawValue, forKey: petExpressionProviderKey)
+        defaults.set(false, forKey: petExpressionsKey)
+    }
+
+    /// The user's explicit activation of the integrated Qwen engine
+    /// (consent to lazy loading on this Mac). Strict boolean, off by default.
+    static let petQwenActivationKey = "petQwenActivation.v1"
+
+    static func loadPetQwenActivation(defaults: UserDefaults = .standard) -> Bool {
+        guard let number = defaults.object(forKey: petQwenActivationKey) as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
+        return number.boolValue
+    }
+
+    static func savePetQwenActivation(_ value: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(value, forKey: petQwenActivationKey)
     }
 
     static func loadIconOnly(defaults: UserDefaults = .standard) -> Bool {

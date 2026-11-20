@@ -14,17 +14,29 @@
 // The optional pet panel adds one more manual-only exception: after explicit
 // "Look Up" / "Download & Add" presses, the fixed Petdex manifest and one approved
 // pet ZIP (exact hosts, bounded; see Sources/CAMCore/Pets/PetdexRemote.swift).
-// The optional, off-by-default pet expression accents may send one bounded,
-// category-only request to a local Ollama server on the loopback address only
-// (http://127.0.0.1:11434/api/generate; no other host, proxy, cookie, cache or
-// redirect; see Sources/CAMCore/Pets/OllamaExpressionClient.swift).
+// The optional, off-by-default pet expression accents choose one engine on the
+// Pet page: Apple Intelligence (Apple's on-device SystemLanguageModel only,
+// macOS 26+, weak-linked FoundationModels), the integrated Qwen model, or -- only
+// for existing users until their first explicit choice -- the legacy local
+// Ollama server on the loopback address only (http://127.0.0.1:11434/api/generate;
+// see Sources/CAMCore/Pets/OllamaExpressionClient.swift). The integrated engine
+// adds one more manual-only network exception: after explicit, informed consent,
+// one GET of the pinned Qwen GGUF from huggingface.co, following only the exact
+// verified CDN path (bounded, hashed, isolated session; see
+// Sources/CAMCore/Pets/LocalModels/). Its llama.cpp runtime is a pinned, verified
+// prebuilt framework that a developer build may embed (scripts/embed-llama-runtime.sh);
+// it is never linked: `CLlamaBridge` loads only the exact private framework path
+// inside the app bundle at run time, so a build without it, and macOS 13.0-13.2,
+// simply show the engine as unavailable.
 // Process execution has one
 // narrow, opt-in exception: the optional RTK diagnostics card runs a user-approved
 // `rtk gain --all --format json` once per explicit "Refresh RTK" press (no shell,
 // minimal environment, bounded; see Sources/CAMCore/Diagnostics/). No third-party code
-// dependencies: only Apple system frameworks/libraries (Foundation, Darwin, CryptoKit,
-// CoreServices/FSEvents, SQLite3, SwiftUI, AppKit; Compression and ImageIO for
-// pet ZIP/spritesheet validation).
+// dependencies at build time: only Apple system frameworks/libraries (Foundation,
+// Darwin, CryptoKit, CoreServices/FSEvents, SQLite3, SwiftUI, AppKit, Security;
+// Compression and ImageIO for pet ZIP/spritesheet validation; FoundationModels,
+// weak). The optional llama.cpp framework is a run-time-only, packaging-verified
+// artifact (ThirdParty/llama-runtime.pin); ordinary builds and tests never need it.
 //
 // Tests: `Tests/CAMCoreTests` and the headless app-presentation checks in
 // `Tests/AppPresentationTests` (synthetic fixtures only); run with `swift test`.
@@ -52,9 +64,15 @@ let package = Package(
         ),
         // AppKit status item/popover with SwiftUI content. Renders snapshots only; never parses
         // or opens source files.
+        // Tiny C bridge to the optional, privately bundled llama.cpp runtime:
+        // exact-path dlopen + a pinned ABI subset (no llama.cpp source, headers
+        // or binary in the repository; nothing is linked).
+        .target(
+            name: "CLlamaBridge"
+        ),
         .executableTarget(
             name: "CopilotAgentsMonitoring",
-            dependencies: ["CAMCore"]
+            dependencies: ["CAMCore", "CLlamaBridge"]
         ),
         .testTarget(
             name: "CAMCoreTests",
