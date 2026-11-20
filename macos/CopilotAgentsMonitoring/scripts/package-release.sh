@@ -12,8 +12,11 @@ version="${1:-0.1.0-beta.1}"
 [[ $# -le 1 ]] || fail "Usage: $0 [0.1.0[-PRERELEASE]]"
 identifier='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
 version_pattern="^0[.]1[.]0(-${identifier}([.]${identifier})*)?$"
-[[ "$version" =~ $version_pattern ]] ||
-    fail "Expected 0.1.0 with an optional SemVer prerelease (no v prefix or build metadata)."
+# Match ReleaseVersion's 128-byte cap before any build/output side effects.
+# Explicit ASCII makes the character count a byte count in every locale.
+[[ "$version" =~ $version_pattern && ${#version} -le 128 &&
+   "$version" != *[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.-]* ]] ||
+    fail "Expected 0.1.0 with an optional ASCII SemVer prerelease, at most 128 bytes (no v prefix or build metadata)."
 [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] ||
     fail "Package this beta on a native Apple Silicon Mac (not under Rosetta)."
 
@@ -28,7 +31,7 @@ archive="Agentic-Watcher-v$version-macos-arm64.zip"
     fail "Release output already exists: $release_dir. Move it aside before packaging again."
 
 # Reuse the existing native-host build/bundle/signing path; never install.
-/bin/bash "$package_dir/scripts/install-app.sh" --no-install
+/bin/bash "$package_dir/scripts/install-app.sh" --no-install --release-version "$version"
 
 plist="$app/Contents/Info.plist"
 binary="$app/Contents/MacOS/CopilotAgentsMonitoring"
@@ -45,6 +48,7 @@ expect_plist CFBundleExecutable CopilotAgentsMonitoring
 expect_plist CFBundlePackageType APPL
 expect_plist CFBundleShortVersionString 0.1.0
 expect_plist CFBundleVersion 1
+expect_plist AgenticWatcherReleaseVersion "$version"
 expect_plist LSMinimumSystemVersion 13.0
 [[ "$(lipo -archs "$binary")" == arm64 ]] || fail "Executable must contain arm64 only."
 minimum="$(otool -l "$binary" | awk '

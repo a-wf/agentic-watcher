@@ -6,6 +6,7 @@ app_name="Agentic Watcher.app"
 app="$package_dir/build/$app_name"
 destination=""
 install=true
+release_version=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -21,8 +22,26 @@ while [[ $# -gt 0 ]]; do
             install=false
             shift
             ;;
+        --release-version)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "Error: --release-version requires 0.1.0[-PRERELEASE]." >&2
+                exit 1
+            fi
+            # Same policy as package-release.sh; no change to Apple's keys.
+            identifier='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+            version_pattern="^0[.]1[.]0(-${identifier}([.]${identifier})*)?$"
+            # Explicit ASCII makes the character count equal Swift's byte cap,
+            # independent of the shell's locale.
+            if [[ ! "$2" =~ $version_pattern || ${#2} -gt 128 ||
+                  "$2" == *[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.-]* ]]; then
+                echo "Error: expected 0.1.0 with optional ASCII SemVer prerelease, at most 128 bytes (no v prefix or build metadata)." >&2
+                exit 1
+            fi
+            release_version="$2"
+            shift 2
+            ;;
         *)
-            echo "Usage: $0 [--dest DIR] [--no-install]" >&2
+            echo "Usage: $0 [--dest DIR] [--no-install] [--release-version 0.1.0[-PRERELEASE]]" >&2
             exit 1
             ;;
     esac
@@ -70,6 +89,9 @@ cp "$icon" "$app/Contents/Resources/AppIcon.icns"
 /usr/libexec/PlistBuddy -c "Add :CFBundlePackageType string APPL" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 0.1.0" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 1" "$app/Contents/Info.plist"
+if [[ -n "$release_version" ]]; then
+    /usr/libexec/PlistBuddy -c "Add :AgenticWatcherReleaseVersion string $release_version" "$app/Contents/Info.plist"
+fi
 /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 13.0" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "$app/Contents/Info.plist"

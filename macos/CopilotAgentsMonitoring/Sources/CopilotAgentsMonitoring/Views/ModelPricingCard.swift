@@ -8,7 +8,7 @@ import SwiftUI
 /// table or a downloaded models.dev catalog), when they were fetched, the
 /// catalog's model-metadata date separately, cache state, filtering coverage
 /// and unpriced calls in the shown period. The Refresh button is the only
-/// network trigger in the app; opening the tab or starting the app never
+/// pricing network trigger; opening the tab or starting the app never
 /// fetches.
 struct ModelPricingCard: View {
     @ObservedObject var model: AppModel

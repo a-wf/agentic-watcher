@@ -46,8 +46,8 @@ public enum ModelPricingCacheState: Sendable, Equatable {
     case notPersisted
 }
 
-/// Owns the active fallback-pricing snapshot and the **only** network
-/// access in the app: one HTTPS GET of `ModelsDevCatalog.endpoint`, made
+/// Owns the active fallback-pricing snapshot and its manual network
+/// access: one HTTPS GET of `ModelsDevCatalog.endpoint`, made
 /// only when the user presses Refresh (never at startup, on a timer, or when
 /// a tab opens; no retries).
 ///

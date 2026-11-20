@@ -4,11 +4,13 @@
 //
 // Swift-only, single process: the SwiftUI menu-bar app embeds the collector
 // (architecture-proposal.md option L2). No credentials, hooks, telemetry
-// export, IPC, daemon, or CLI. Networking has one narrow exception: a single
+// export, IPC, daemon, or CLI. Networking has two narrow manual exceptions: a single
 // HTTPS GET of the public models.dev price catalog, only when the user presses
 // "Refresh" on the Tokens tab's fallback-prices card (no automatic, startup or
 // background requests; no session/model IDs, prompts or usage data are sent; see
-// Sources/CAMCore/Pricing/ModelPricingService.swift). Process execution has one
+// Sources/CAMCore/Pricing/ModelPricingService.swift), and the public GitHub release
+// listing only on Settings' "Check for Updates" press (no automatic requests or
+// asset downloads; see Sources/CAMCore/Updates/ReleaseUpdates.swift). Process execution has one
 // narrow, opt-in exception: the optional RTK diagnostics card runs a user-approved
 // `rtk gain --all --format json` once per explicit "Refresh RTK" press (no shell,
 // minimal environment, bounded; see Sources/CAMCore/Diagnostics/). No third-party code

@@ -1,0 +1,390 @@
+import Foundation
+import XCTest
+@testable import CAMCore
+
+final class ReleaseUpdatesTests: XCTestCase {
+    override func tearDown() {
+        PricingHTTPStub.install { $0.fail(URLError(.unsupportedURL)) }
+        super.tearDown()
+    }
+
+    private func asset(
+        _ version: String = "0.1.0", name: String? = nil, state: String = "uploaded",
+        size: Int64 = 1, contentType: String = "application/zip"
+    ) -> [String: Any] {
+        [
+            "name": name ?? "Agentic-Watcher-v\(version)-macos-arm64.zip",
+            "state": state, "size": size, "content_type": contentType
+        ]
+    }
+
+    private func release(
+        _ version: String = "0.1.0", draft: Bool = false, prerelease: Bool = false,
+        assets: [[String: Any]]? = nil
+    ) -> [String: Any] {
+        [
+            "tag_name": "v\(version)", "draft": draft, "prerelease": prerelease,
+            "assets": assets ?? [asset(version)]
+        ]
+    }
+
+    private func json(_ value: Any) throws -> Data {
+        try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed])
+    }
+
+    private func assertError(
+        _ expected: ReleaseUpdateError, operation: () throws -> AvailableRelease,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        do {
+            _ = try operation()
+            XCTFail("Expected \(expected)", file: file, line: line)
+        } catch {
+            assertError(error, matches: expected, file: file, line: line)
+        }
+    }
+
+    private func assertError(
+        _ actual: Error, matches expected: ReleaseUpdateError,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        guard let actual = actual as? ReleaseUpdateError else {
+            return XCTFail("Unexpected error: \(actual)", file: file, line: line)
+        }
+        switch (actual, expected) {
+        case (.unsupportedPlatform, .unsupportedPlatform), (.invalidResponse, .invalidResponse),
+             (.tooLarge, .tooLarge), (.noCompatibleRelease, .noCompatibleRelease), (.network, .network):
+            break
+        case let (.httpStatus(actualStatus), .httpStatus(expectedStatus)):
+            XCTAssertEqual(actualStatus, expectedStatus, file: file, line: line)
+        default:
+            XCTFail("Expected \(expected), got \(actual)", file: file, line: line)
+        }
+    }
+
+    func testReleaseVersionAcceptsExactLabelsAndRejectsMalformedOrUnsafeLabels() throws {
+        for label in ["0.0.0", "0.1.0", "12.34.56", "0.1.0-beta.0", "0.1.0-0",
+                      "0.1.0-beta.01a", "0.1.0-x-y.Z", "0.1.0--"] {
+            let version = try XCTUnwrap(ReleaseVersion(label), label)
+            XCTAssertEqual(version.label, label)
+            XCTAssertEqual(version.isPrerelease, label.contains("-"), label)
+        }
+        let invalid = [
+            "", "0.1", "0.1.0.1", "v0.1.0", "V0.1.0", "01.1.0", "0.01.0", "0.1.00",
+            "-1.0.0", "0.1.0-", "0.1.0-01", "0.1.0-beta.01", "0.1.0-.beta",
+            "0.1.0-beta.", "0.1.0-beta..1", "0.1.0+build.1", "0.1.0-beta+build",
+            " 0.1.0", "0.1.0\n", "0.1.0-β", "0.1.0-beta_1",
+            "0.1.0-../../other", "0.1.0-%2F", "0.1.0-?redirect=evil",
+            "0.1.0-" + String(repeating: "a", count: 123)
+        ]
+        for label in invalid {
+            XCTAssertNil(ReleaseVersion(label), label)
+        }
+        let maximum = "0.1.0-" + String(repeating: "a", count: 122)
+        XCTAssertEqual(maximum.utf8.count, 128)
+        XCTAssertNotNil(ReleaseVersion(maximum))
+    }
+
+    func testSemVerOrderingIncludesNumericBetaIdentifiersAndStableRelease() throws {
+        let labels = [
+            "0.1.0-alpha", "0.1.0-alpha.1", "0.1.0-alpha.beta", "0.1.0-beta",
+            "0.1.0-beta.2", "0.1.0-beta.9", "0.1.0-beta.10", "0.1.0-beta.11",
+            "0.1.0-rc.1", "0.1.0", "0.1.1-alpha", "0.1.1", "0.2.0", "0.10.0",
+            "1.0.0", "2.0.0", "10.0.0"
+        ]
+        let versions = try labels.map { try XCTUnwrap(ReleaseVersion($0)) }
+        for (index, left) in versions.enumerated() {
+            XCTAssertEqual(left, try XCTUnwrap(ReleaseVersion(left.label)))
+            XCTAssertFalse(left < left)
+            for right in versions.dropFirst(index + 1) {
+                XCTAssertLessThan(left, right, "\(left.label) < \(right.label)")
+                XCTAssertFalse(right < left, "\(right.label) must not precede \(left.label)")
+            }
+        }
+        XCTAssertEqual(versions.reversed().sorted().map(\.label), labels)
+    }
+
+    func testPrereleaseOrderingHandlesLargeNumbersPrefixesAndASCIIIdentifiers() throws {
+        let pairs = [
+            ("0.1.0-999999999999999999999999999999", "0.1.0-1000000000000000000000000000000"),
+            ("0.1.0-999999999999999999999999999999", "0.1.0-a"),
+            ("0.1.0-alpha.1", "0.1.0-alpha.1.0"),
+            ("0.1.0-A", "0.1.0-a"),
+            ("0.1.0-alpha.9a", "0.1.0-alpha.a")
+        ]
+        for (left, right) in pairs {
+            XCTAssertLessThan(try XCTUnwrap(ReleaseVersion(left)), try XCTUnwrap(ReleaseVersion(right)))
+        }
+    }
+
+    func testInstalledIdentityRequiresExactMetadataEvenWhenNumericBundleKeysMatch() throws {
+        let labels: [String?] = [nil, "", "v0.1.0", "0.1.0+build.1", "0.1.0-beta.01"]
+        for label in labels {
+            let legacy = InstalledRelease(releaseLabel: label, shortVersion: "0.1.0", build: "1")
+            XCTAssertNil(legacy.version, "\(label ?? "missing") must not fall back to numeric keys")
+            XCTAssertEqual(legacy.bundleDescription, "Bundle 0.1.0 (build 1)")
+        }
+        for label in ["0.1.0-beta.10", "0.1.0"] {
+            let installed = InstalledRelease(releaseLabel: label, shortVersion: "0.1.0", build: "1")
+            XCTAssertEqual(try XCTUnwrap(installed.version).label, label)
+        }
+        let exactOnly = InstalledRelease(releaseLabel: "0.1.0-beta.10", shortVersion: nil, build: nil)
+        XCTAssertEqual(exactOnly.version?.label, "0.1.0-beta.10")
+        XCTAssertEqual(exactOnly.bundleDescription, "Bundle version unavailable")
+    }
+
+    func testBundleDescriptionIsDisplayOnlyAndHandlesMissingOrUnsafeValues() {
+        let cases: [(String?, String?, String)] = [
+            (nil, nil, "Bundle version unavailable"),
+            ("0.1.0", nil, "Bundle 0.1.0"),
+            (nil, "1", "Build 1"),
+            ("<untrusted>", "1", "Build 1"),
+            ("0.1.0", "1\ninjected", "Bundle 0.1.0"),
+            ("", "", "Bundle version unavailable"),
+            (String(repeating: "1", count: 65), "1", "Build 1")
+        ]
+        for (shortVersion, build, description) in cases {
+            let installed = InstalledRelease(releaseLabel: nil, shortVersion: shortVersion, build: build)
+            XCTAssertNil(installed.version)
+            XCTAssertEqual(installed.bundleDescription, description)
+        }
+    }
+
+    func testComparisonDistinguishesNewerCurrentRunningNewerAndUnknown() throws {
+        let beta = try ReleaseUpdates.select(from: json([release("0.1.0-beta.10")]))
+        XCTAssertTrue(beta.comparison(to: nil) == .installedUnknown)
+        XCTAssertTrue(beta.comparison(to: try XCTUnwrap(ReleaseVersion("0.1.0-beta.9"))) == .newerAvailable)
+        XCTAssertTrue(beta.comparison(to: try XCTUnwrap(ReleaseVersion("0.1.0-beta.10"))) == .current)
+        XCTAssertTrue(beta.comparison(to: try XCTUnwrap(ReleaseVersion("0.1.0"))) == .runningNewer)
+        let stable = try ReleaseUpdates.select(from: json([release()]))
+        XCTAssertTrue(stable.comparison(to: beta.version) == .newerAvailable)
+    }
+
+    func testSelectionUsesSemVerNotListingOrderOrPublicationDate() throws {
+        let beta9 = release("0.1.0-beta.9")
+        let beta10 = release("0.1.0-beta.10")
+        for listing in [[beta9, beta10], [beta10, beta9]] {
+            let result = try ReleaseUpdates.select(from: json(listing))
+            XCTAssertEqual(result.version.label, "0.1.0-beta.10")
+        }
+        var stable = release()
+        stable["published_at"] = "2020-01-01T00:00:00Z"
+        var laterBeta = beta10
+        laterBeta["published_at"] = "2026-11-19T00:00:00Z"
+        let result = try ReleaseUpdates.select(from: json([laterBeta, release("9.0.0", draft: true), stable, beta9]))
+        XCTAssertEqual(result.version.label, "0.1.0")
+    }
+
+    func testSelectionRejectsDraftInvalidTagsAndIncompatibleZIPMetadata() throws {
+        let high = "1.0.0"
+        var missingPrefix = release(high)
+        missingPrefix["tag_name"] = high
+        let wrongNames = [
+            "Agentic-Watcher-v1.0.0-macos-x86_64.zip", "Agentic-Watcher-v1.0.0-macos-universal.zip",
+            "Agentic-Watcher-v1.0.0-linux-arm64.zip", "Other-App-v1.0.0-macos-arm64.zip",
+            "Agentic-Watcher-v0.1.0-macos-arm64.zip", "Agentic-Watcher-v1.0.0-macos-arm64.tar.gz",
+            "Agentic-Watcher-v1.0.0-macos-arm64.ZIP"
+        ]
+        var rejected = [
+            release(high, draft: true), missingPrefix, release("1.0.0-beta.01"),
+            release("1.0.0-../../evil"), release(high, assets: []),
+            release(high, assets: [asset(high, state: "new")]),
+            release(high, assets: [asset(high, size: 0)]),
+            release(high, assets: [asset(high, size: -1)]),
+            release(high, assets: [asset(high, size: (1 << 30) + 1)]),
+            release(high, assets: [asset(high, contentType: "text/html")])
+        ]
+        rejected += wrongNames.map { release(high, assets: [asset(high, name: $0)]) }
+        for (index, candidate) in rejected.enumerated() {
+            let result = try ReleaseUpdates.select(from: json([candidate, release()]))
+            XCTAssertEqual(result.version.label, "0.1.0", "Candidate \(index)")
+            assertError(.noCompatibleRelease) {
+                try ReleaseUpdates.select(from: json([candidate]))
+            }
+        }
+    }
+
+    func testSelectionAcceptsSupportedMIMETypesAndAssetSizeBoundaries() throws {
+        for contentType in ["application/zip", "application/x-zip-compressed", "application/octet-stream"] {
+            for size in [Int64(1), Int64(1 << 30)] {
+                let result = try ReleaseUpdates.select(from: json([
+                    release(assets: [asset(name: "irrelevant.txt"), asset(size: size, contentType: contentType)])
+                ]))
+                XCTAssertEqual(result.version.label, "0.1.0")
+            }
+        }
+    }
+
+    func testPrereleaseWarningUsesTagOrAPIFlag() throws {
+        for (label, flag, expected) in [
+            ("0.1.0-beta.10", false, true), ("0.1.0-beta.10", true, true),
+            ("0.1.0", false, false), ("0.1.0", true, true)
+        ] {
+            let result = try ReleaseUpdates.select(from: json([release(label, prerelease: flag)]))
+            XCTAssertEqual(result.isPrerelease, expected, "\(label), API prerelease=\(flag)")
+        }
+    }
+
+    func testPageURLIsConstructedFromTrustedRepositoryAndValidatedTagOnly() throws {
+        var untrustedAsset = asset("0.1.0-beta.10")
+        untrustedAsset["browser_download_url"] = "https://evil.invalid/download"
+        untrustedAsset["url"] = "file:///untrusted-asset"
+        var untrustedRelease = release("0.1.0-beta.10", assets: [untrustedAsset])
+        untrustedRelease["html_url"] = "https://evil.invalid/release"
+        untrustedRelease["url"] = "javascript:untrusted"
+        untrustedRelease["assets_url"] = "https://evil.invalid/assets"
+        let result = try ReleaseUpdates.select(from: json([untrustedRelease]))
+        XCTAssertEqual(result.pageURL.absoluteString, "https://github.com/a-wf/agentic-watcher/releases/tag/v0.1.0-beta.10")
+        XCTAssertEqual(ReleaseUpdates.releasesURL.absoluteString, "https://github.com/a-wf/agentic-watcher/releases")
+        XCTAssertNil(result.pageURL.query)
+        XCTAssertNil(result.pageURL.fragment)
+    }
+
+    func testMalformedJSONAndMissingOrWronglyTypedFieldsAreExplicitErrors() throws {
+        for body in ["", "{bad", "{}", "null", "[null]", "[1]"] {
+            assertError(.invalidResponse) {
+                try ReleaseUpdates.select(from: Data(body.utf8))
+            }
+        }
+        for field in ["tag_name", "draft", "prerelease", "assets"] {
+            var missing = release()
+            missing.removeValue(forKey: field)
+            assertError(.invalidResponse) { try ReleaseUpdates.select(from: json([missing])) }
+        }
+        for field in ["name", "state", "size", "content_type"] {
+            var missingAsset = asset()
+            missingAsset.removeValue(forKey: field)
+            assertError(.invalidResponse) {
+                try ReleaseUpdates.select(from: json([release(assets: [missingAsset])]))
+            }
+        }
+        var wrongBoolean = release()
+        wrongBoolean["draft"] = "false"
+        var wrongSize = asset()
+        wrongSize["size"] = "1"
+        for candidate in [wrongBoolean, release(assets: [wrongSize])] {
+            assertError(.invalidResponse) { try ReleaseUpdates.select(from: json([candidate])) }
+        }
+    }
+
+    func testEmptyOrWhollyIncompatibleListingHasNoCompatibleRelease() throws {
+        for listing in [[], [release(draft: true)], [release(assets: [])]] {
+            assertError(.noCompatibleRelease) { try ReleaseUpdates.select(from: json(listing)) }
+        }
+    }
+
+    func testListingAndAssetCountLimitsAreInclusive() throws {
+        let assets = Array(repeating: asset(name: "irrelevant.txt"), count: 99) + [asset()]
+        let thirty = Array(repeating: release(draft: true), count: 29) + [release(assets: assets)]
+        XCTAssertEqual(try ReleaseUpdates.select(from: json(thirty)).version.label, "0.1.0")
+        assertError(.invalidResponse) {
+            try ReleaseUpdates.select(from: json(thirty + [release()]))
+        }
+        assertError(.invalidResponse) {
+            try ReleaseUpdates.select(from: json([release(assets: assets + [asset()])]))
+        }
+    }
+
+    func testSelectionBodySizeLimitIsInclusive() throws {
+        var body = try json([release()])
+        body.append(Data(repeating: 0x20, count: ReleaseUpdates.maxBodyBytes - body.count))
+        XCTAssertEqual(try ReleaseUpdates.select(from: body).version.label, "0.1.0")
+        body.append(0x20)
+        assertError(.tooLarge) { try ReleaseUpdates.select(from: body) }
+    }
+
+    func testInjectedDownloadIsOnePublicGETAndHardensConfiguration() async throws {
+        // Reuse the repository's every-URL interceptor; no request can fall through to the network.
+        let body = try json([release("0.1.0-beta.10")])
+        PricingHTTPStub.install { $0.respond(body) }
+        let config = PricingHTTPStub.configuration()
+        config.urlCache = URLCache(memoryCapacity: 1024, diskCapacity: 0)
+        config.httpShouldSetCookies = true
+        config.httpCookieAcceptPolicy = .always
+        config.timeoutIntervalForRequest = 500
+        config.timeoutIntervalForResource = 500
+        config.waitsForConnectivity = true
+        let result = try await ReleaseUpdates.download(configuration: config)
+        XCTAssertEqual(result.version.label, "0.1.0-beta.10")
+        XCTAssertEqual(PricingHTTPStub.capturedRequests.count, 1)
+        let request = try XCTUnwrap(PricingHTTPStub.capturedRequests.first)
+        XCTAssertEqual(request.url?.absoluteString, "https://api.github.com/repos/a-wf/agentic-watcher/releases?per_page=30&page=1")
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertNil(request.httpBody)
+        XCTAssertNil(request.httpBodyStream)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/vnd.github+json")
+        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
+        XCTAssertFalse(request.httpShouldHandleCookies)
+        XCTAssertEqual(request.timeoutInterval, 15)
+        XCTAssertEqual(request.cachePolicy, .reloadIgnoringLocalAndRemoteCacheData)
+        XCTAssertNil(config.httpCookieStorage)
+        XCTAssertNil(config.urlCredentialStorage)
+        XCTAssertNil(config.urlCache)
+        XCTAssertFalse(config.httpShouldSetCookies)
+        XCTAssertEqual(config.httpCookieAcceptPolicy, .never)
+        XCTAssertEqual(config.timeoutIntervalForRequest, 15)
+        XCTAssertEqual(config.timeoutIntervalForResource, 30)
+        XCTAssertFalse(config.waitsForConnectivity)
+    }
+
+    func testInjectedDownloadReportsHTTPMalformedNoMatchNetworkAndFinalURLFailures() async throws {
+        let goodBody = try json([release()])
+        let cases: [(String, ReleaseUpdateError, (PricingHTTPStub) -> Void)] = [
+            ("forbidden", .httpStatus(403), { $0.respond(goodBody, status: 403) }),
+            ("rate limited", .httpStatus(429), { $0.respond(goodBody, status: 429) }),
+            ("server error", .httpStatus(503), { $0.respond(goodBody, status: 503) }),
+            ("redirect status", .httpStatus(302), {
+                $0.respond(Data(), status: 302, headers: ["Location": "https://evil.invalid/releases"])
+            }),
+            ("malformed", .invalidResponse, { $0.respond(Data("{bad".utf8)) }),
+            ("no match", .noCompatibleRelease, { $0.respond(Data("[]".utf8)) }),
+            ("offline", .network, { $0.fail(URLError(.notConnectedToInternet)) }),
+            ("timeout", .network, { $0.fail(URLError(.timedOut)) }),
+            ("oversized length", .tooLarge, {
+                $0.respond(Data(), headers: ["Content-Length": "\(ReleaseUpdates.maxBodyBytes + 1)"])
+            }),
+            // This checks the final-URL guard, not a real URLSession redirect delegate callback.
+            ("wrong response URL", .invalidResponse, {
+                $0.respond(goodBody, url: URL(string: "https://evil.invalid/releases")!)
+            }),
+            ("non-HTTP response", .invalidResponse, { stub in
+                let response = URLResponse(url: ReleaseUpdates.endpoint, mimeType: "application/json",
+                                           expectedContentLength: goodBody.count, textEncodingName: "utf-8")
+                stub.client?.urlProtocol(stub, didReceive: response, cacheStoragePolicy: .notAllowed)
+                stub.client?.urlProtocol(stub, didLoad: goodBody)
+                stub.client?.urlProtocolDidFinishLoading(stub)
+            })
+        ]
+        for (name, expected, reply) in cases {
+            PricingHTTPStub.install(reply)
+            do {
+                _ = try await ReleaseUpdates.download(configuration: PricingHTTPStub.configuration())
+                XCTFail("Unexpected success: \(name)")
+            } catch {
+                assertError(error, matches: expected)
+            }
+            XCTAssertEqual(PricingHTTPStub.capturedRequests.count, 1, "No automatic retry: \(name)")
+        }
+    }
+
+    func testInjectedDownloadEnforcesStreamedBodyLimitWithoutContentLength() async throws {
+        var maximumBody = try json([release()])
+        maximumBody.append(Data(repeating: 0x20, count: ReleaseUpdates.maxBodyBytes - maximumBody.count))
+        for overLimit in [false, true] {
+            var body = maximumBody
+            if overLimit { body.append(0x20) }
+            let responseBody = body
+            PricingHTTPStub.install { $0.respond(responseBody) }
+            do {
+                let result = try await ReleaseUpdates.download(configuration: PricingHTTPStub.configuration())
+                if overLimit { XCTFail("Accepted an over-limit body without Content-Length") }
+                else { XCTAssertEqual(result.version.label, "0.1.0") }
+            } catch {
+                if overLimit { assertError(error, matches: .tooLarge) }
+                else { XCTFail("Rejected exact-limit body: \(error)") }
+            }
+            XCTAssertEqual(PricingHTTPStub.capturedRequests.count, 1)
+        }
+    }
+}

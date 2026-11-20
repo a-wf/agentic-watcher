@@ -228,6 +228,8 @@ struct SettingsCard: View {
                         }
                     }
                     .buttonStyle(.borderless)
+                    Divider()
+                    VersionUpdatesSection()
                 }
             }
         }

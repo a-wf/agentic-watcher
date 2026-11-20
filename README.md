@@ -21,10 +21,16 @@ Release packaging produces `Agentic-Watcher-v0.1.0-beta.1-macos-arm64.zip` and `
    shasum -a 256 -c SHA256SUMS
    ```
    A checksum checks integrity against the supplied checksum file, not publisher identity.
-2. Expand the ZIP and move **Agentic Watcher.app** into Applications.
+2. Quit Agentic Watcher if it is running. Expand the ZIP and move **Agentic Watcher.app** into Applications, replacing the existing app when updating or reinstalling. Preferences and stored data stay in their existing locations.
 3. Open the app. This beta is **ad-hoc signed, not Developer ID signed or notarized**. If Gatekeeper blocks it, use **System Settings → Privacy & Security → Open Anyway** only if you trust the release and its source. If that option is unavailable, stop rather than disabling security protections.
 
 Fresh downloaded-app installation and Gatekeeper behavior on other Macs have not been independently verified. See the [beta release notes](docs/releases/v0.1.0-beta.1.md).
+
+### Version & Updates
+
+Open **Settings → Version & Updates** for the installed release and **Check for Updates**. Only explicitly packaged builds carry an exact release label; older ZIPs and local builds show their numeric bundle version/build when available and **Installed release unknown**, never an inferred beta version.
+
+Checking is manual only. It queries the first 30 public [GitHub releases](https://github.com/a-wf/agentic-watcher/releases), includes visibly labelled prereleases, and selects the highest SemVer with matching app `macos-arm64` ZIP metadata (macOS 13+, native Apple Silicon builds only). It is a bounded listing, not a search of all historical releases. The app shows newer/current/running-newer/unknown-installed results or an error with Retry. Download/reinstall links open trusted repository release pages in your browser; this check never downloads, installs, executes or replaces an update.
 
 ## Build from source
 
@@ -51,7 +57,7 @@ Output goes under the ignored `macos/CopilotAgentsMonitoring/build/releases/` di
 - Reads only allowlisted Copilot log files under `~/.copilot/session-state/` and `~/.copilot/otel/`, bounded session-name metadata, and the optional `~/.copilot-sessions` saved-name file (plus, only with the optional copilot-s card enabled, the per-launch files in `~/.copilot/copilot-s-rtk-export/v1/runs/`; see below). It does not scan arbitrary projects, read credentials, or modify source logs.
 - Raw events are parsed in bounded memory. Prompt excerpts, descriptions, assignments, and session titles used for display stay in memory and are not written to the app's history.
 - Local history **does** persist session keys, model/agent/tool names, aggregate usage and billing, lifecycle timestamps/flags, hashed deduplication receipts, and ingestion cursors. It is not anonymous or encrypted history. It lives in `~/Library/Application Support/CopilotAgentsMonitoring/history.sqlite`; preferences are stored locally. Default retention is 180 days. Resetting history clears app history/cursors, not source logs; retained logs can be backfilled again.
-- There is no telemetry upload. The app's only network operation is an opt-in HTTPS GET to `https://models.dev/api.json` when you press **Refresh** on the fallback-prices card. No prompts, session/model IDs, or usage data are sent. The server still sees connection information and standard HTTP headers (including app/system/locale information). There are no startup, scheduled, or background pricing requests.
+- There is no telemetry upload. Network requests happen only when you press **Refresh** on the fallback-prices card (`https://models.dev/api.json`) or **Check for Updates** in Settings (`https://api.github.com/repos/a-wf/agentic-watcher/releases?per_page=30&page=1`). No prompts, session/model IDs, usage data or installed version are sent. These use ephemeral sessions without cookies or credentials; servers still see connection information and standard HTTP headers (including app/system/locale information). There are no startup, scheduled, or background update/pricing requests. Browser links use your browser's separate privacy settings.
 - Accepted refreshed prices are cached locally in `model-pricing.json` beside history and loaded offline on startup. Resetting history does not clear this separate price cache. Removing the app does not automatically remove history, preferences, or cached prices.
 
 See the [package README](macos/CopilotAgentsMonitoring/README.md) for exact source restrictions, storage details, and accounting rules, and [third-party notices](macos/CopilotAgentsMonitoring/THIRD_PARTY_NOTICES.md) for models.dev attribution.
