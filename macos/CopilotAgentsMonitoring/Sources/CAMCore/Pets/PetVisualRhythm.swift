@@ -12,7 +12,10 @@ import Foundation
 /// - `ambient`: an optional resting "life" cue (`observeAmbient`): the Idle
 ///   row only, carrying no meaning, with one life duration sampled in
 ///   `ambientDurationRange` (3–10 s; random source injected). It never
-///   reads snapshots or events and never touches the event cooldown.
+///   reads snapshots or events and never touches the event cooldown. It
+///   starts from the interval wait, or only from the caller's own
+///   opportunities (`startAmbientLife`; the desktop companion's Frequent
+///   wandering), never both.
 ///
 /// Ambient protection, pause and resume: the first `ambientProtectedTime`
 /// (3 s) of ambient activity is never taken over. A fresh event arriving
@@ -256,8 +259,15 @@ public struct PetVisualRhythm: Sendable {
     /// change, a check gap over `ambientMaximumCheckGap` or a clock moving
     /// backwards restarts the wait from now. At most one new cue per
     /// interval, never a backlog, catch-up, chaining or continuous loop.
+    ///
+    /// `startsOnInterval` false (the desktop companion at Frequent with
+    /// wandering on) keeps every eligibility, retirement and suppression rule
+    /// but never starts a cue from the interval wait: the caller's own
+    /// opportunities start them with `startAmbientLife`, so ambient has a
+    /// single clock.
     public mutating func observeAmbient(
         interval: TimeInterval?, factualState: PetAnimationState, canAnimate: Bool, now: Date,
+        startsOnInterval: Bool = true,
         random: (ClosedRange<Double>) -> Double = { Double.random(in: $0) }
     ) {
         // Retire an ended event cue (a paused ambient then resumes exactly
@@ -283,9 +293,31 @@ public struct PetVisualRhythm: Sendable {
         guard acknowledgment == nil else { return }
         if let ambient, now.timeIntervalSince(ambient.startedAt) < ambient.duration { return }
         ambient = nil
-        guard pending == nil, now.timeIntervalSince(anchor) >= gap else { return }
+        guard startsOnInterval, pending == nil, now.timeIntervalSince(anchor) >= gap else { return }
         ambient = PetVisualAcknowledgment(row: .idle, startedAt: now, duration: Self.ambientDuration(random))
         ambientAnchor = now
+    }
+
+    /// Starts one ambient Idle life now, on a caller's own opportunity
+    /// instead of the interval wait (used with `startsOnInterval: false`).
+    /// It is the same cue as an interval one: life sampled once in
+    /// `ambientDurationRange`, 3 s protection, pause/resume around an event
+    /// cue and immediate suppression. Starts only when the latest
+    /// `observeAmbient` check was eligible and continuous (at or before `now`,
+    /// at most `ambientMaximumCheckGap` ago), no event cue is shown or
+    /// pending, and no ambient life is running or paused. Returns whether it
+    /// started; a refusal changes nothing (no retry, backlog or replay).
+    @discardableResult
+    public mutating func startAmbientLife(
+        now: Date, random: (ClosedRange<Double>) -> Double = { Double.random(in: $0) }
+    ) -> Bool {
+        guard ambientInterval != nil, ambientAnchor != nil, let checked = ambientCheckedAt,
+              now >= checked, now.timeIntervalSince(checked) <= Self.ambientMaximumCheckGap,
+              acknowledgment == nil, pending == nil else { return false }
+        if let ambient, now.timeIntervalSince(ambient.startedAt) < ambient.duration { return false }
+        ambient = PetVisualAcknowledgment(row: .idle, startedAt: now, duration: Self.ambientDuration(random))
+        ambientAnchor = now
+        return true
     }
 }
 

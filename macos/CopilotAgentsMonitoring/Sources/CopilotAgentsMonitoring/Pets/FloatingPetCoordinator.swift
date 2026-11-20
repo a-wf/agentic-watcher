@@ -14,6 +14,9 @@ struct FloatingPetActivitySource {
     var reactionCooldown: @MainActor () -> TimeInterval = { PetVisualRhythm.cooldown }
     /// Ambient resting gap; nil (the default, and Discreet) means none.
     var ambientInterval: @MainActor () -> TimeInterval? = { nil }
+    /// Frequent: with wandering on, the desktop pet's resting life becomes
+    /// companion life (see `FloatingPetCoordinator`); false by default.
+    var wandersOften: @MainActor () -> Bool = { false }
 
     @MainActor
     static func model(_ model: AppModel) -> FloatingPetActivitySource {
@@ -30,7 +33,8 @@ struct FloatingPetActivitySource {
             },
             completionReactions: { [weak model] in model?.petCompletionReactions ?? false },
             reactionCooldown: { [weak model] in model?.petReactionFrequency.cooldown ?? PetVisualRhythm.cooldown },
-            ambientInterval: { [weak model] in model?.petReactionFrequency.ambientInterval }
+            ambientInterval: { [weak model] in model?.petReactionFrequency.ambientInterval },
+            wandersOften: { [weak model] in model?.petReactionFrequency.wandersOften ?? false }
         )
     }
 }
@@ -115,7 +119,8 @@ struct FloatingPetMotionEnvironment {
     /// The primary mouse button is down (read only, never consumed).
     var primaryButtonDown: @MainActor () -> Bool
     /// A value in the given range (roaming rests and destinations; the
-    /// ambient cue's 3–10 s life, sampled once per cue).
+    /// ambient cue's 3–10 s life, sampled once per cue; the companion
+    /// walk/Idle draw in 0...1, once per opportunity).
     var random: @MainActor (ClosedRange<Double>) -> Double
     var roaming: FloatingPetRoamConfiguration = .standard
 
@@ -173,8 +178,8 @@ final class FloatingPetContent: ObservableObject {
     /// Rest/health row, or directional running only during actual roaming.
     /// Factual activity remains private to the coordinator for roaming eligibility.
     @Published fileprivate(set) var state: PetAnimationState = .idle
-    /// The cue shown first: a live event cue, else the optional ambient
-    /// Idle cue (`PetVisualRhythm.displayedCue`).
+    /// The cue shown first: a running Actions preview, else a live event
+    /// cue, else the optional ambient Idle cue (`PetVisualRhythm.displayedCue`).
     @Published fileprivate(set) var acknowledgment: PetVisualAcknowledgment?
     /// An ambient cue paused by the event cue, shifted to resume exactly at
     /// the event end (`PetVisualRhythm.resumingCue`).
@@ -232,6 +237,33 @@ final class FloatingPetContent: ObservableObject {
 ///   unoccluded, not hovered or dragged, no event cue plays, no import is
 ///   busy and Reduce Motion is off. Never persisted; `runningLeft`/
 ///   `runningRight` are shown only while it actually moves.
+/// - Companion life (roaming on at Frequent; `wandersOften`): the movement
+///   tick becomes the single resting-life clock and the rhythm's 20 s
+///   interval start is off. After each visible 6–10 s rest, one opportunity
+///   draws once: about half the time a short walk near home (directional
+///   rows only while moving), otherwise the existing Idle life
+///   (`startAmbientLife`, 3–10 s); then rest again. It also runs while
+///   factual Working rests on Idle (never startup/stale/paused health rows),
+///   under every other roaming guard. A fresh event cue pauses it: a walk
+///   stops in place and continues to the same destination after the 3 s
+///   cue (no catch-up, no new draw); an Idle life resumes at its elapsed
+///   time as before. Suppressed events never replay; a cleared Idle life
+///   only leads to a new rest.
+/// - Actions (`FloatingPetActions.swift`): a Pets-page press plays one of
+///   the nine verified rows for exactly 3 s (`playAction`), only while the
+///   pet is shown and could animate, its health is not startup/stale/paused,
+///   no event cue is playing and no other preview runs (no queue). It then
+///   outranks automatic life: roaming pauses, ambient is cleared and events
+///   arriving meanwhile are consumed without a cue (never replayed; cooldown
+///   untouched). Run left/right move the pet on the current display with a
+///   transient shift (clamped; stops at an edge; never persisted, dropped on
+///   hide, drag, a new home or Reset Position/wandering off); other rows play
+///   in place. Any immediate suppression ends it for good. It uses the
+///   activity `ticker` for its end and the movement tick only while running
+///   (roaming's tick is stopped meanwhile: one movement tick at a time). In
+///   companion life, when it ends the pet starts over with a fresh 6–10 s
+///   rest where it stands (`restartCompanionLife`): the wandering offset
+///   joins the transient shift, nothing interrupted is resumed.
 /// - While enabled, the pet-state and screen-parameters observers stay
 ///   active even while the panel is hidden, so a reconnected or resized
 ///   display (or a newly loaded sheet) shows it again; both are cancelled
@@ -269,7 +301,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         }
     }
     private(set) var surfaceFrame: CGRect?
-    /// Default corner or saved anchor, before the roaming offset.
+    /// Default corner or saved anchor (plus any transient Actions run shift),
+    /// before the roaming offset.
     private(set) var homeFrame: CGRect?
     private var homeVisibleFrame: CGRect?
     private(set) var retainedDisplayID: CGDirectDisplayID?
@@ -299,6 +332,18 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     /// Per-row masks for `maskImage` only (at most one per animated row).
     private var masks: [Int: FloatingPetOpacityMask?] = [:]
     private var maskImage: CGImage?
+
+    /// The Actions preview playing now (published at start/end only).
+    @Published private(set) var playingAction: PetAnimationState?
+    private var manualAction: FloatingPetManualAction?
+    private var manualGeneration: UInt64 = 0
+    /// One-shot end check (activity `ticker`) and Run movement tick.
+    private var manualEnd: AnyCancellable?
+    private var manualTick: AnyCancellable?
+    /// Transient horizontal shift left by a Run action (never persisted).
+    private var manualShift: CGFloat = 0
+    /// Placement target (default corner or saved anchor) without any shift.
+    private var placedHomeFrame: CGRect?
 
     private struct DragSession {
         let startPointer: CGPoint
@@ -383,6 +428,9 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         if !value {
             stopRoaming()
             roam.reset()
+            // Back home also from an Actions run shift (ends a preview).
+            endManualAction()
+            manualShift = 0
         }
         update()
     }
@@ -394,6 +442,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         savedPlacement = nil
         FloatingPetPreference.savePlacement(nil, defaults: defaults)
         drag = nil
+        endManualAction()
+        manualShift = 0
         update()
     }
 
@@ -413,6 +463,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         let displays = screens.displays()
         let current = displays.first { $0.id == retainedDisplayID && FloatingPetPlacement.fits(frame.size, in: $0.visibleFrame) }
             ?? FloatingPetDisplay(id: retainedDisplayID, frame: visible, visibleFrame: visible)
+        // A drag ends any Actions preview at once (never resumed).
+        endManualAction()
         drag = DragSession(
             startPointer: pointer, startFrame: frame, displays: displays,
             display: current, frame: frame, moved: false
@@ -477,6 +529,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     /// re-place from the saved/home position.
     private func screensChanged() {
         drag = nil
+        endManualAction()
         update()
     }
 
@@ -494,12 +547,17 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         }
         let sheetChanged = content.sheet?.image !== sheet.image
         if sheetChanged { content.sheet = sheet }
-        if homeFrame != target.frame || homeVisibleFrame != target.visibleFrame {
+        if placedHomeFrame != target.frame || homeVisibleFrame != target.visibleFrame {
+            // An Actions shift/preview from the old geometry is dropped
+            // (ended first, so nothing from the old home is kept).
+            endManualAction()
             // New home (display, size or anchor): roaming restarts from it.
             roam.reset()
+            manualShift = 0
         }
-        homeFrame = target.frame
+        placedHomeFrame = target.frame
         homeVisibleFrame = target.visibleFrame
+        homeFrame = shiftedHomeFrame()
         refreshActivity(allowAcknowledgment: !sheetChanged)
         let frame = drag?.frame ?? displayedFrame() ?? target.frame
         if surface != nil {
@@ -548,8 +606,11 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         guard !isShutDown else { return }
         let date = now()
         statusState = activity.presentation(date).state
+        checkManualAction(now: date, allowed: allowAcknowledgment)
+        // A running Actions preview outranks automatic cues: events are consumed, never replayed.
         let canAnimate = allowAcknowledgment && surface != nil && !content.isOccluded
             && drag == nil && !capturesPointer && !pets.isBusy && !motion.reduceMotion()
+            && manualAction == nil
         rhythm.observe(
             activity.rhythmSnapshot(), factualState: statusState,
             completionReactions: activity.completionReactions(),
@@ -557,9 +618,11 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
             now: date, reactionCooldown: activity.reactionCooldown()
         )
         // Ambient runs on these same refreshes; never during an actual roaming step.
+        // Companion life starts its Idle lives only from roaming opportunities.
         rhythm.observeAmbient(
             interval: activity.ambientInterval(), factualState: statusState,
             canAnimate: canAnimate && roam.locomotion == nil, now: date,
+            startsOnInterval: !companionLife,
             random: { self.motion.random($0) }
         )
         publishCue()
@@ -594,9 +657,9 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     }
 
     private func publishCue() {
-        let cue = rhythm.displayedCue
+        let cue = manualAction?.cue ?? rhythm.displayedCue
         if content.acknowledgment != cue { content.acknowledgment = cue }
-        let resuming = rhythm.resumingCue
+        let resuming = manualAction == nil ? rhythm.resumingCue : nil
         if content.resumingCue != resuming { content.resumingCue = resuming }
     }
 
@@ -634,6 +697,9 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     }
 
     private func hide() {
+        endManualAction()
+        manualShift = 0
+        placedHomeFrame = nil
         rhythm.suspend()
         rhythm.resetAmbient()
         cancelCueCheck()
@@ -681,15 +747,27 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
             // shows the pet exactly there. Reset also restarts the initial
             // rest, so it never walks or catches up right after release.
             roam.reset()
+            manualShift = 0
         }
         update()
     }
 
     // MARK: Roaming
 
+    /// Frequent with wandering on: resting life is one clock on the
+    /// movement tick (see `stepRoam`), and it may also run while factual
+    /// Working rests on Idle. Never startup/stale/paused health rows.
+    private var companionLife: Bool {
+        roams && activity.wandersOften()
+    }
+
     private var mayRoam: Bool {
+        // An Actions preview owns the pet while it plays.
+        if manualAction != nil { return false }
         guard roams, !isShutDown, isEnabled, surface != nil, drag == nil, !capturesPointer,
-              statusState == .idle, !content.isOccluded, !pets.isBusy,
+              statusState == .idle
+                || (companionLife && PetVisualRhythm.restState(for: statusState) == .idle),
+              !content.isOccluded, !pets.isBusy,
               rhythm.acknowledgment?.state(at: now()) == nil,
               let home = homeFrame, let visible = homeVisibleFrame,
               FloatingPetPlacement.fits(home.size, in: visible) else { return false }
@@ -724,16 +802,59 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         applyDisplayedState()
     }
 
+    /// One movement tick. Outside companion life this is the existing walk/
+    /// rest cycle. In companion life (Frequent with wandering on) this tick
+    /// is the only resting-life clock (the rhythm's interval start is off):
+    /// rest `companionPause` (6–10 s) → one opportunity → walk or Idle life →
+    /// rest again. An opportunity re-reads activity first (fresh status,
+    /// cues and ambient eligibility), then takes exactly one draw; an Idle
+    /// life the rhythm refuses is consumed (a new rest, no redraw per tick).
     private func stepRoam() {
         guard roamTick != nil else { return }
-        guard mayRoam, let home = homeFrame, let visible = homeVisibleFrame else {
+        guard mayRoam, homeFrame != nil, homeVisibleFrame != nil else {
             updateRoaming()
             return
         }
+        let companion = companionLife
+        if companion {
+            if roam.phase == .living, !ambientLifeIsActive(at: now()) {
+                // The Idle life ended or was cleared: rest; nothing resumes.
+                roam.endLife(now: now(), configuration: motion.roaming, random: { self.motion.random($0) })
+            }
+            if roam.isOpportunityDue(at: now()) {
+                // A decision step never moves the pet.
+                roam.stand()
+                refreshActivity()
+                guard roamTick != nil, mayRoam, companionLife else {
+                    updateRoaming()
+                    return
+                }
+                if ambientLifeIsActive(at: now()) {
+                    // An Idle life from before this mode is still playing: no draw.
+                    roam.holdForLife()
+                }
+            }
+        }
+        guard let home = homeFrame, let visible = homeVisibleFrame else {
+            updateRoaming()
+            return
+        }
+        let date = now()
         let range = FloatingPetRoamState.offsetRange(
             home: home, visibleFrame: visible, halfRange: motion.roaming.halfRange
         )
-        roam.step(now: now(), range: range, configuration: motion.roaming, random: { self.motion.random($0) })
+        let choice = roam.step(
+            now: date, range: range, configuration: motion.roaming, companion: companion,
+            random: { self.motion.random($0) }
+        )
+        if choice == .idle {
+            if rhythm.startAmbientLife(now: date, random: { self.motion.random($0) }) {
+                publishCue()
+                scheduleCueCheck(now: date)
+            } else {
+                roam.endLife(now: date, configuration: motion.roaming, random: { self.motion.random($0) })
+            }
+        }
         if roam.locomotion != nil, rhythm.ambient != nil {
             // Actual walking is an immediate suppression for ambient (no resume).
             rhythm.resetAmbient()
@@ -741,6 +862,12 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         }
         applyDisplayedState()
         applyFrame(displayedFrame())
+    }
+
+    /// An ambient Idle life is playing, or paused behind an event cue.
+    private func ambientLifeIsActive(at date: Date) -> Bool {
+        guard let ambient = rhythm.ambient else { return false }
+        return date.timeIntervalSince(ambient.startedAt) < ambient.duration
     }
 
     // MARK: Pointer probe (alpha-gated direct dragging)
@@ -827,5 +954,161 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         let dx = max(frame.minX - point.x, 0, point.x - frame.maxX)
         let dy = max(frame.minY - point.y, 0, point.y - frame.maxY)
         return (dx * dx + dy * dy).squareRoot()
+    }
+}
+
+// MARK: - Actions (manual preview; see `FloatingPetActions.swift`)
+
+extension FloatingPetCoordinator {
+    /// Whether a preview may start now. Never enables, shows or focuses
+    /// anything; the reason is shown on the Pets page.
+    func actionAvailability(at date: Date? = nil) -> FloatingPetActionAvailability {
+        if let action = manualAction { return .playing(action.row) }
+        if let reason = actionSuppressionReason() { return .unavailable(reason) }
+        let current = date ?? now()
+        // Health rows (startup/stale/paused) keep precedence, as for every cue.
+        let health = activity.presentation(current).state
+        if health == .waiting || health == .failed {
+            return .unavailable("Unavailable while the watcher is starting, paused or out of date.")
+        }
+        // A verified Copilot event cue already playing is never interrupted.
+        if rhythm.acknowledgment?.state(at: current) != nil {
+            return .unavailable("The pet is reacting to Copilot activity. Try again in a moment.")
+        }
+        return .available
+    }
+
+    /// The current sheet has this verified row (never the unverified v2 rows).
+    func supportsAction(_ row: PetAnimationState) -> Bool {
+        guard FloatingPetManualAction.rows.contains(row), let sheet = content.sheet else { return false }
+        return row.row < sheet.version.rows
+    }
+
+    /// Plays `row` on the desktop pet for exactly `FloatingPetManualAction.duration`
+    /// when available; otherwise does nothing (presses during a preview are
+    /// not queued). Returns whether it started.
+    @discardableResult
+    func playAction(_ row: PetAnimationState) -> Bool {
+        let date = now()
+        guard actionAvailability(at: date) == .available, supportsAction(row) else { return false }
+        manualGeneration &+= 1
+        let action = FloatingPetManualAction(row: row, startedAt: date, generation: manualGeneration)
+        if action.direction != nil, let placed = placedHomeFrame, let visible = homeVisibleFrame,
+           let range = FloatingPetManualAction.shiftRange(home: placed, visibleFrame: visible) {
+            // Run from where the pet is now (no jump): a wandering offset
+            // becomes part of the transient shift, and wandering later
+            // restarts from there after its initial rest.
+            let current = (surfaceFrame ?? placed).minX - placed.minX
+            manualShift = current.isFinite ? min(max(current, range.lowerBound), range.upperBound) : 0
+            roam.reset()
+            homeFrame = shiftedHomeFrame()
+        }
+        manualAction = action
+        playingAction = row
+        // Clears ambient, consumes pending/fresh events and pauses roaming.
+        refreshActivity()
+        updateRoaming()
+        applyFrame(displayedFrame())
+        guard manualAction?.generation == action.generation else { return false }
+        let generation = action.generation
+        manualEnd = ticker(FloatingPetManualAction.duration) { [weak self] in
+            guard let self, self.manualAction?.generation == generation else { return }
+            self.endManualAction()
+            self.activityChanged()
+        }
+        if action.direction != nil {
+            manualTick = motion.ticker(FloatingPetClock.roamInterval) { [weak self] in
+                self?.stepManualAction(generation: generation)
+            }
+        }
+        return true
+    }
+
+    /// Immediate suppressions shared by start and every later check.
+    private func actionSuppressionReason() -> String? {
+        guard !isShutDown, isEnabled else {
+            return "Turn on “Show pet on the desktop” to use Actions."
+        }
+        guard surface != nil, content.sheet != nil, let placed = placedHomeFrame, let visible = homeVisibleFrame,
+              FloatingPetManualAction.shiftRange(home: placed, visibleFrame: visible) != nil else {
+            return pets.library.selected == nil
+                ? "Select a pet to use Actions."
+                : "Unavailable while the desktop pet is not on screen."
+        }
+        if pets.isBusy { return "Unavailable while a pet is loading." }
+        if motion.reduceMotion() { return "Unavailable while Reduce Motion is on." }
+        if content.isOccluded {
+            return "Unavailable while the desktop pet is covered, its display sleeps or the screen is locked."
+        }
+        if drag != nil || capturesPointer { return "Unavailable while the pointer is on the desktop pet." }
+        return nil
+    }
+
+    /// Ends a running preview when it is over or any suppression applies
+    /// (`allowed` false: a new sheet). Called on every activity refresh.
+    private func checkManualAction(now date: Date, allowed: Bool) {
+        guard let action = manualAction else { return }
+        if !allowed || !action.isPlaying(at: date) || actionSuppressionReason() != nil
+            || statusState == .waiting || statusState == .failed || !supportsAction(action.row) {
+            endManualAction()
+        }
+    }
+
+    /// Stops the preview for good (nothing is resumed or replayed). Keeps
+    /// the run shift; callers that re-home reset it themselves (after this
+    /// call, since companion life may fold the wandering offset into it).
+    private func endManualAction() {
+        let end = manualEnd, tick = manualTick
+        manualEnd = nil
+        manualTick = nil
+        end?.cancel()
+        tick?.cancel()
+        let ended = manualAction != nil
+        manualAction = nil
+        if playingAction != nil { playingAction = nil }
+        if ended, companionLife { restartCompanionLife() }
+    }
+
+    /// Companion life (Frequent with wandering on) after a preview: life
+    /// starts over with a fresh `companionPause` rest from where the pet
+    /// stands now. Any wandering offset becomes part of the transient shift
+    /// (no jump, no catch-up); the interrupted walk or Idle life is not
+    /// resumed and no draw is taken until that rest ends.
+    private func restartCompanionLife() {
+        guard let placed = placedHomeFrame, let visible = homeVisibleFrame,
+              let range = FloatingPetManualAction.shiftRange(home: placed, visibleFrame: visible) else { return }
+        let current = (surfaceFrame ?? placed).minX - placed.minX
+        manualShift = current.isFinite ? min(max(current, range.lowerBound), range.upperBound) : 0
+        roam.reset()
+        homeFrame = shiftedHomeFrame()
+    }
+
+    /// One Run step on the movement tick (only while a Run preview plays).
+    private func stepManualAction(generation: UInt64) {
+        guard manualTick != nil, var action = manualAction, action.generation == generation else { return }
+        let date = now()
+        guard date >= action.startedAt, actionSuppressionReason() == nil,
+              statusState != .waiting, statusState != .failed,
+              let placed = placedHomeFrame, let visible = homeVisibleFrame,
+              let range = FloatingPetManualAction.shiftRange(home: placed, visibleFrame: visible) else {
+            endManualAction()
+            activityChanged()
+            return
+        }
+        manualShift = action.step(now: date, shift: manualShift, range: range)
+        manualAction = action
+        homeFrame = shiftedHomeFrame()
+        applyFrame(displayedFrame())
+        if !action.isPlaying(at: date) {
+            endManualAction()
+            activityChanged()
+        }
+    }
+
+    /// The placement target moved by the transient run shift, inside the display.
+    private func shiftedHomeFrame() -> CGRect? {
+        guard let placed = placedHomeFrame else { return nil }
+        guard manualShift != 0, let visible = homeVisibleFrame else { return placed }
+        return FloatingPetPlacement.clamp(placed.offsetBy(dx: manualShift, dy: 0), into: visible) ?? placed
     }
 }

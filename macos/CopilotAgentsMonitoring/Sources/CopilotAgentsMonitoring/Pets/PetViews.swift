@@ -223,6 +223,8 @@ struct PetManagerView: View {
                     .accessibilityAddTraits(.isHeader)
                 current
                 Divider().overlay(Theme.stroke)
+                PetActionsSection(floatingPet: floatingPet)
+                Divider().overlay(Theme.stroke)
                 libraryList
                     .disabled(pets.isBusy)
                 Divider().overlay(Theme.stroke)
@@ -282,7 +284,7 @@ struct PetManagerView: View {
                     Text("Frequent").font(.system(size: 10.5))
                         .accessibilityHidden(true)
                 }
-                .help("Activity reactions play for 3 seconds, only for fresh Copilot activity, with at least 15 seconds (Discreet), 8 seconds (Moderate) or 6 seconds (Frequent) between starts. Resting animation: none at Discreet; 3 to 10 seconds at most about every 45 seconds (Moderate) or 20 seconds (Frequent), only while the pet is visible. Polling fallback in Settings is separate.")
+                .help("Activity reactions play for 3 seconds, only for fresh Copilot activity, with at least 15 seconds (Discreet), 8 seconds (Moderate) or 6 seconds (Frequent) between starts. Resting animation: none at Discreet; 3 to 10 seconds at most about every 45 seconds (Moderate) or 20 seconds (Frequent), only while the pet is visible. At Frequent with \"Let the pet wander\" on, the desktop pet instead comes alive every 6 to 10 seconds, about half the time with a short walk. Polling fallback in Settings is separate.")
                 note("3-second reactions to fresh Copilot activity, from discreet to frequent; hidden events and events during the gap never replay. Moderate and Frequent also add a 3–10 second resting animation now and then. It means nothing happened: a reaction may pause it after 3 seconds, and it then continues where it left off. Discreet keeps rest still.")
             }
             Toggle("React when a sub-agent finishes", isOn: $model.petCompletionReactions)
@@ -362,9 +364,13 @@ struct PetManagerView: View {
             ))
             .toggleStyle(.checkbox)
             .font(.system(size: 11))
-            .accessibilityHint("The desktop pet slowly walks a short way left and right while Copilot is idle.")
+            .accessibilityHint(model.petReactionFrequency.wandersOften
+                ? "At Frequent, the desktop pet comes alive every 6 to 10 seconds: about half the time a short walk left or right near its spot, otherwise its resting animation, also while Copilot works."
+                : "The desktop pet slowly walks a short way left and right while Copilot is idle.")
             if floatingPet.roams {
-                note("Walks a short way while Copilot is idle. Pauses during activity, imports, while you point at or drag it, while hidden, and with Reduce Motion.")
+                note(model.petReactionFrequency.wandersOften
+                     ? "At Frequent it comes alive every 6–10 seconds: about half the time a short walk near its spot, otherwise its resting animation, also while Copilot works. This is not activity; reactions to fresh activity come first. Pauses while the watcher is starting, stale or paused, during imports, while you point at or drag it, while hidden, and with Reduce Motion."
+                     : "Walks a short way while Copilot is idle. Pauses during activity, imports, while you point at or drag it, while hidden, and with Reduce Motion.")
             }
         }
         .padding(.leading, 18)

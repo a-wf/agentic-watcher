@@ -98,6 +98,12 @@ enum PetReactionFrequency: String, CaseIterable, Equatable, Sendable {
         }
     }
 
+    /// Frequent only: with "Let the pet wander" on, the desktop pet's
+    /// resting life comes every 6–10 s, about half the time as a short walk
+    /// and otherwise as the Idle animation (replacing the 20 s interval
+    /// there). The header and the event cooldown are unchanged.
+    var wandersOften: Bool { self == .frequent }
+
     var label: String {
         switch self {
         case .discreet: return "Discreet"

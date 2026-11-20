@@ -44,6 +44,7 @@ final class PetReactionPreferencesC1Tests: XCTestCase {
         XCTAssertEqual(PresentationPreferences.loadPetReactionFrequency(defaults: defaults), .discreet)
         XCTAssertEqual(PresentationPreferences.loadPetReactionFrequency(defaults: defaults).cooldown, 15)
         XCTAssertNil(PresentationPreferences.loadPetReactionFrequency(defaults: defaults).ambientInterval)
+        XCTAssertFalse(PresentationPreferences.loadPetReactionFrequency(defaults: defaults).wandersOften)
         let invalid: [Any] = [
             true, false, 0, 1, 2.0, "Moderate", "frequent ", "unknown", "",
             NSNull(), ["level": 2], ["frequent"]
@@ -52,6 +53,7 @@ final class PetReactionPreferencesC1Tests: XCTestCase {
             defaults.values[key] = value
             XCTAssertEqual(PresentationPreferences.loadPetReactionFrequency(defaults: defaults), .discreet,
                            "\(value)")
+            XCTAssertFalse(PresentationPreferences.loadPetReactionFrequency(defaults: defaults).wandersOften)
         }
         XCTAssertTrue(defaults.writes.isEmpty, "Reading invalid data must not repair or migrate it")
     }
@@ -74,6 +76,9 @@ final class PetReactionPreferencesC1Tests: XCTestCase {
             PresentationPreferences.savePetReactionFrequency(choice, defaults: defaults)
             XCTAssertEqual(PresentationPreferences.loadPetReactionFrequency(defaults: defaults), expected)
             XCTAssertEqual(PresentationPreferences.loadPetReactionFrequency(defaults: defaults).cooldown, gap)
+            XCTAssertEqual(choice.wandersOften, expected == .frequent)
+            XCTAssertEqual(choice.ambientInterval, expected == .discreet ? nil : expected == .moderate ? 45 : 20,
+                           "Header/legacy ambient cadence is unchanged")
             XCTAssertEqual(defaults.writes.last?.value as? String, expected.rawValue)
             XCTAssertEqual(PetReactionFrequency(level: choice.level), choice)
         }

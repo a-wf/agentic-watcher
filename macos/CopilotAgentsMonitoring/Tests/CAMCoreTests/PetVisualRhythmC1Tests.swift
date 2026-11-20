@@ -40,10 +40,12 @@ final class PetVisualRhythmC1Tests: XCTestCase {
     private func observeAmbient(
         _ rhythm: inout PetVisualRhythm, interval: TimeInterval? = 20,
         state: PetAnimationState = .running, canAnimate: Bool = true, now: TimeInterval,
+        startsOnInterval: Bool = true,
         random: (ClosedRange<Double>) -> Double = { $0.lowerBound }
     ) {
         rhythm.observeAmbient(
-            interval: interval, factualState: state, canAnimate: canAnimate, now: date(now), random: random
+            interval: interval, factualState: state, canAnimate: canAnimate, now: date(now),
+            startsOnInterval: startsOnInterval, random: random
         )
     }
 
@@ -326,6 +328,79 @@ final class PetVisualRhythmC1Tests: XCTestCase {
         XCTAssertNil(rhythm.acknowledgment, "Moving the slider to Frequent must not replay a dropped event")
         observe(&rhythm, snapshot(6, events: [event(.workAdded, 3, at: 6)]), now: 6, cooldown: 6)
         XCTAssertEqual(rhythm.acknowledgment?.startedAt, date(6))
+    }
+
+    func testCallerDrivenAmbientNeverStartsFromIntervalAndSamplesOnlyOncePerAcceptedLife() throws {
+        var rhythm = PetVisualRhythm()
+        var samples = 0
+        observe(&rhythm, snapshot(0), now: 0)
+        for time in [0.0, 5, 10, 15, 20, 25] {
+            observeAmbient(&rhythm, now: time, startsOnInterval: false, random: {
+                samples += 1
+                return $0.lowerBound
+            })
+            XCTAssertNil(rhythm.displayedCue, "The elapsed interval is not a companion opportunity")
+        }
+        XCTAssertEqual(samples, 0)
+        XCTAssertTrue(rhythm.startAmbientLife(now: date(25), random: { _ in samples += 1; return 9 }))
+        let life = try XCTUnwrap(rhythm.ambient)
+        XCTAssertEqual(life.startedAt, date(25))
+        XCTAssertEqual(life.row, .idle)
+        XCTAssertEqual(life.duration, 9)
+        XCTAssertNil(rhythm.acknowledgment, "Idle life is not a fabricated live reaction")
+        XCTAssertFalse(rhythm.startAmbientLife(now: date(25), random: { _ in samples += 1; return 3 }))
+        for time in [28.0, 33] {
+            observeAmbient(&rhythm, now: time, startsOnInterval: false)
+            XCTAssertEqual(rhythm.ambient, life)
+        }
+        for time in [34.0, 39, 44, 49] {
+            observeAmbient(&rhythm, now: time, startsOnInterval: false)
+            XCTAssertNil(rhythm.ambient, "Expiry and interval boundaries cannot create another life")
+        }
+        XCTAssertEqual(samples, 1)
+        XCTAssertTrue(rhythm.startAmbientLife(now: date(49), random: { _ in samples += 1; return 9 }))
+        XCTAssertEqual(samples, 2)
+        XCTAssertNil(rhythm.acknowledgment)
+        XCTAssertNil(rhythm.pending)
+    }
+
+    func testCallerDrivenAmbientRefusesIneligibleOrOccupiedOpportunitiesWithoutSampling() {
+        for reason in ["unchecked", "off", "hidden", "health", "locomotion", "gap", "reversal", "event", "pending"] {
+            var rhythm = PetVisualRhythm()
+            var samples = 0
+            var offeredAt = 1.0
+            observe(&rhythm, snapshot(0), now: 0)
+            if reason != "unchecked" {
+                observeAmbient(
+                    &rhythm, interval: reason == "off" ? nil : 20,
+                    state: reason == "health" ? .failed : reason == "locomotion" ? .runningLeft : .running,
+                    canAnimate: reason != "hidden", now: 0, startsOnInterval: false
+                )
+            }
+            switch reason {
+            case "gap": offeredAt = 10.001
+            case "reversal": offeredAt = -0.001
+            case "event":
+                observe(&rhythm, snapshot(1, events: [event(.workStarted, 1, at: 1)]), now: 1)
+                XCTAssertNotNil(rhythm.acknowledgment)
+            case "pending":
+                XCTAssertTrue(rhythm.startAmbientLife(now: date(0), random: { _ in samples += 1; return 9 }))
+                observe(&rhythm, snapshot(1, events: [event(.workStarted, 1, at: 1)]), now: 1)
+                XCTAssertNotNil(rhythm.pending)
+            default: break
+            }
+            let before = samples
+            let life = rhythm.ambient
+            let acknowledgment = rhythm.acknowledgment
+            let pending = rhythm.pending
+            XCTAssertFalse(rhythm.startAmbientLife(now: date(offeredAt), random: {
+                _ in samples += 1; return 9
+            }), reason)
+            XCTAssertEqual(samples, before, "\(reason): refusing an opportunity cannot sample a life")
+            XCTAssertEqual(rhythm.ambient, life, reason)
+            XCTAssertEqual(rhythm.acknowledgment, acknowledgment, reason)
+            XCTAssertEqual(rhythm.pending, pending, reason)
+        }
     }
 
     func testAmbientUsesBoundedIdleLifeOnExistingCheckCadencesWithoutCreatingEvents() throws {
