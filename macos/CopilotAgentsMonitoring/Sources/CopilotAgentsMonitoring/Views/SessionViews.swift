@@ -63,6 +63,7 @@ struct SessionsSection: View {
                 now: now,
                 toggle: { model.toggle(session) },
                 completedSort: $model.completedSubagentSort,
+                readFailures: $model.readFailures,
                 todayUsage: model.todayUsage(forSession: session.key, now: now),
                 accountingState: accountingState(now: now),
                 updatingBilling: model.displayedAccounting(now: now)?.lane.isUpdatingBilling ?? false,
@@ -108,6 +109,8 @@ struct SessionCard: View {
     let toggle: () -> Void
     /// Global completed sub-agent order (presentation preference).
     @Binding var completedSort: CompletedSubagentSort
+    /// Session-scoped acknowledgements, independent of collector state.
+    @Binding var readFailures: Set<ReadFailureIdentity>
     /// This session's Today usage records from the shared frame (exact key,
     /// uncapped); `nil` when none today or no frame (`accountingState`).
     let todayUsage: SessionTokenUsage?
@@ -120,6 +123,7 @@ struct SessionCard: View {
     /// inherited). A linked launch does not prove any process is running.
     var rtkLaunches: CopilotSRTKSessionLinks? = nil
     @State private var showCompleted = false
+    @State private var showReadFailures = false
     @State private var showDetails = false
 
     var body: some View {
@@ -140,7 +144,19 @@ struct SessionCard: View {
                         // Open and follow-up-active invocations share the
                         // active area, in observed order.
                         invocationRows(session.activeAgents)
-                        invocationRows(session.problemAgents)
+                        invocationRows(session.problemAgents.filter { !isReadFailure($0) }, allowMarkAsRead: true)
+                        let read = session.problemAgents.filter { isReadFailure($0) }
+                        if !read.isEmpty {
+                            DisclosureGroup(isExpanded: $showReadFailures) {
+                                invocationRows(read)
+                                    .padding(.top, 6)
+                            } label: {
+                                Text(verbatim: "Read failures (\(read.count))")
+                                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                            }
+                            .foregroundStyle(Theme.textSecondary)
+                            .accessibilityHint(showReadFailures ? "Collapse read failures" : "Expand read failures")
+                        }
                         let completed = session.completedAgents
                         if !completed.isEmpty {
                             completedSection(completed)
@@ -212,10 +228,25 @@ struct SessionCard: View {
         }
     }
 
-    private func invocationRows(_ invocations: [InvocationSnapshot]) -> some View {
+    private func isReadFailure(_ invocation: InvocationSnapshot) -> Bool {
+        guard let identity = ReadFailureIdentity(sessionKey: session.key, invocation: invocation) else { return false }
+        return readFailures.contains(identity)
+    }
+
+    private func markAsReadAction(_ invocation: InvocationSnapshot) -> (() -> Void)? {
+        guard let identity = ReadFailureIdentity(sessionKey: session.key, invocation: invocation) else { return nil }
+        return { _ = readFailures.insert(identity) }
+    }
+
+    private func invocationRows(
+        _ invocations: [InvocationSnapshot], allowMarkAsRead: Bool = false
+    ) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(invocations.enumerated()), id: \.element.id) { index, invocation in
-                InvocationRow(invocation: invocation, isLast: index == invocations.count - 1, now: now)
+                InvocationRow(
+                    invocation: invocation, isLast: index == invocations.count - 1, now: now,
+                    markAsRead: allowMarkAsRead ? markAsReadAction(invocation) : nil
+                )
             }
         }
     }
@@ -626,6 +657,7 @@ struct InvocationRow: View {
     let invocation: InvocationSnapshot
     let isLast: Bool
     let now: Date
+    var markAsRead: (() -> Void)? = nil
     @State private var showAssignment = false
     @State private var showDescription = false
 
@@ -655,6 +687,14 @@ struct InvocationRow: View {
                     isOpen: $showDescription
                 )
                 flags
+                if let markAsRead {
+                    Button("Mark as read", action: markAsRead)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .accessibilityLabel("Mark as read")
+                        .accessibilityHint("Move this failed sub-agent to Read failures in this session")
+                }
             }
             .padding(.bottom, isLast ? 0 : 10)
         }

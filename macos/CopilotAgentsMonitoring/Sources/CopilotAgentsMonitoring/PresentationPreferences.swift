@@ -1,5 +1,25 @@
 import Foundation
 
+/// Presentation identity only, never an agent's mutable name or ordinal.
+/// Collector IDs use the session key and stable tool-call digest, including
+/// terminal records whose start was not observed.
+///
+/// This file stays Foundation-only (app-source harnesses compile it without
+/// CAMCore). The eligibility initializer `init?(sessionKey:invocation:)` is in
+/// `ReadFailureIdentity+Invocation.swift`; the explicit decoder below keeps
+/// the memberwise initializer unsynthesized, so identities are created only
+/// by that check or by decoding stored preferences.
+struct ReadFailureIdentity: Codable, Hashable {
+    let sessionKey: String
+    let invocationID: String
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sessionKey = try container.decode(String.self, forKey: .sessionKey)
+        invocationID = try container.decode(String.self, forKey: .invocationID)
+    }
+}
+
 /// Presentation only; independent of numeric collector settings and history.
 /// Injectable defaults keep synthetic preference checks out of the user's suite.
 enum PresentationPreferences {
@@ -16,6 +36,25 @@ enum PresentationPreferences {
     /// Completed sub-agent order (CAMCore `CompletedSubagentSort`), one
     /// global choice; absent or unknown loads as newest first.
     static let completedSubagentSortKey = "completedSubagentSort.v1"
+    /// Read failures remain failures in collector history. Only stable
+    /// session/invocation identities are stored here, never session payloads.
+    static let readFailuresKey = "readFailures.v1"
+
+    static func loadReadFailures(defaults: UserDefaults = .standard) -> Set<ReadFailureIdentity> {
+        guard let data = defaults.data(forKey: readFailuresKey),
+              let identities = try? JSONDecoder().decode([ReadFailureIdentity].self, from: data) else { return [] }
+        return Set(identities.filter { !$0.sessionKey.isEmpty && !$0.invocationID.isEmpty })
+    }
+
+    static func saveReadFailures(_ value: Set<ReadFailureIdentity>, defaults: UserDefaults = .standard) {
+        let identities = value.sorted {
+            if $0.sessionKey != $1.sessionKey { return $0.sessionKey < $1.sessionKey }
+            return $0.invocationID < $1.invocationID
+        }
+        guard let data = try? JSONEncoder().encode(identities) else { return }
+        defaults.set(data, forKey: readFailuresKey)
+    }
+
     /// Optional global RTK diagnostics card (Tokens › Home), off by default.
     /// Only this boolean is stored: no executable path, approval or RTK data
     /// (the latest RTK snapshot lives in memory only).

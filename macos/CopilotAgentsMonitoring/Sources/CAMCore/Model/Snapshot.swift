@@ -524,6 +524,9 @@ public struct MonitorSnapshot: Sendable {
     public let store: StoreStatus
     public let backfillInProgress: Bool
     public let settings: MonitorSettings
+    /// Memory-only pet activity projection (no session keys; see
+    /// `PetActivity.swift`). Never affects counts, coverage or accounting.
+    public var petActivity: PetActivityFrame = .empty
 
     public var openInvocations: Int { sessions.reduce(0) { $0 + $1.openInvocations } }
     public var followUpActiveInvocations: Int { sessions.reduce(0) { $0 + $1.followUpActiveInvocations } }

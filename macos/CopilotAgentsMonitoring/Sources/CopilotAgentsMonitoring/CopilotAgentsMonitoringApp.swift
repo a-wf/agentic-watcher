@@ -19,12 +19,21 @@ struct CopilotAgentsMonitoringApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusController: StatusPopoverController?
+    /// Optional pet; independent of `AppModel` and the collector.
+    private var pets: PetController?
+    /// Optional floating desktop pet (off by default); shares `pets`.
+    private var floatingPet: FloatingPetCoordinator?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Menu-bar accessory: no Dock icon or automatic main window. A SwiftPM
         // executable has no Info.plist, so LSUIElement cannot be used here.
         NSApp.setActivationPolicy(.accessory)
-        statusController = StatusPopoverController(model: AppModel())
+        let model = AppModel()
+        let pets = PetController()
+        self.pets = pets
+        let floatingPet = FloatingPetCoordinator(pets: pets, activity: .model(model))
+        self.floatingPet = floatingPet
+        statusController = StatusPopoverController(model: model, pets: pets, floatingPet: floatingPet)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -32,6 +41,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // The floating pet goes first (panel, clock, observers), so nothing
+        // reacts to the pet shutdown below. Quit has already stopped the
+        // collector (`AppModel.quit()`) before termination.
+        floatingPet?.shutdown()
+        pets?.shutdown()
         statusController?.shutdown()
         statusController = nil
     }
@@ -47,10 +61,14 @@ private final class PopoverPresentation: ObservableObject {
 private struct PopoverPanel: View {
     @ObservedObject var model: AppModel
     @ObservedObject var presentation: PopoverPresentation
+    let pets: PetController
+    let floatingPet: FloatingPetCoordinator
     let togglePin: () -> Void
 
     var body: some View {
         PanelView(model: model, isPinned: presentation.isPinned, togglePin: togglePin)
+            .environmentObject(pets)
+            .environmentObject(floatingPet)
     }
 }
 
@@ -106,6 +124,7 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
     }
 
     private let model: AppModel
+    private let pets: PetController
     private let presentation = PopoverPresentation()
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = NSPopover()
@@ -115,15 +134,16 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
     private var anchorPanel: PopoverAnchorPanel?
     private var isReanchoring = false
 
-    init(model: AppModel) {
+    init(model: AppModel, pets: PetController, floatingPet: FloatingPetCoordinator) {
         self.model = model
+        self.pets = pets
         super.init()
 
         popover.behavior = .transient
         popover.delegate = self
         popover.contentSize = NSSize(width: PanelView.contentWidth, height: PanelView.contentHeight)
         popover.contentViewController = NSHostingController(rootView:
-            PopoverPanel(model: model, presentation: presentation) { [weak self] in
+            PopoverPanel(model: model, presentation: presentation, pets: pets, floatingPet: floatingPet) { [weak self] in
                 self?.togglePin()
             }
         )
@@ -307,6 +327,8 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
     }
 
     func popoverDidShow(_ notification: Notification) {
+        // The pet animates only while the popover is shown.
+        pets.setPopoverVisible(true)
         removeEscapeMonitor()
         // Local only: never observes another app's keyboard. A Tokens detail
         // popover has its own key window and gets Escape first, not its parent.
@@ -332,6 +354,7 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
     }
 
     private func resetClosedPresentation() {
+        pets.setPopoverVisible(false)
         removeEscapeMonitor()
         removeAnchorPanel()
         openingAnchor = nil
@@ -348,6 +371,7 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
     }
 
     func shutdown() {
+        pets.setPopoverVisible(false)
         popover.close()
         removeEscapeMonitor()
         removeAnchorPanel()

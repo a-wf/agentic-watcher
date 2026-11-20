@@ -10,14 +10,20 @@
 // background requests; no session/model IDs, prompts or usage data are sent; see
 // Sources/CAMCore/Pricing/ModelPricingService.swift), and the public GitHub release
 // listing only on Settings' "Check for Updates" press (no automatic requests or
-// asset downloads; see Sources/CAMCore/Updates/ReleaseUpdates.swift). Process execution has one
+// asset downloads; see Sources/CAMCore/Updates/ReleaseUpdates.swift).
+// The optional pet panel adds one more manual-only exception: after explicit
+// "Look Up" / "Download & Add" presses, the fixed Petdex manifest and one approved
+// pet ZIP (exact hosts, bounded; see Sources/CAMCore/Pets/PetdexRemote.swift).
+// Process execution has one
 // narrow, opt-in exception: the optional RTK diagnostics card runs a user-approved
 // `rtk gain --all --format json` once per explicit "Refresh RTK" press (no shell,
 // minimal environment, bounded; see Sources/CAMCore/Diagnostics/). No third-party code
 // dependencies: only Apple system frameworks/libraries (Foundation, Darwin, CryptoKit,
-// CoreServices/FSEvents, SQLite3, SwiftUI, AppKit).
+// CoreServices/FSEvents, SQLite3, SwiftUI, AppKit; Compression and ImageIO for
+// pet ZIP/spritesheet validation).
 //
-// Tests: `Tests/CAMCoreTests` (synthetic fixtures only); run with `swift test`.
+// Tests: `Tests/CAMCoreTests` and the headless app-presentation checks in
+// `Tests/AppPresentationTests` (synthetic fixtures only); run with `swift test`.
 
 import PackageDescription
 
@@ -49,6 +55,12 @@ let package = Package(
         .testTarget(
             name: "CAMCoreTests",
             dependencies: ["CAMCore"]
+        ),
+        // Headless app-presentation checks (pet controller, floating pet,
+        // multi-ZIP import, read failures); no rendered UI or GUI host.
+        .testTarget(
+            name: "AppPresentationTests",
+            dependencies: ["CopilotAgentsMonitoring", "CAMCore"]
         )
     ]
 )

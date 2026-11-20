@@ -1,0 +1,501 @@
+import AppKit
+import CAMCore
+import SwiftUI
+
+/// Header button between Tokens and Pin: the selected pet (one frame of
+/// the row for the current watcher activity) or a paw symbol. It animates
+/// only while the menu-bar popover is open and Reduce Motion is off; with
+/// Reduce Motion the first frame of the row is shown. The optional floating
+/// desktop pet (off by default, toggled in the pet panel) is a separate
+/// surface, see `FloatingPetCoordinator`.
+///
+/// The controllers are injected as environment objects by the popover host
+/// (`CopilotAgentsMonitoringApp.swift`), so `AppModel` stays unchanged.
+struct PetHeaderButton: View {
+    @ObservedObject var model: AppModel
+    @EnvironmentObject private var pets: PetController
+    @EnvironmentObject private var floatingPet: FloatingPetCoordinator
+    let now: Date
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    static let size = CGSize(width: 22, height: 24)
+
+    var body: some View {
+        let presentation = Self.presentation(model: model, now: now)
+        Button {
+            pets.showsManager.toggle()
+        } label: {
+            PetSpriteView(
+                sheet: pets.displaySheet, state: presentation.state,
+                animate: pets.popoverVisible && !reduceMotion
+            )
+            .frame(width: Self.size.width, height: Self.size.height)
+            .overlay(alignment: .topTrailing) {
+                if pets.needsAttention {
+                    Circle().fill(Theme.warning).frame(width: 6, height: 6).accessibilityHidden(true)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .help(helpText(presentation))
+        .accessibilityLabel(accessibilityText(presentation))
+        .accessibilityHint("Shows the pet panel: load, select, hide or remove pets.")
+        .popover(isPresented: $pets.showsManager, arrowEdge: .bottom) {
+            PetManagerView(pets: pets, floatingPet: floatingPet, presentation: presentation)
+        }
+    }
+
+    static func presentation(model: AppModel, now: Date) -> PetActivityPresentation {
+        PetActivityResolver.resolve(
+            frame: model.snapshot?.petActivity, generatedAt: model.snapshot?.generatedAt,
+            pollIntervalSeconds: model.settings.pollIntervalSeconds, now: now
+        )
+    }
+
+    private func helpText(_ presentation: PetActivityPresentation) -> String {
+        guard let pet = pets.library.selected, pets.library.showsPet else {
+            return "Pets: \(presentation.headline). Click to load or choose a pet."
+        }
+        return "\(pet.displayName): \(presentation.headline) — \(presentation.detail)"
+    }
+
+    private func accessibilityText(_ presentation: PetActivityPresentation) -> String {
+        let attention = pets.needsAttention ? ", action needed" : ""
+        guard let pet = pets.library.selected, pets.library.showsPet else {
+            return "Pets, no pet shown, watcher \(presentation.headline)\(attention)"
+        }
+        return "Pet \(pet.displayName), \(presentation.state.displayName) animation, watcher \(presentation.headline)\(attention)"
+    }
+}
+
+/// One canonical frame of `state`'s row. `TimelineView` only while
+/// `animate`; otherwise a static first frame.
+struct PetSpriteView: View {
+    let sheet: PetSpriteSheet?
+    let state: PetAnimationState
+    let animate: Bool
+
+    var body: some View {
+        if let sheet {
+            if animate {
+                TimelineView(.animation(minimumInterval: 1.0 / 20, paused: false)) { context in
+                    frame(sheet, index: state.frameIndex(elapsed: context.date.timeIntervalSinceReferenceDate))
+                }
+            } else {
+                frame(sheet, index: 0)
+            }
+        } else {
+            Image(systemName: "pawprint")
+                .resizable()
+                .scaledToFit()
+                .padding(3)
+                .foregroundStyle(Theme.textSecondary)
+        }
+    }
+
+    @ViewBuilder
+    private func frame(_ sheet: PetSpriteSheet, index: Int) -> some View {
+        if let image = sheet.frame(state, index: index) {
+            Image(decorative: image, scale: 1)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(CGFloat(PetAtlas.cellWidth) / CGFloat(PetAtlas.cellHeight), contentMode: .fit)
+        } else {
+            Image(systemName: "pawprint").resizable().scaledToFit().padding(3)
+        }
+    }
+}
+
+/// Pet popover: current pet + attribution, local library (select, hide,
+/// remove), and the single "Load a Pet" entry point (ZIP file or Petdex
+/// page address). No store browsing.
+struct PetManagerView: View {
+    @ObservedObject var pets: PetController
+    @ObservedObject var floatingPet: FloatingPetCoordinator
+    let presentation: PetActivityPresentation
+    @State private var pendingRemoval: String?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                current
+                Divider().overlay(Theme.stroke)
+                libraryList
+                    .disabled(pets.isBusy)
+                Divider().overlay(Theme.stroke)
+                importSection
+            }
+            .padding(12)
+        }
+        .frame(width: 340, height: 460)
+        .background(Theme.background)
+        .foregroundStyle(Theme.textPrimary)
+        .environment(\.colorScheme, .dark)
+    }
+
+    // MARK: Current pet
+
+    private var current: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 10) {
+                PetSpriteView(sheet: pets.displaySheet, state: presentation.state, animate: false)
+                    .frame(width: 48, height: 52)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: pets.library.selected?.displayName ?? "No pet selected")
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    Text(verbatim: "\(presentation.headline) · \(presentation.state.displayName)")
+                        .font(.system(size: 11, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                    Text(verbatim: presentation.detail)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Theme.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            Toggle("Show pet in the header", isOn: Binding(
+                get: { pets.library.showsPet },
+                set: { pets.setShowsPet($0) }
+            ))
+            .toggleStyle(.checkbox)
+            .font(.system(size: 11))
+            .disabled(pets.isBusy)
+            Toggle("Show pet on the desktop", isOn: Binding(
+                get: { floatingPet.isEnabled },
+                set: { floatingPet.setEnabled($0) }
+            ))
+            .toggleStyle(.checkbox)
+            .font(.system(size: 11))
+            .help("Shows the selected pet at the bottom-right of the screen, above app windows.")
+            .accessibilityHint("Shows the selected pet on the desktop. Clicks pass through it.")
+            if floatingPet.isEnabled {
+                note(pets.library.selected == nil
+                     ? "Select a pet to show it on the desktop."
+                     : "Shown bottom-right above app windows (not over full-screen apps or system menus). Clicks pass through; it never takes focus.")
+            }
+            if let error = pets.sheetError, pets.library.showsPet || floatingPet.isEnabled {
+                warning(error)
+            }
+            if let error = pets.libraryError {
+                warning(error)
+            }
+            switch pets.library.status {
+            case .ready: EmptyView()
+            case .memoryOnly: note("Pets are kept in memory only on this Mac (no storage folder).")
+            case .unreadable: warning("The saved pet list could not be read or is missing. Earlier pet data stays on this Mac and is not deleted; your next change starts a new list and keeps any unreadable list aside.")
+            case .unavailable: warning("The pet storage folder is unavailable; pets cannot be saved.")
+            }
+            if let pet = pets.library.selected {
+                PetAttributionView(record: pet)
+            }
+        }
+    }
+
+    // MARK: Library
+
+    private var libraryList: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: "Your pets (\(pets.library.pets.count) of \(PetLibraryStore.maxPets))")
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(Theme.textSecondary)
+            if pets.library.pets.isEmpty {
+                note(pets.libraryLoaded ? "No pets yet. Use Load a Pet to add one." : "Loading…")
+            }
+            ForEach(pets.library.pets) { pet in
+                row(pet)
+            }
+        }
+    }
+
+    private func row(_ pet: PetRecord) -> some View {
+        let selected = pets.library.selectedID == pet.id
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Button {
+                    pets.select(selected ? nil : pet.id)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                        Text(verbatim: pet.displayName).lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(verbatim: pet.source.kind == .petdex ? "Petdex" : "Local ZIP")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(Theme.textTertiary)
+                        Label("License unknown", systemImage: "exclamationmark.triangle")
+                            .labelStyle(.iconOnly)
+                            .foregroundStyle(Theme.warning)
+                            .help("License unknown")
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(pet.displayName), \(pet.source.kind == .petdex ? "from Petdex" : "from a local ZIP"), license unknown\(selected ? ", selected" : "")")
+                .accessibilityHint(selected ? "Deselects this pet" : "Shows this pet in the header")
+                Button {
+                    pendingRemoval = pendingRemoval == pet.id ? nil : pet.id
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .help("Remove \(pet.displayName)")
+                .accessibilityLabel("Remove \(pet.displayName)")
+            }
+            .font(.system(size: 11.5))
+            if pendingRemoval == pet.id {
+                HStack(spacing: 8) {
+                    Text("Remove this pet and its stored image?")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Theme.textSecondary)
+                    Spacer()
+                    Button("Cancel") { pendingRemoval = nil }
+                    Button("Remove", role: .destructive) {
+                        pendingRemoval = nil
+                        pets.remove(pet.id)
+                    }
+                }
+                .font(.system(size: 10.5))
+                .buttonStyle(.borderless)
+            }
+        }
+    }
+
+    // MARK: Import
+
+    @ViewBuilder
+    private var importSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            switch pets.phase {
+            case .idle:
+                EmptyView()
+            case .enteringURL:
+                urlEntry
+            case .working(let status):
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(verbatim: status).font(.system(size: 11)).foregroundStyle(Theme.textSecondary)
+                    Spacer()
+                    if !pets.isPublishing {
+                        Button("Cancel") { pets.dismissImport() }.buttonStyle(.borderless)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+            case .reviewLocal(let package):
+                reviewLocal(package)
+            case .reviewLocalBatch(let urls):
+                reviewLocalBatch(urls)
+            case .reviewPetdex(let listing):
+                reviewPetdex(listing)
+            case .failed(let message):
+                warning(message)
+                Button("Dismiss") { pets.dismissImport() }.buttonStyle(.borderless).font(.system(size: 11))
+            case .added(let name):
+                Label("Added “\(name)” and selected it.", systemImage: "checkmark.circle")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.success)
+            case .batchFinished(let summary, let failures):
+                note(summary)
+                ForEach(Array(failures.enumerated()), id: \.offset) { _, message in
+                    warning(message)
+                }
+                Button("Done") { pets.dismissImport() }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11))
+            }
+            if pets.library.isFull {
+                note("The library holds \(PetLibraryStore.maxPets) pets. Remove one to load another.")
+            }
+            Menu {
+                Button("From ZIP File…") { pets.chooseZipFile() }
+                Button("From Petdex Page Address…") { pets.beginURLEntry() }
+            } label: {
+                Label("Load a Pet…", systemImage: "plus.circle")
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(!pets.canStartImport)
+            .accessibilityLabel("Load a Pet")
+            .accessibilityHint("Choose one or several pet ZIP files on this Mac, or enter a Petdex pet page address. Nothing is downloaded until you approve it.")
+        }
+    }
+
+    private var urlEntry: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Petdex pet page address")
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+            TextField("https://petdex.dev/pets/…", text: $pets.urlText)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11, design: .monospaced))
+                .onSubmit { pets.lookUp() }
+                .accessibilityLabel("Petdex pet page address")
+            if let error = pets.urlError {
+                warning(error)
+            }
+            note("Look Up reads the public Petdex manifest once (petdex.dev, redirected only to assets.petdex.dev). Nothing else is sent.")
+            HStack {
+                Button("Cancel") { pets.dismissImport() }
+                Spacer()
+                Button("Look Up") { pets.lookUp() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(pets.urlText.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            .font(.system(size: 11))
+        }
+    }
+
+    private func reviewLocal(_ package: ValidatedPetPackage) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: "Add “\(package.displayName)”?")
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+            detail("Source", "Local ZIP file (its location is not stored)")
+            detail("Atlas", "Version \(package.atlasVersion.rawValue), \(package.sourceWidth)×\(package.sourceHeight) px")
+            if let id = package.packageIdentifier { detail("pet.json “id”", id) }
+            if let description = package.description { detail("pet.json “description”", description) }
+            if let credit = package.declaredCredit { detail("pet.json “\(credit.field)” (self-declared, unverified)", credit.value) }
+            if let license = package.declaredLicense { detail("pet.json “license” (self-declared, unverified)", license.value) }
+            licenseNotice
+            confirmButtons(action: "Add Pet") { pets.confirmLocal() }
+        }
+    }
+
+    private func reviewLocalBatch(_ urls: [URL]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: "Add pets from \(urls.count) ZIP files?")
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+            detail("Source", "Local ZIP files (names and locations are not stored)")
+            ForEach(Array(urls.enumerated()), id: \.offset) { index, url in
+                Text(verbatim: "\(index + 1). \(PetController.localFileLabel(url))")
+                    .font(.system(size: 10.5))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            note("Each ZIP is checked and saved separately after Add. Invalid ZIPs are skipped and reported. There is room for \(PetLibraryStore.maxPets - pets.library.pets.count) more pets; only the first successfully added pet is selected.")
+            note("Cancel stops the remaining ZIPs, but keeps pets already saved. Cancel is unavailable during each atomic save.")
+            batchLicenseNotice
+            confirmButtons(action: "Add Pets") { pets.confirmLocalBatch() }
+        }
+    }
+
+    private func reviewPetdex(_ listing: PetdexListing) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: "Download “\(listing.displayName)” from Petdex?")
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+            detail("Page", PetdexURLPolicy.pageURL(slug: listing.slug)?.absoluteString ?? listing.slug)
+            detail("Manifest “submittedBy”", listing.submittedBy ?? "not provided")
+            note("“submittedBy” is the submitter name from the Petdex manifest. The Petdex page may show different attribution. Neither is a license.")
+            if let kind = listing.kind { detail("Manifest “kind”", kind) }
+            detail("ZIP", listing.archiveURL.absoluteString)
+            licenseNotice
+            confirmButtons(action: "Download & Add") { pets.approveDownload() }
+        }
+    }
+
+    private var licenseNotice: some View {
+        usageNotice(
+            notice: "No license is provided for this artwork. It will be stored privately on this Mac and shown only in this app; it is never shared or redistributed.",
+            acknowledgment: "I have permission to use this pet locally, or will use it only for my own local display."
+        )
+    }
+
+    private var batchLicenseNotice: some View {
+        usageNotice(
+            notice: "No verified license is provided for the artwork in these ZIPs. It will be stored privately on this Mac and shown only in this app; it is never shared or redistributed.",
+            acknowledgment: "For every selected pet, I have permission to use it locally, or will use it only for my own local display."
+        )
+    }
+
+    private func usageNotice(notice: String, acknowledgment: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label("License: unknown", systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Theme.warning)
+            Text(verbatim: notice)
+                .font(.system(size: 10.5))
+                .foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Toggle(acknowledgment, isOn: $pets.acknowledgesUnknownLicense)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 10.5))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func confirmButtons(action: String, perform: @escaping () -> Void) -> some View {
+        HStack {
+            Button("Cancel") { pets.dismissImport() }
+            Spacer()
+            Button(action, action: perform)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!pets.acknowledgesUnknownLicense || !pets.canStartImport)
+        }
+        .font(.system(size: 11))
+    }
+
+    // MARK: Helpers
+
+    private func detail(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(verbatim: label).font(.system(size: 9.5, weight: .medium)).foregroundStyle(Theme.textTertiary)
+            Text(verbatim: value).font(.system(size: 10.5)).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(verbatim: text)
+            .font(.system(size: 10.5))
+            .foregroundStyle(Theme.textTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func warning(_ text: String) -> some View {
+        Label {
+            Text(verbatim: text).fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: "exclamationmark.triangle")
+        }
+        .font(.system(size: 10.5))
+        .foregroundStyle(Theme.warning)
+    }
+}
+
+/// Stored attribution for the selected pet, labelled by origin.
+struct PetAttributionView: View {
+    let record: PetRecord
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Label("License: unknown", systemImage: "exclamationmark.triangle")
+                .foregroundStyle(Theme.warning)
+            line("Local use confirmed \(Format.dateTime(record.usageConfirmedAt)); stored privately on this Mac.")
+            if let license = record.declaredLicense {
+                line("pet.json “license” (self-declared, unverified): \(license.value)")
+            }
+            if let credit = record.declaredCredit {
+                line("pet.json “\(credit.field)” (self-declared, unverified): \(credit.value)")
+            }
+            if let id = record.packageIdentifier {
+                line("pet.json “id”: \(id)")
+            }
+            switch record.source.kind {
+            case .localArchive:
+                line("Source: local ZIP file, added \(Format.dateTime(record.importedAt)) (location not stored).")
+            case .petdex:
+                if let petdex = record.source.petdex {
+                    line("Source: Petdex \(petdex.pageURL), downloaded \(Format.dateTime(petdex.downloadedAt)).")
+                    line("Petdex manifest “submittedBy”: \(petdex.submittedBy ?? "not provided") (submitter name; the Petdex page may show different attribution; not a license).")
+                    line("Petdex manifest “displayName”: \(petdex.manifestDisplayName)")
+                }
+            }
+        }
+        .font(.system(size: 10.5))
+        .textSelection(.enabled)
+    }
+
+    private func line(_ text: String) -> some View {
+        Text(verbatim: text)
+            .foregroundStyle(Theme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}

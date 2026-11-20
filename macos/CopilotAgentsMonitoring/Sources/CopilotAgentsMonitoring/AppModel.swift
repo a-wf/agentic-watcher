@@ -132,6 +132,14 @@ final class AppModel: ObservableObject {
 
     // MARK: Agents tab presentation
 
+    /// Local acknowledgements affect presentation only, not lifecycle or counts.
+    @Published var readFailures: Set<ReadFailureIdentity> = PresentationPreferences.loadReadFailures() {
+        didSet {
+            guard readFailures != oldValue else { return }
+            PresentationPreferences.saveReadFailures(readFailures)
+        }
+    }
+
     /// Order of each session's completed sub-agents; one global persisted
     /// choice (`completedSubagentSort.v1`).
     @Published var completedSubagentSort: CompletedSubagentSort {

@@ -25,6 +25,9 @@ public final class Collector {
     private var settings: MonitorSettings
 
     private var details = TransientDetailCache()
+    /// Pet activity marks (type/agentId-presence/timestamp only), memory
+    /// only, merged after each slice's store commit (see `PetActivity.swift`).
+    private var petActivity = PetActivityProjection()
     private var sessionTitles: [String: WorkspaceTitle] = [:]
     private var lastTitleKey: String?
     /// Saved names from `~/.copilot-sessions`, exact eligible session keys
@@ -120,6 +123,7 @@ public final class Collector {
         }
         storeStatus = baseStoreStatus
         details.removeAll()
+        petActivity.removeAll()
         sessionTitles.removeAll()
         lastTitleKey = nil
         clearSavedNames(status: .notChecked)
@@ -1043,6 +1047,8 @@ public final class Collector {
 
         var delta = IngestDelta()
         var counters = SourceCounters()
+        // Pet activity for this slice; applied only if the commit succeeds.
+        var activity = PetActivityObserver()
         let sessionKey = file.sessionKey
         if file.kind == .sessionEvents, let sessionKey {
             // Follow-up signals fold onto the stored state in event order.
@@ -1088,6 +1094,7 @@ public final class Collector {
                                 object, sessionKey: sessionKey, delta: &delta, details: &details,
                                 counters: &counters, now: now
                             )
+                            activity.observe(object, now: now)
                         }
                     case .otel:
                         OTelSpanAdapter.apply(object, delta: &delta, dedup: &stagedDedup, counters: &counters)
@@ -1136,6 +1143,9 @@ public final class Collector {
                 delta: delta, cursor: cursor, key: key, at: now, lifecycleReadFromStartSessionKey: fromStart
             )
             spanDedup = stagedDedup
+            if file.kind == .sessionEvents, let sessionKey {
+                petActivity.commit(activity, sessionKey: sessionKey, now: now)
+            }
             outcome.cursor = cursor
             outcome.committedData = !delta.isEmpty
             if case .writeFailed = storeStatus {
@@ -1466,7 +1476,7 @@ public final class Collector {
             .map { UsageLine(basis: $0.basis, sessionKey: $0.sessionKey.isEmpty ? nil : $0.sessionKey, model: $0.model.isEmpty ? nil : $0.model, totals: $0.totals) }
             .sorted { ($0.totals.facts, $0.id) > ($1.totals.facts, $1.id) }
 
-        return MonitorSnapshot(
+        var snapshot = MonitorSnapshot(
             generatedAt: now,
             passDuration: passDuration,
             lastNewDataAt: lastNewDataAt,
@@ -1481,6 +1491,16 @@ public final class Collector {
             backfillInProgress: backfillInProgress,
             settings: settings
         )
+        let ingestionPaused: Bool
+        if case .writeFailed = storeStatus { ingestionPaused = true } else { ingestionPaused = false }
+        snapshot.petActivity = petActivity.frame(
+            now: now,
+            seeds: sessions.map {
+                PetActivityProjection.Seed(sessionKey: $0.key, lifecycle: $0.mainLifecycle)
+            },
+            ingestionPaused: ingestionPaused
+        )
+        return snapshot
     }
 
     private func buildSession(

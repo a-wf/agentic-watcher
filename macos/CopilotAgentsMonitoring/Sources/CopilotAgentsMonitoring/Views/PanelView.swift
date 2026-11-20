@@ -136,6 +136,9 @@ private struct HeaderView: View {
                 .help(model.panelTab == .tokens ? "Show agents" : "Show token usage")
                 .accessibilityLabel(model.panelTab == .tokens ? "Show agents" : "Show token usage")
                 .keyboardShortcut("t")
+                // Pet (between Tokens and Pin): animates only while this
+                // popover is open; see Pets/PetViews.swift.
+                PetHeaderButton(model: model, now: context.date)
                 Button(action: togglePin) {
                     Image(systemName: isPinned ? "pin.slash" : "pin")
                 }
