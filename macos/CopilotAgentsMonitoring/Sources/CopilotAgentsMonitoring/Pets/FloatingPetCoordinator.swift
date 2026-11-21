@@ -1095,6 +1095,9 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
 
     private func setCapturesPointer(_ captures: Bool) {
         guard captures != capturesPointer else { return }
+        // Actions availability reads this: announce real transitions only
+        // (not `@Published`, which would also fire on unchanged writes).
+        objectWillChange.send()
         capturesPointer = captures
         surface?.setCapturesPointer(captures)
         refreshActivity()

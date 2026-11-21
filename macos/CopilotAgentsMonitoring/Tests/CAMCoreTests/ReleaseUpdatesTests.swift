@@ -89,7 +89,8 @@ final class ReleaseUpdatesTests: XCTestCase {
         let labels = [
             "0.1.0-alpha", "0.1.0-alpha.1", "0.1.0-alpha.beta", "0.1.0-beta",
             "0.1.0-beta.2", "0.1.0-beta.9", "0.1.0-beta.10", "0.1.0-beta.11",
-            "0.1.0-rc.1", "0.1.0", "0.1.1-alpha", "0.1.1", "0.2.0", "0.10.0",
+            "0.1.0-rc.1", "0.1.0", "0.1.1-alpha", "0.1.1", "0.2.0",
+            "0.2.1-beta.1", "0.2.1", "0.10.0",
             "1.0.0", "2.0.0", "10.0.0"
         ]
         let versions = try labels.map { try XCTUnwrap(ReleaseVersion($0)) }
@@ -180,7 +181,35 @@ final class ReleaseUpdatesTests: XCTestCase {
                      "The numeric bundle version is still not an exact release identity")
     }
 
-    func testReleasePreparationParsersSupportBothCoresKeepDefaultsAndRejectUnsafeLabels() throws {
+    func testZeroTwoOnePreparedIdentityAndReleaseSelectionUpgradeZeroTwoWithoutNetwork() throws {
+        for label in ["0.2.1-beta.1", "0.2.1"] {
+            let installed = InstalledRelease(releaseLabel: label, shortVersion: "0.2.1", build: "1")
+            XCTAssertEqual(installed.version?.label, label)
+            XCTAssertEqual(installed.bundleDescription, "Bundle 0.2.1 (build 1)")
+        }
+        let old = InstalledRelease(releaseLabel: "0.2.0", shortVersion: "0.2.0", build: "1")
+        let beta = try ReleaseUpdates.select(from: json([
+            release("0.2.0"), release("0.2.1-beta.1"),
+            release("0.2.1", assets: [asset("0.2.0")])
+        ]))
+        XCTAssertEqual(beta.version.label, "0.2.1-beta.1", "A mismatched old ZIP cannot make the stable release eligible")
+        XCTAssertTrue(beta.isPrerelease)
+        XCTAssertTrue(beta.comparison(to: old.version) == .newerAvailable)
+        XCTAssertEqual(beta.pageURL.absoluteString,
+                       "https://github.com/a-wf/agentic-watcher/releases/tag/v0.2.1-beta.1")
+        let stable = try ReleaseUpdates.select(from: json([
+            release("0.2.1-beta.1"), release("0.2.0"), release("0.2.1")
+        ]))
+        XCTAssertEqual(stable.version.label, "0.2.1")
+        XCTAssertFalse(stable.isPrerelease)
+        XCTAssertTrue(stable.comparison(to: old.version) == .newerAvailable)
+        XCTAssertTrue(stable.comparison(to: beta.version) == .newerAvailable)
+        XCTAssertTrue(stable.comparison(to: ReleaseVersion("0.2.1")) == .current)
+        XCTAssertNil(InstalledRelease(releaseLabel: nil, shortVersion: "0.2.1", build: "1").version,
+                     "The numeric bundle version is still not an exact release identity")
+    }
+
+    func testReleasePreparationParsersSupportThreeCoresKeepDefaultsAndRejectUnsafeLabels() throws {
         let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let home = try SyntheticHome(createRoots: false)
@@ -219,7 +248,7 @@ final class ReleaseUpdatesTests: XCTestCase {
             XCTAssertEqual(defaults.0, 0, defaults.1)
             XCTAssertEqual(defaults.1, name == "install-app.sh" ? "|0.1.0\n" : "0.1.0-beta.1|0.1.0\n")
             for label in [
-                "0.1.0", "0.1.0-beta.1", "0.2.0", "0.2.0-beta.1",
+                "0.1.0", "0.1.0-beta.1", "0.2.0", "0.2.0-beta.1", "0.2.1", "0.2.1-beta.1",
                 "0.2.0-0", "0.2.0-beta.01a", "0.2.0-" + String(repeating: "a", count: 122)
             ] {
                 let result = try run(arguments(label))
@@ -229,7 +258,7 @@ final class ReleaseUpdatesTests: XCTestCase {
                 XCTAssertNotNil(ReleaseVersion(label), "The script's accepted identity must be accepted by Swift")
             }
             for label in [
-                "0.3.0", "0.2.1", "v0.2.0", "0.2.0+build.1", "0.2.0-beta.01",
+                "0.3.0", "0.2.2", "v0.2.0", "0.2.0+build.1", "0.2.0-beta.01",
                 "0.1.0-beta.01", "0.2.0-β", "0.2.0-beta..1", "0.2.0\n",
                 "0.2.0-" + String(repeating: "a", count: 123)
             ] {
