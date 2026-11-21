@@ -2,10 +2,10 @@ import CAMCore
 import SwiftUI
 
 // Small original drawings ("graffiti") that restate the context a desktop
-// pet cue already carries. They are drawn here with SwiftUI paths only (no
-// emoji, system symbols, fonts, images or external resources) and never
+// pet cue already carries. They use SwiftUI paths, except Oops' Apple
+// emoji, and never
 // create a claim of their own:
-// - Work: a small gear — a Running event cue (work started/added, a
+// - Work: a small drawn laptop — a Running event cue (work started/added, a
 //   sub-agent start of another/unknown type) or a local-model `work` pose.
 // - Review: a magnifier with two strokes — a `review`-type sub-agent start
 //   (exact local list) or a local-model `review` pose.
@@ -15,10 +15,12 @@ import SwiftUI
 //   verified completion, the local-model `jump` pose, the spontaneous hop,
 //   the Actions preview). Stars mean "a jump", never "a completion"; the
 //   log still tells events and gestures apart.
-// - Wave: three short coloured strokes radiating beside the pet, like a
+// - Wave: three short warm-yellow strokes radiating beside the pet, like a
 //   greeting — the spontaneous wave and the Actions preview of Wave only.
 //   Never an exclamation mark, never an alert.
-// - Oops: a water drop and a small flame — the Oops for rapid clicks.
+// - Oops: 💦 and 🔥 on opposite sides, swapping every 0.6 s during the
+//   existing finite cue, splashes always higher and fire always lower —
+//   the Oops for rapid clicks.
 // - Attention: a drawn exclamation mark, reserved exclusively for a verified
 //   request for the user's action. No source provides one yet, so nothing
 //   produces it today: never with Wave (a spontaneous gesture, live or
@@ -27,8 +29,8 @@ import SwiftUI
 // scope accent of the local-model `focus` expression is separate and
 // unchanged. Drawn inside the panel bounds (so the transparent panel never
 // clips them), never hit-tested (the pointer mask stays the sprite's own),
-// shown and hidden with their cue, static (no extra animation, so Reduce
-// Motion — which hides cues — adds nothing either).
+// shown and hidden with their cue. Only Oops changes within its cue;
+// Reduce Motion hides all cues and marks as before.
 
 /// One small drawing for a cue (see file comment).
 enum PetCueMark: String, Equatable, CaseIterable {
@@ -74,19 +76,19 @@ enum PetCueMark: String, Equatable, CaseIterable {
     /// Plain description (help text and VoiceOver).
     var accessibilityDescription: String {
         switch self {
-        case .work: return "a small gear (work)"
+        case .work: return "a small drawn laptop (work)"
         case .review: return "a small magnifier (review)"
         case .wait: return "a speech bubble with three dots (a calm waiting posture, not a request)"
         case .celebrate: return "small stars on both sides (a jump)"
-        case .greeting: return "three short coloured strokes beside the pet (a friendly wave, not an alert)"
-        case .oops: return "a water drop and a small flame (oops)"
+        case .greeting: return "three short yellow strokes beside the pet (a friendly wave, not an alert)"
+        case .oops: return "water splashes and fire emoji on opposite sides of the pet (oops)"
         case .attention: return "an exclamation mark (attention)"
         }
     }
 }
 
 /// Shows the mark of the cue visible now (the event/preview cue, else a
-/// held pose once it starts), redrawn only at those cues' start/end dates.
+/// held pose once it starts). Oops adds only finite swap dates, not a timer.
 struct FloatingPetGraffitiLayer: View {
     let cue: PetVisualAcknowledgment?
     let mark: PetCueMark?
@@ -94,50 +96,99 @@ struct FloatingPetGraffitiLayer: View {
     let resumingMark: PetCueMark?
 
     var body: some View {
-        TimelineView(.explicit(dates)) { context in
-            if let shown = visibleMark(at: context.date) {
-                PetGraffitiDrawing(mark: shown)
+        TimelineView(.explicit(Self.dates(cue: cue, mark: mark, resuming: resuming, resumingMark: resumingMark))) { context in
+            if let shown = Self.visibleCue(cue: cue, mark: mark, resuming: resuming, resumingMark: resumingMark, at: context.date) {
+                PetGraffitiDrawing(
+                    mark: shown.mark,
+                    oopsSwapped: Int((max(0, context.date.timeIntervalSince(shown.cue.startedAt)) + 0.000001) / Self.swapInterval) % 2 == 1
+                )
             }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 
-    private var dates: [Date] {
-        [cue, resuming].compactMap { $0 }
-            .flatMap { [$0.startedAt, $0.startedAt.addingTimeInterval($0.duration)] }
-            .sorted()
+    private static let swapInterval: TimeInterval = 0.6
+
+    static func dates(
+        cue: PetVisualAcknowledgment?, mark: PetCueMark?,
+        resuming: PetVisualAcknowledgment?, resumingMark: PetCueMark?
+    ) -> [Date] {
+        [(cue, mark), (resuming, resumingMark)].flatMap { cue, mark -> [Date] in
+            guard let cue else { return [] }
+            var dates = [cue.startedAt, cue.startedAt.addingTimeInterval(cue.duration)]
+            if mark == .oops {
+                var elapsed = swapInterval
+                while elapsed < cue.duration {
+                    dates.append(cue.startedAt.addingTimeInterval(elapsed))
+                    elapsed += swapInterval
+                }
+            }
+            return dates
+        }.sorted()
     }
 
-    private func visibleMark(at date: Date) -> PetCueMark? {
-        if let cue, cue.state(at: date) != nil { return mark }
-        if let resuming, resuming.state(at: date) != nil { return resumingMark }
+    static func visibleCue(
+        cue: PetVisualAcknowledgment?, mark: PetCueMark?,
+        resuming: PetVisualAcknowledgment?, resumingMark: PetCueMark?, at date: Date
+    ) -> (cue: PetVisualAcknowledgment, mark: PetCueMark)? {
+        if let cue, cue.state(at: date) != nil {
+            return mark.map { (cue, $0) }
+        }
+        if let resuming, resuming.state(at: date) != nil {
+            return resumingMark.map { (resuming, $0) }
+        }
         return nil
     }
 }
 
-/// The drawings themselves, laid out in the panel's own bounds: the stars
-/// at mid-height on both sides, everything else in the top-leading corner
-/// (the optional model accent symbol uses the top-trailing one).
+/// Pure overlays inside the unchanged panel, just like the stars; overlap
+/// with the sprite is intentional. Work sits left and Review and Wait right, below
+/// the optional top-trailing model accent. Oops swaps only horizontal
+/// positions: splashes always higher, fire always lower.
 struct PetGraffitiDrawing: View {
     let mark: PetCueMark
+    var oopsSwapped = false
 
     var body: some View {
         GeometryReader { geometry in
             let size = geometry.size
             let unit = max(min(size.width, size.height) * 0.22, 10)
-            Canvas { context, _ in
-                switch mark {
-                case .celebrate:
-                    Self.star(&context, center: CGPoint(x: unit * 0.55, y: size.height * 0.42), radius: unit * 0.38)
-                    Self.star(&context, center: CGPoint(x: unit * 0.9, y: size.height * 0.62), radius: unit * 0.24)
-                    Self.star(&context, center: CGPoint(x: size.width - unit * 0.55, y: size.height * 0.42), radius: unit * 0.38)
-                    Self.star(&context, center: CGPoint(x: size.width - unit * 0.9, y: size.height * 0.62), radius: unit * 0.24)
-                case .greeting:
-                    Self.greeting(&context, origin: CGPoint(x: unit * 1.05, y: size.height * 0.36), length: unit * 0.62)
-                default:
-                    let box = CGRect(x: 2, y: 2, width: unit, height: unit)
-                    Self.draw(mark, in: box, context: &context)
+            if mark == .oops {
+                let diameter = size.width * 0.28
+                let fontSize = size.width * 0.22
+                Text("💦")
+                    .font(.custom("Apple Color Emoji", size: fontSize))
+                    // Apple's drops lean down-right. A modest clockwise
+                    // turn makes them more vertical, identically on both
+                    // sides; the glyph remains splashes, not falling rain.
+                    .rotationEffect(.degrees(25))
+                    .frame(width: diameter, height: diameter)
+                    .position(x: size.width * (oopsSwapped ? 0.82 : 0.18), y: size.height * 0.46)
+                Text("🔥")
+                    .font(.custom("Apple Color Emoji", size: fontSize))
+                    .frame(width: diameter, height: diameter)
+                    .position(x: size.width * (oopsSwapped ? 0.18 : 0.82), y: size.height * 0.76)
+            } else {
+                Canvas { context, _ in
+                    switch mark {
+                    case .celebrate:
+                        Self.star(&context, center: CGPoint(x: unit * 0.55, y: size.height * 0.42), radius: unit * 0.38)
+                        Self.star(&context, center: CGPoint(x: unit * 0.9, y: size.height * 0.62), radius: unit * 0.24)
+                        Self.star(&context, center: CGPoint(x: size.width - unit * 0.55, y: size.height * 0.42), radius: unit * 0.38)
+                        Self.star(&context, center: CGPoint(x: size.width - unit * 0.9, y: size.height * 0.62), radius: unit * 0.24)
+                    case .greeting:
+                        Self.greeting(&context, origin: CGPoint(x: unit * 1.05, y: size.height * 0.36), length: unit * 0.62)
+                    case .work:
+                        let side = size.width * 0.24
+                        Self.draw(mark, in: CGRect(x: size.width * 0.02, y: size.height * 0.30, width: side, height: side), context: &context)
+                    case .review, .wait:
+                        let side = size.width * 0.28
+                        Self.draw(mark, in: CGRect(x: size.width * 0.70, y: size.height * 0.30, width: side, height: side), context: &context)
+                    default:
+                        let box = CGRect(x: 2, y: 2, width: unit, height: unit)
+                        Self.draw(mark, in: box, context: &context)
+                    }
                 }
             }
         }
@@ -157,19 +208,26 @@ struct PetGraffitiDrawing: View {
         let r = box.width / 2
         switch mark {
         case .work:
-            // Eight square teeth around a ring, with a hole.
-            var gear = Path()
-            for index in 0..<8 {
-                let angle = Double(index) * .pi / 4
-                let tooth = CGRect(x: -r * 0.16, y: -r * 0.98, width: r * 0.32, height: r * 0.4)
-                let transform = CGAffineTransform(translationX: c.x, y: c.y).rotated(by: angle)
-                gear.addPath(Path(roundedRect: tooth, cornerRadius: r * 0.05).applying(transform))
-            }
-            gear.addEllipse(in: CGRect(x: c.x - r * 0.7, y: c.y - r * 0.7, width: r * 1.4, height: r * 1.4))
-            context.fill(gear, with: .color(Color(red: 0.72, green: 0.75, blue: 0.8)))
-            context.stroke(gear, with: .color(ink), lineWidth: line)
-            let hole = Path(ellipseIn: CGRect(x: c.x - r * 0.28, y: c.y - r * 0.28, width: r * 0.56, height: r * 0.56))
-            outlined(&context, hole, fill: paper, line: line)
+            // A blue screen in a dark-outlined lid, silver keyboard/base.
+            let lid = CGRect(x: box.minX + r * 0.22, y: box.minY + r * 0.18, width: r * 1.56, height: r * 1.12)
+            outlined(&context, Path(roundedRect: lid, cornerRadius: r * 0.12),
+                     fill: Color(red: 0.72, green: 0.75, blue: 0.8), line: line)
+            let screen = lid.insetBy(dx: line * 1.1, dy: line * 1.1)
+            context.fill(Path(roundedRect: screen, cornerRadius: r * 0.04),
+                         with: .color(Color(red: 0.55, green: 0.8, blue: 0.94)))
+            var base = Path()
+            base.move(to: CGPoint(x: lid.minX, y: lid.maxY))
+            base.addLine(to: CGPoint(x: lid.maxX, y: lid.maxY))
+            base.addLine(to: CGPoint(x: box.maxX - line, y: box.minY + r * 1.72))
+            base.addLine(to: CGPoint(x: box.minX + line, y: box.minY + r * 1.72))
+            base.closeSubpath()
+            outlined(&context, base, fill: paper, line: line)
+            var keyboard = Path()
+            keyboard.move(to: CGPoint(x: box.minX + r * 0.48, y: box.minY + r * 1.46))
+            keyboard.addLine(to: CGPoint(x: box.minX + r * 1.52, y: box.minY + r * 1.46))
+            keyboard.move(to: CGPoint(x: box.minX + r * 0.82, y: box.minY + r * 1.60))
+            keyboard.addLine(to: CGPoint(x: box.minX + r * 1.18, y: box.minY + r * 1.60))
+            context.stroke(keyboard, with: .color(ink), style: StrokeStyle(lineWidth: line * 0.65, lineCap: .round))
         case .review:
             // A lens, its handle and two short strokes it is "reading".
             let lens = Path(ellipseIn: CGRect(x: box.minX + r * 0.15, y: box.minY + r * 0.15, width: r * 1.1, height: r * 1.1))
@@ -185,48 +243,31 @@ struct PetGraffitiDrawing: View {
             strokes.addLine(to: CGPoint(x: box.minX + r * 0.82, y: box.minY + r * 0.86))
             context.stroke(strokes, with: .color(ink), style: StrokeStyle(lineWidth: line * 0.8, lineCap: .round))
         case .wait:
-            // A rounded bubble with a tail and three dots.
-            let body = CGRect(x: box.minX, y: box.minY + r * 0.1, width: box.width, height: r * 1.3)
-            var bubble = Path(roundedRect: body, cornerRadius: r * 0.45)
-            bubble.move(to: CGPoint(x: body.minX + r * 0.5, y: body.maxY - line))
-            bubble.addLine(to: CGPoint(x: body.minX + r * 0.35, y: body.maxY + r * 0.45))
-            bubble.addLine(to: CGPoint(x: body.minX + r * 0.95, y: body.maxY - line))
+            // One continuous outline, with the lower-left tail pointing
+            // back toward the pet instead of crossing the body border.
+            let body = CGRect(x: box.minX + line / 2, y: box.minY + r * 0.1,
+                              width: box.width - line, height: r * 1.3)
+            let corner = r * 0.45
+            var bubble = Path()
+            bubble.move(to: CGPoint(x: body.minX + corner, y: body.minY))
+            bubble.addLine(to: CGPoint(x: body.maxX - corner, y: body.minY))
+            bubble.addQuadCurve(to: CGPoint(x: body.maxX, y: body.minY + corner), control: CGPoint(x: body.maxX, y: body.minY))
+            bubble.addLine(to: CGPoint(x: body.maxX, y: body.maxY - corner))
+            bubble.addQuadCurve(to: CGPoint(x: body.maxX - corner, y: body.maxY), control: CGPoint(x: body.maxX, y: body.maxY))
+            bubble.addLine(to: CGPoint(x: body.minX + r * 0.85, y: body.maxY))
+            bubble.addQuadCurve(to: CGPoint(x: body.minX + r * 0.08, y: body.maxY + r * 0.35),
+                                control: CGPoint(x: body.minX + r * 0.48, y: body.maxY + r * 0.31))
+            bubble.addQuadCurve(to: CGPoint(x: body.minX, y: body.maxY - corner),
+                                control: CGPoint(x: body.minX + r * 0.25, y: body.maxY))
+            bubble.addLine(to: CGPoint(x: body.minX, y: body.minY + corner))
+            bubble.addQuadCurve(to: CGPoint(x: body.minX + corner, y: body.minY), control: CGPoint(x: body.minX, y: body.minY))
+            bubble.closeSubpath()
             outlined(&context, bubble, fill: paper, line: line)
             for index in 0..<3 {
                 let x = body.minX + r * (0.5 + 0.5 * CGFloat(index))
                 let dot = Path(ellipseIn: CGRect(x: x - r * 0.11, y: body.midY - r * 0.11, width: r * 0.22, height: r * 0.22))
                 context.fill(dot, with: .color(ink))
             }
-        case .oops:
-            // A water drop (left) and a small flame (right).
-            var drop = Path()
-            let dropTop = CGPoint(x: box.minX + r * 0.5, y: box.minY + r * 0.1)
-            drop.move(to: dropTop)
-            drop.addCurve(
-                to: CGPoint(x: box.minX + r * 0.5, y: box.minY + r * 1.3),
-                control1: CGPoint(x: box.minX + r * 0.05, y: box.minY + r * 0.8),
-                control2: CGPoint(x: box.minX + r * 0.05, y: box.minY + r * 1.3)
-            )
-            drop.addCurve(
-                to: dropTop,
-                control1: CGPoint(x: box.minX + r * 0.95, y: box.minY + r * 1.3),
-                control2: CGPoint(x: box.minX + r * 0.95, y: box.minY + r * 0.8)
-            )
-            outlined(&context, drop, fill: Color(red: 0.45, green: 0.72, blue: 1.0), line: line * 0.8)
-            var flame = Path()
-            let base = CGPoint(x: box.minX + r * 1.45, y: box.maxY - r * 0.05)
-            flame.move(to: base)
-            flame.addCurve(
-                to: CGPoint(x: box.minX + r * 1.5, y: box.minY + r * 0.6),
-                control1: CGPoint(x: box.minX + r * 0.95, y: box.maxY - r * 0.1),
-                control2: CGPoint(x: box.minX + r * 1.0, y: box.minY + r * 1.0)
-            )
-            flame.addCurve(
-                to: base,
-                control1: CGPoint(x: box.minX + r * 2.0, y: box.minY + r * 1.0),
-                control2: CGPoint(x: box.minX + r * 1.95, y: box.maxY - r * 0.1)
-            )
-            outlined(&context, flame, fill: Color(red: 1.0, green: 0.55, blue: 0.15), line: line * 0.8)
         case .attention:
             // A drawn exclamation mark on a small round badge.
             let badge = Path(ellipseIn: box.insetBy(dx: line, dy: line))
@@ -236,28 +277,24 @@ struct PetGraffitiDrawing: View {
             context.fill(bar, with: .color(ink))
             let dot = Path(ellipseIn: CGRect(x: c.x - r * 0.15, y: box.minY + r * 1.36, width: r * 0.3, height: r * 0.3))
             context.fill(dot, with: .color(ink))
-        case .celebrate, .greeting:
+        case .celebrate, .greeting, .oops:
             break
         }
     }
 
-    /// Three short coloured strokes fanning out to the leading side of
+    /// Three short warm-yellow strokes fanning out to the leading side of
     /// `origin` (beside a raised paw), each outlined so it shows on any
     /// background.
     private static func greeting(_ context: inout GraphicsContext, origin: CGPoint, length: CGFloat) {
-        let colors = [
-            Color(red: 1.0, green: 0.45, blue: 0.6),
-            Color(red: 1.0, green: 0.82, blue: 0.25),
-            Color(red: 0.35, green: 0.8, blue: 1.0)
-        ]
+        let yellow = Color(red: 1.0, green: 0.82, blue: 0.25)
         let width = max(length * 0.2, 1.5)
-        for (index, angle) in [Double.pi * 0.8, Double.pi, Double.pi * 1.2].enumerated() {
+        for angle in [Double.pi * 0.8, Double.pi, Double.pi * 1.2] {
             let ux = CGFloat(cos(angle)), uy = CGFloat(sin(angle))
             var stroke = Path()
             stroke.move(to: CGPoint(x: origin.x + ux * length * 0.35, y: origin.y + uy * length * 0.35))
             stroke.addLine(to: CGPoint(x: origin.x + ux * length, y: origin.y + uy * length))
             context.stroke(stroke, with: .color(ink), style: StrokeStyle(lineWidth: width + 1.5, lineCap: .round))
-            context.stroke(stroke, with: .color(colors[index]), style: StrokeStyle(lineWidth: width, lineCap: .round))
+            context.stroke(stroke, with: .color(yellow), style: StrokeStyle(lineWidth: width, lineCap: .round))
         }
     }
 

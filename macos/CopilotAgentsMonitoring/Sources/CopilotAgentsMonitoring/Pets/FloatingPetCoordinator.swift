@@ -292,11 +292,12 @@ final class FloatingPetContent: ObservableObject {
 ///   preview, an Oops, hover/drag, a health row, Reduce Motion, occlusion or
 ///   a busy import; a later fresh event cue cuts it. Ambient and wandering
 ///   wait meanwhile. Nothing here runs without a model.
-/// - Drawings (`PetCueMark`, `FloatingPetGraffiti.swift`): Work gear,
+/// - Drawings (`PetCueMark`, `FloatingPetGraffiti.swift`): Work laptop,
 ///   Review magnifier, Wait bubble, Jump stars (every jump shown: verified
 ///   completion, model pose, spontaneous hop, preview; stars never imply a
-///   completion), Wave greeting strokes (spontaneous wave, preview), Oops
-///   drop and flame. The attention mark is reserved for a verified request
+///   completion), yellow Wave greeting strokes (spontaneous wave, preview),
+///   Oops Apple splashes/fire emoji swapping sides every 0.6 s.
+///   The attention mark is reserved for a verified request
 ///   for action, which no source provides yet, so it is never shown (not
 ///   with Wave, live or previewed). Drawn inside the panel,
 ///   never hit-tested (the pointer mask is the sprite's), hidden with their

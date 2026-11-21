@@ -214,6 +214,20 @@ final class FloatingPetC1Tests: XCTestCase {
             XCTAssertNotEqual(coordinator.content.cueMark, .attention, "Wave preview is a greeting, not an alert")
             XCTAssertEqual(cue.startedAt, start)
             XCTAssertEqual(cue.duration, 3)
+            let graffitiDates = FloatingPetGraffitiLayer.dates(
+                cue: cue, mark: coordinator.content.cueMark, resuming: nil, resumingMark: nil
+            )
+            if row == .failed {
+                XCTAssertEqual(graffitiDates.count, 6, "Oops has finite swaps plus its exact end")
+                for offset in [0.0, 0.6, 1.2, 1.8, 2.4, 3.0] {
+                    XCTAssertTrue(graffitiDates.contains {
+                        abs($0.timeIntervalSince(start) - offset) < 0.000001
+                    }, "Missing Oops render at +\(offset)")
+                }
+            } else {
+                XCTAssertEqual(graffitiDates, [start, cueEnd(cue)],
+                               "Non-Oops cues must not acquire swap updates")
+            }
             XCTAssertNotNil(sheet.frame(cue.row, index: cue.frameIndex(at: start)), row.rawValue)
             XCTAssertEqual(coordinator.playingAction, row)
             XCTAssertEqual(coordinator.actionAvailability(), .playing(row))
@@ -5191,6 +5205,97 @@ extension FloatingPetC1Tests {
         XCTAssertFalse(focus.bobs)
     }
 
+    private func cueEnd(_ cue: PetVisualAcknowledgment) -> Date {
+        cue.startedAt.addingTimeInterval(cue.duration)
+    }
+
+    @MainActor
+    func testOopsGraffitiRealClicksScheduleAndExpiryPreservePanelSpriteAndTransparentSides() async throws {
+        for size in FloatingPetSize.allCases {
+            let pets = try await pets(library(sparse: true))
+            let h = FloatingPetC1Harness()
+            // A negative-origin display with exactly enough room for the pet.
+            let area = CGRect(x: -500, y: -300, width: size.points.width, height: size.points.height)
+            h.displays = [.init(id: 1, frame: area, visibleFrame: area)]
+            let c = h.coordinator(pets)
+            defer { c.shutdown(); pets.shutdown() }
+            c.setSize(size)
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            let frame = try XCTUnwrap(c.surfaceFrame)
+            let sheet = try XCTUnwrap(c.content.sheet)
+            let writes = h.defaults.writes.count
+            let surfaceFrames = h.surfaces[0].frames
+            for _ in 0..<4 { try click(c, h) }
+            let cue = try XCTUnwrap(c.content.acknowledgment)
+            let dates = FloatingPetGraffitiLayer.dates(
+                cue: cue, mark: c.content.cueMark, resuming: c.content.resumingCue,
+                resumingMark: c.content.resumingMark
+            )
+            let end = cueEnd(cue)
+            XCTAssertEqual(dates.first, cue.startedAt)
+            XCTAssertEqual(dates.last, end)
+            XCTAssertEqual(dates.count, 6)
+            for (date, offset) in zip(dates.dropLast(), [0.0, 0.6, 1.2, 1.8, 2.4]) {
+                XCTAssertEqual(date.timeIntervalSince(cue.startedAt), offset, accuracy: 0.000001)
+            }
+            let registrations = h.tickerIntervals
+            XCTAssertEqual(h.activeCueDeadlines, [end], "Swaps do not add coordinator timers")
+            XCTAssertNil(FloatingPetGraffitiLayer.visibleCue(
+                cue: cue, mark: c.content.cueMark, resuming: nil, resumingMark: nil,
+                at: cue.startedAt.addingTimeInterval(-0.001)
+            ))
+            for offset in [0.0, 0.6, 1.2, 1.8, 2.4, cue.duration - 0.001] {
+                h.time = cue.startedAt.addingTimeInterval(offset)
+                let visible = FloatingPetGraffitiLayer.visibleCue(
+                    cue: c.content.acknowledgment, mark: c.content.cueMark,
+                    resuming: c.content.resumingCue, resumingMark: c.content.resumingMark, at: h.time
+                )
+                XCTAssertEqual(visible?.cue, cue)
+                XCTAssertEqual(visible?.mark, .oops)
+                // Both left/right upper/lower transparent regions must remain
+                // click-through, independent of the drawing's current phase.
+                for x in [frame.minX + frame.width / 4, frame.maxX - frame.width / 4] {
+                    for y in [frame.minY + frame.height / 4, frame.maxY - frame.height / 4] {
+                        h.pointer = CGPoint(x: x, y: y)
+                        h.tickMotion(interval: FloatingPetClock.probeFarInterval)
+                        h.tickMotion(interval: FloatingPetClock.probeNearInterval)
+                        XCTAssertFalse(c.capturesPointer, "Graffiti must not enlarge the sprite mask")
+                    }
+                }
+                XCTAssertEqual(c.surfaceFrame, frame)
+                XCTAssertEqual(c.content.sheet?.image === sheet.image, true)
+                XCTAssertEqual(c.content.state, .idle, "Oops is a cue, not factual error status")
+                XCTAssertTrue(area.contains(try XCTUnwrap(c.surfaceFrame)))
+                XCTAssertNil(c.content.dragMotion)
+            }
+            h.time = end
+            XCTAssertNil(FloatingPetGraffitiLayer.visibleCue(
+                cue: c.content.acknowledgment, mark: c.content.cueMark,
+                resuming: c.content.resumingCue, resumingMark: c.content.resumingMark, at: h.time
+            ), "The mark expires even before the coordinator's deadline callback")
+            XCTAssertEqual(h.tickerIntervals, registrations)
+            h.tickCue()
+            XCTAssertNil(c.content.cueMark)
+            XCTAssertTrue(FloatingPetGraffitiLayer.dates(
+                cue: c.content.acknowledgment, mark: c.content.cueMark,
+                resuming: c.content.resumingCue, resumingMark: c.content.resumingMark
+            ).isEmpty)
+            XCTAssertEqual(h.surfaces[0].frames, surfaceFrames, "No panel movement or expansion")
+            XCTAssertEqual(h.defaults.writes.count, writes)
+        }
+    }
+
+    func testGraffitiWithoutCuesHasNoScheduleOrVisibleDrawing() {
+        XCTAssertTrue(FloatingPetGraffitiLayer.dates(
+            cue: nil, mark: .oops, resuming: nil, resumingMark: .work
+        ).isEmpty, "Orphan marks cannot keep animation running")
+        XCTAssertNil(FloatingPetGraffitiLayer.visibleCue(
+            cue: nil, mark: .oops, resuming: nil, resumingMark: .work,
+            at: FloatingPetC1Harness.epoch
+        ))
+    }
+
     @MainActor
     func testSpontaneousWaveAndJumpWithoutWalkingUseExistingLifeChecksCadenceAndGestureJournal() async throws {
         for frequency in [PetReactionFrequency.moderate, .frequent] {
@@ -5387,6 +5492,29 @@ extension FloatingPetC1Tests {
                 XCTAssertEqual(c.content.resumingMark, mark)
                 XCTAssertEqual(held.startedAt, event.startedAt.addingTimeInterval(3))
                 XCTAssertNotNil(c.content.sheet?.frame(row, index: held.frameIndex(at: held.startedAt)))
+                let dates = FloatingPetGraffitiLayer.dates(
+                    cue: event, mark: c.content.cueMark, resuming: held, resumingMark: c.content.resumingMark
+                )
+                XCTAssertEqual(dates, [event.startedAt, held.startedAt, held.startedAt, cueEnd(held)],
+                               "Held non-Oops poses need only start/end render dates")
+                for date in [event.startedAt, held.startedAt.addingTimeInterval(-0.001)] {
+                    let visible = FloatingPetGraffitiLayer.visibleCue(
+                        cue: event, mark: c.content.cueMark, resuming: held,
+                        resumingMark: c.content.resumingMark, at: date
+                    )
+                    XCTAssertEqual(visible?.cue, event, "A future held pose cannot render early")
+                    XCTAssertEqual(visible?.mark, mark)
+                }
+                let resumed = FloatingPetGraffitiLayer.visibleCue(
+                    cue: event, mark: c.content.cueMark, resuming: held,
+                    resumingMark: c.content.resumingMark, at: held.startedAt
+                )
+                XCTAssertEqual(resumed?.cue, held, "Handoff is exact without another activity snapshot")
+                XCTAssertEqual(resumed?.mark, mark)
+                XCTAssertNil(FloatingPetGraffitiLayer.visibleCue(
+                    cue: event, mark: c.content.cueMark, resuming: held,
+                    resumingMark: c.content.resumingMark, at: cueEnd(held)
+                ))
                 let saved = c.surfaceFrame
                 if cancelBeforeStart {
                     h.statusOverride = .waiting
