@@ -84,8 +84,37 @@ struct PetExpressionInputs {
 
 /// Asks the selected local engine for one expression; nil on any failure.
 /// Must return only after its work has actually stopped (also when the
-/// calling task is cancelled).
+/// calling task is cancelled). Legacy form (accent only).
 typealias PetExpressionRequester = @Sendable (PetExpressionEvent, String) async -> PetExpression?
+/// Asks the selected local engine for one validated choice (accent and an
+/// optional animation from the query's closed lists); nil on any failure.
+/// Same contract as `PetExpressionRequester`.
+typealias PetExpressionChoiceRequester = @Sendable (PetExpressionQuery, String) async -> PetExpressionChoice?
+
+/// A validated, fresh local-model animation handed to the renderer that
+/// arbitrates it (the desktop pet; `FloatingPetCoordinator`).
+struct PetModelAnimationRequest: Equatable {
+    let animation: PetModelAnimation
+    /// When the triggering event was accepted (freshness is counted from it).
+    let detectedAt: Date
+    /// Longest time after `detectedAt` the animation may still start.
+    let freshness: TimeInterval
+    /// Anonymous live tokens of the batch (activity log links only).
+    let liveTokens: [UInt64]
+}
+
+/// The renderer side of model animations. It decides (and logs) whether
+/// and when a request plays; it never changes status, placement or events.
+@MainActor
+protocol PetModelAnimationSink: AnyObject {
+    /// Returns whether the animation was accepted (started or held).
+    @discardableResult
+    func playModelAnimation(_ request: PetModelAnimationRequest) -> Bool
+    /// Drops a held or playing model animation (engine switched, surface
+    /// lost, a newer accepted event replaced its context, ...). No-op when
+    /// there is none.
+    func cancelModelAnimation(reason: PetActivityLogReason)
+}
 /// Cancellable delay (returns early when the task is cancelled).
 typealias PetExpressionSleeper = @Sendable (TimeInterval) async -> Void
 
@@ -117,6 +146,17 @@ typealias PetExpressionSleeper = @Sendable (TimeInterval) async -> Void
 ///   request, drops pending work and clears the accent.
 /// - Memory only: the ephemeral timeline (`PetExpressionTimeline`) is
 ///   cleared on every switch; only the engine choice is stored.
+/// - Animation (optional `animationSink`, the desktop pet): a validated
+///   answer may also name one animation from the closed list allowed for
+///   the event's category and anonymous agent type (`PetExpressionQuery`).
+///   Only when the answer is current, its context has not been superseded
+///   by newer accepted events (otherwise neither its accent nor its
+///   animation shows), and it is fresh (`applyFreshness`) and presentable
+///   is it handed to the sink, which plays it after any
+///   reaction that is showing or drops it (never replacing a higher-priority
+///   action, interaction or reaction). Invalidation also drops it there.
+///   Without an engine nothing of this runs: the deterministic reactions
+///   (`PetVisualRhythm`) remain the fallback.
 /// - Activity log (optional `activityLog`): only actual decisions on events
 ///   this controller accepted (no accent attempted and why, a request
 ///   started, its validated answer — `none` and "no valid answer" told apart,
@@ -140,6 +180,9 @@ final class PetExpressionController: ObservableObject {
     let localModels: PetLocalModelCenter?
     /// Test seam: used for any enabled provider instead of the engines.
     private let requesterOverride: PetExpressionRequester?
+    /// Test seam: like `requesterOverride`, with animations.
+    private let choiceRequesterOverride: PetExpressionChoiceRequester?
+    private weak var animationSink: PetModelAnimationSink?
     private let sleeper: PetExpressionSleeper
     private let defaults: UserDefaults
     private let now: @MainActor () -> Date
@@ -150,12 +193,20 @@ final class PetExpressionController: ObservableObject {
     private(set) var timeline = PetExpressionTimeline()
     private var subscriptions: [AnyCancellable] = []
     private struct Candidate {
-        let event: PetExpressionEvent
+        let query: PetExpressionQuery
+        var event: PetExpressionEvent { query.event }
         let prompt: String
         let detectedAt: Date
         /// Anonymous live tokens of its batch (activity log links only).
         var liveTokens: [UInt64] = []
+        /// `context` when it was accepted (see `context`).
+        var context: UInt64 = 0
     }
+    /// Advances with every snapshot that brings new accepted live events. An
+    /// answer whose candidate is older describes a superseded context:
+    /// neither its accent nor its animation is shown, even if still within
+    /// `applyFreshness`; the newer event gets its own request.
+    private var context: UInt64 = 0
     private var pending: Candidate?
     /// Live tokens of the in-flight request until its outcome or its
     /// cancellation is logged (so a cancellation is logged once).
@@ -176,6 +227,8 @@ final class PetExpressionController: ObservableObject {
         floatingContent: FloatingPetContent? = nil,
         localModels: PetLocalModelCenter? = nil,
         requester: PetExpressionRequester? = nil,
+        choiceRequester: PetExpressionChoiceRequester? = nil,
+        animationSink: PetModelAnimationSink? = nil,
         sleeper: @escaping PetExpressionSleeper = { seconds in
             try? await Task.sleep(nanoseconds: UInt64(max(seconds, 0) * 1_000_000_000))
         },
@@ -188,6 +241,8 @@ final class PetExpressionController: ObservableObject {
         self.activityLog = activityLog
         self.localModels = localModels
         requesterOverride = requester
+        choiceRequesterOverride = choiceRequester
+        self.animationSink = animationSink
         self.sleeper = sleeper
         self.defaults = defaults
         self.now = now
@@ -244,16 +299,23 @@ final class PetExpressionController: ObservableObject {
     }
 
     /// The requester for the current choice, or nil when it may not run
-    /// now. Never substitutes another engine.
-    private func currentRequester() -> PetExpressionRequester? {
+    /// now. Never substitutes another engine. Every engine gets the same
+    /// shared prompt and validation (`PetExpressionPrompt`/`Response`).
+    private func currentRequester() -> PetExpressionChoiceRequester? {
         guard isEnabled, !isShutDown else { return nil }
-        if let requesterOverride { return requesterOverride }
+        if let choiceRequesterOverride { return choiceRequesterOverride }
+        if let requesterOverride {
+            // Accent-only seam: never an animation.
+            return { query, prompt in
+                (await requesterOverride(query.event, prompt)).map { PetExpressionChoice(expression: $0) }
+            }
+        }
         switch provider {
         case .off: return nil
         case .legacyOllama:
-            return { event, prompt in await OllamaExpressionClient().expression(for: event, prompt: prompt) }
+            return { query, prompt in await OllamaExpressionClient().choice(for: query, prompt: prompt) }
         case .appleIntelligence, .integratedQwen:
-            return localModels?.requester(for: provider)
+            return localModels?.choiceRequester(for: provider)
         }
     }
 
@@ -273,7 +335,15 @@ final class PetExpressionController: ObservableObject {
         guard isEnabled, !isShutDown else { return }
         let batch = detector.observeBatch(snapshot, completionReactions: inputs.completionReactions())
         let events = batch.accepted.map(\.kind)
-        guard let event = PetTransitionDetector.mostSignificant(events) else { return }
+        guard let chosen = PetTransitionDetector.mostSignificantEvent(batch.accepted) else { return }
+        // Any new accepted events supersede earlier contexts (also when no
+        // request can be made for them now, and even if the renderer shows
+        // no reaction for them, e.g. during its cooldown): a model pose
+        // already handed over — held behind a reaction or playing — answers
+        // the old context and is dropped there too (logged as replaced).
+        context &+= 1
+        animationSink?.cancelModelAnimation(reason: .replaced)
+        let query = PetExpressionQuery(event: chosen.kind, agentRole: chosen.agentRole)
         let tokens = batch.accepted.map(\.token)
         let at = now()
         // Collector order is kept; the timeline holds categories only.
@@ -287,14 +357,14 @@ final class PetExpressionController: ObservableObject {
             return
         }
         guard let prompt = PetExpressionPrompt.make(
-                  event: event, status: detector.status,
+                  query: query, status: detector.status,
                   sequence: timeline.sequence(now: at), recent: timeline.buckets(now: at)
               ) else {
             audit(.accentSkipped(.unknown), at: at, tokens: tokens)
             return
         }
         if let replaced = pending { audit(.accentSkipped(.replaced), at: at, tokens: replaced.liveTokens) }
-        pending = Candidate(event: event, prompt: prompt, detectedAt: at, liveTokens: tokens)
+        pending = Candidate(query: query, prompt: prompt, detectedAt: at, liveTokens: tokens, context: context)
         drain()
     }
 
@@ -337,12 +407,12 @@ final class PetExpressionController: ObservableObject {
         loggedRequestTokens = candidate.liveTokens
         let current = generation
         inFlight = Task { [weak self] in
-            let result = await requester(candidate.event, candidate.prompt)
+            let result = await requester(candidate.query, candidate.prompt)
             self?.finish(result, candidate: candidate, generation: current)
         }
     }
 
-    private func finish(_ result: PetExpression?, candidate: Candidate, generation finished: UInt64) {
+    private func finish(_ result: PetExpressionChoice?, candidate: Candidate, generation finished: UInt64) {
         inFlight = nil
         defer { drain() }
         let at = now()
@@ -351,14 +421,32 @@ final class PetExpressionController: ObservableObject {
         guard finished == generation else { return }
         loggedRequestTokens = nil
         let tokens = candidate.liveTokens
+        // Re-validated against this request's closed lists (defence in depth).
+        let validated = result.flatMap { answer -> PetExpressionChoice? in
+            candidate.query.allowedExpressions.contains(answer.expression)
+                && candidate.query.allowedAnimations.contains(answer.animation) ? answer : nil
+        }
         let answer: PetActivityLogModelAnswer
-        switch result {
+        switch validated {
         case nil: answer = .noValidAnswer
-        case .some(PetExpression.none): answer = .noAccent
-        case .some(let expression): answer = .accent(expression)
+        case .some(let value) where value.animation != .none:
+            answer = .animation(value.animation, expression: value.expression)
+        case .some(let value) where value.expression == .none: answer = .noAccent
+        case .some(let value): answer = .accent(value.expression)
         }
         audit(.accentAnswered(answer), at: at, tokens: tokens)
-        guard let expression = result, expression != .none else { return }
+        guard let choice = validated, !choice.isEmpty else { return }
+        guard candidate.context == context else {
+            // Newer accepted events replaced this answer's context: neither
+            // its accent nor its pose may show (either would answer the wrong
+            // event). The newer event keeps its own pending request; nothing
+            // is replayed and no cooldown or priority changes.
+            if choice.expression != .none { audit(.accentSkipped(.replaced), at: at, tokens: tokens) }
+            if choice.animation != .none {
+                audit(.modelAnimationSkipped(choice.animation, .replaced), at: at, tokens: tokens)
+            }
+            return
+        }
         guard at.timeIntervalSince(candidate.detectedAt) <= Self.applyFreshness else {
             audit(.accentSkipped(.expired), at: at, tokens: tokens)
             return
@@ -367,8 +455,17 @@ final class PetExpressionController: ObservableObject {
             audit(.accentSkipped(.notPresentable), at: at, tokens: tokens)
             return
         }
-        show(expression, at: at)
-        audit(.accentShown(expression), at: at, tokens: tokens)
+        if choice.expression != .none {
+            show(choice.expression, at: at)
+            audit(.accentShown(choice.expression), at: at, tokens: tokens)
+        }
+        if choice.animation != .none {
+            // The renderer arbitrates and logs it (desktop surface).
+            animationSink?.playModelAnimation(PetModelAnimationRequest(
+                animation: choice.animation, detectedAt: candidate.detectedAt,
+                freshness: Self.applyFreshness, liveTokens: tokens
+            ))
+        }
     }
 
     private func show(_ expression: PetExpression, at: Date) {
@@ -415,5 +512,6 @@ final class PetExpressionController: ObservableObject {
         clearTask?.cancel()
         clearTask = nil
         if overlay != nil { overlay = nil }
+        animationSink?.cancelModelAnimation(reason: reason)
     }
 }

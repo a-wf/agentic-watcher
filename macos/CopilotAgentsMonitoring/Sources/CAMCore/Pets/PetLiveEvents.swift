@@ -15,6 +15,10 @@ import Foundation
 // one is ignored). Only `type`, `agentId` presence/validity and `timestamp`
 // are read; the record must be dated at most `PetReactionLog.maxRecordAge`
 // before the pass (and not beyond `PetActivityObserver.maxFutureSkew`).
+// For a sub-agent `subagent.started` only, the presence of `data.toolCallId`
+// and an exact comparison of `data.agentName` with a fixed list also yield
+// an anonymous agent-type category (`PetAgentRole.swift`); the name itself
+// is never kept.
 //
 // Categories (scoped per session inside the collector; only the category,
 // pass time and an anonymous token leave it):
@@ -24,7 +28,10 @@ import Foundation
 // - `work_added`: live work in a session with no observed work of its own
 //   within `quietGap` while another session had some (real concurrency).
 // - `subagent_active`: live sub-agent work in a session with no observed
-//   sub-agent work of its own within `quietGap`.
+//   sub-agent work of its own within `quietGap`, or a live `subagent.started`
+//   of a `review` / `plan_test` type not already reported for that session
+//   within `quietGap` (a new helper of a known type joining ongoing work).
+//   It carries the agent-type category (`other` = other/unknown).
 // - `subagent_completed`: one per live completion reaction committed by the
 //   same slice (`PetReactionLog`), after that slice's other categories.
 // Observed work also includes dated work marks from non-live slices (e.g.
@@ -41,11 +48,14 @@ public struct PetLiveEvent: Sendable, Equatable {
     public let at: Date
     /// Increases per event within one app run; carries no identity.
     public let token: UInt64
+    /// Agent-type category, only for `subagent_active` (nil otherwise).
+    public let agentRole: PetAgentRole?
 
-    public init(kind: PetExpressionEvent, at: Date, token: UInt64) {
+    public init(kind: PetExpressionEvent, at: Date, token: UInt64, agentRole: PetAgentRole? = nil) {
         self.kind = kind
         self.at = at
         self.token = token
+        self.agentRole = kind == .subagentActive ? (agentRole ?? .other) : nil
     }
 }
 
@@ -53,7 +63,8 @@ public struct PetLiveEvent: Sendable, Equatable {
 struct PetLiveActivityObserver {
     enum Signal: Equatable {
         case opening
-        case work(child: Bool)
+        /// `role` only for a sub-agent `subagent.started` (nil otherwise).
+        case work(child: Bool, role: PetAgentRole? = nil)
     }
 
     static let maxSignals = 256
@@ -70,7 +81,7 @@ struct PetLiveActivityObserver {
             signal = .opening
         } else if signalTypes.workTypes.contains(type) {
             if !isRoot, JSONFields.identifier(attribution) == nil { return }
-            signal = .work(child: !isRoot)
+            signal = .work(child: !isRoot, role: isRoot ? nil : Self.role(type: type, object))
         } else {
             return
         }
@@ -82,6 +93,17 @@ struct PetLiveActivityObserver {
             return
         }
         signals.append(signal)
+    }
+
+    /// Agent-type category of a sub-agent `subagent.started` (nil for any
+    /// other record). Known only with a linked spawning call
+    /// (`data.toolCallId`) and an exact listed `data.agentName`; otherwise
+    /// `other`. Nothing else is read and nothing is kept.
+    static func role(type: String, _ object: [String: Any]) -> PetAgentRole? {
+        guard type == SessionEventAdapter.EventType.subagentStarted else { return nil }
+        let data = JSONFields.dictionary(object["data"])
+        guard JSONFields.identifier(data?["toolCallId"]) != nil else { return .other }
+        return PetAgentRole.classify(agentName: data?["agentName"])
     }
 }
 
@@ -99,6 +121,10 @@ struct PetLiveEventLog {
     /// record time for history), only while within `quietGap`.
     private var lastWork: [String: Date] = [:]
     private var lastChildWork: [String: Date] = [:]
+    /// Latest reported start per known agent type and session (pass time),
+    /// only while within `quietGap`; keyed by category and session key
+    /// (memory only, never an agent name).
+    private var lastRoleStart: [String: Date] = [:]
     private var nextToken: UInt64 = 1
 
     /// A committed live slice's records, in order.
@@ -112,15 +138,24 @@ struct PetLiveEventLog {
                 guard !opened else { continue }
                 opened = true
                 append(.sessionOpened, now: now)
-            case .work(let child):
+            case .work(let child, let role):
                 if !Self.isRecent(lastWork[sessionKey], now: now) {
                     let othersWorking = lastWork.contains { $0.key != sessionKey && Self.isRecent($0.value, now: now) }
                     append(othersWorking ? .workAdded : .workStarted, now: now)
                 }
                 lastWork[sessionKey] = now
                 if child {
-                    if !Self.isRecent(lastChildWork[sessionKey], now: now) { append(.subagentActive, now: now) }
+                    // A known type (review, plan/test) is reported once per
+                    // session within `quietGap`, even alongside other
+                    // sub-agent work; `other` never adds an event of its own.
+                    let known = role.flatMap { $0 == .other ? nil : $0 }
+                    let roleKey = known.map { "\($0.rawValue)|\(sessionKey)" }
+                    let newRole = roleKey.map { !Self.isRecent(lastRoleStart[$0], now: now) } ?? false
+                    if !Self.isRecent(lastChildWork[sessionKey], now: now) || newRole {
+                        append(.subagentActive, now: now, role: role ?? .other)
+                    }
                     lastChildWork[sessionKey] = now
+                    if let roleKey { lastRoleStart[roleKey] = now }
                 }
             }
         }
@@ -157,12 +192,14 @@ struct PetLiveEventLog {
         events.removeAll { now.timeIntervalSince($0.at) > Self.retention }
         lastWork = lastWork.filter { Self.isRecent($0.value, now: now) }
         lastChildWork = lastChildWork.filter { Self.isRecent($0.value, now: now) }
+        lastRoleStart = lastRoleStart.filter { Self.isRecent($0.value, now: now) }
     }
 
     mutating func removeAll() {
         events.removeAll()
         lastWork.removeAll()
         lastChildWork.removeAll()
+        lastRoleStart.removeAll()
     }
 
     private static func isRecent(_ date: Date?, now: Date) -> Bool {
@@ -170,8 +207,8 @@ struct PetLiveEventLog {
         return now.timeIntervalSince(date) <= Self.quietGap
     }
 
-    private mutating func append(_ kind: PetExpressionEvent, now: Date) {
-        events.append(PetLiveEvent(kind: kind, at: now, token: nextToken))
+    private mutating func append(_ kind: PetExpressionEvent, now: Date, role: PetAgentRole? = nil) {
+        events.append(PetLiveEvent(kind: kind, at: now, token: nextToken, agentRole: role))
         nextToken &+= 1
     }
 
@@ -179,11 +216,12 @@ struct PetLiveEventLog {
         if events.count > Self.maxEvents { events.removeFirst(events.count - Self.maxEvents) }
         lastWork = Self.capped(lastWork)
         lastChildWork = Self.capped(lastChildWork)
+        lastRoleStart = Self.capped(lastRoleStart, limit: Self.maxSessions * 2)
     }
 
-    private static func capped(_ map: [String: Date]) -> [String: Date] {
-        guard map.count > maxSessions else { return map }
-        let keep = map.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.prefix(maxSessions)
+    private static func capped(_ map: [String: Date], limit: Int = maxSessions) -> [String: Date] {
+        guard map.count > limit else { return map }
+        let keep = map.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.prefix(limit)
         return Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
     }
 }

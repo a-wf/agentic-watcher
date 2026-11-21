@@ -16,11 +16,15 @@ import Foundation
 // - not sampled: live events the collector's short window (16 events /
 //   60 s) dropped before the app read it are counted, never invented.
 //
-// Spontaneous resting life and walks and the user's Actions presses are
-// logged as such, never as Copilot activity. Entries carry only fixed enum
-// payloads (categories, animation rows, expressions, reasons, a rounded
-// duration or a count): no prompt, model text, session, agent, name, path,
-// project, time of record or identifier. Memory only: nothing is stored,
+// Spontaneous resting life, gestures and walks, the user's Actions presses
+// and clicks on the desktop pet are logged as such (separate origins), never
+// as Copilot activity. A sub-agent start's anonymous agent-type category
+// (review, plan/test, other/unknown; `PetAgentRole.swift`) is logged with
+// its observation, never an agent name. Entries carry only fixed enum
+// payloads (categories, agent-type categories, animation rows, expressions,
+// model animations, reasons, a rounded duration or a count): no prompt,
+// model text, session, agent, name, path, project, time of record or
+// identifier. Memory only: nothing is stored,
 // exported or sent, and it is gone when the app quits.
 //
 // Bounds: at most `capacity` entries, oldest dropped first (FIFO). Order is
@@ -44,6 +48,10 @@ public enum PetActivityLogOrigin: String, Sendable, CaseIterable {
     case walk
     /// The user's Actions press.
     case manual
+    /// Spontaneous short gesture (means nothing happened; never a completion).
+    case gesture
+    /// The user's clicks on the desktop pet (never an error).
+    case interaction
 
     public var label: String {
         switch self {
@@ -51,6 +59,8 @@ public enum PetActivityLogOrigin: String, Sendable, CaseIterable {
         case .resting: return "Resting"
         case .walk: return "Walk"
         case .manual: return "Manual"
+        case .gesture: return "Gesture"
+        case .interaction: return "Clicks"
         }
     }
 }
@@ -128,6 +138,8 @@ public enum PetActivityLogReason: String, Sendable, CaseIterable {
     case unsupported
     case petChanged
     case discontinuity
+    case waveReserved
+    case interactionPlaying
     case unknown
 
     public var text: String {
@@ -157,6 +169,9 @@ public enum PetActivityLogReason: String, Sendable, CaseIterable {
         case .unsupported: return "This pet has no such move."
         case .petChanged: return "The selected pet or its image changed."
         case .discontinuity: return "A gap between checks or a clock change restarted the resting wait."
+        case .waveReserved:
+            return "No reaction for a session opening: waving is only an occasional spontaneous gesture, never a reply to an event or a request for your attention."
+        case .interactionPlaying: return "A reaction to your clicks was playing."
         case .unknown: return "Reason not recorded."
         }
     }
@@ -171,12 +186,16 @@ public enum PetActivityLogModelAnswer: Sendable, Equatable {
     /// Failure, timeout, unavailable engine or output that did not validate
     /// (indistinguishable to the app, so never told apart).
     case noValidAnswer
+    /// A valid answer with an allowed animation (and an accent, possibly none).
+    case animation(PetModelAnimation, expression: PetExpression)
 }
 
 /// One log event: fixed, finite payloads only.
 public enum PetActivityLogEvent: Sendable, Equatable {
     // Watcher
     case observed(PetExpressionEvent)
+    /// A live sub-agent start with its anonymous agent-type category.
+    case observedSubagent(PetAgentRole)
     /// Live events the collector's window dropped before the app read it.
     case observationGap(omitted: Int)
     // Activity reaction (header or desktop rhythm)
@@ -201,6 +220,16 @@ public enum PetActivityLogEvent: Sendable, Equatable {
     case manualFinished(PetAnimationState)
     case manualStopped(PetAnimationState, PetActivityLogReason)
     case manualNotStarted(PetAnimationState, PetActivityLogReason)
+    // Spontaneous gesture (header or desktop)
+    case gestureStarted(PetAnimationState)
+    // Clicks on the desktop pet
+    case oopsStarted
+    case oopsNotStarted(PetActivityLogReason)
+    case oopsStopped(PetActivityLogReason)
+    // Local-model animation (desktop)
+    case modelAnimationHeld(PetModelAnimation)
+    case modelAnimationStarted(PetModelAnimation)
+    case modelAnimationSkipped(PetModelAnimation, PetActivityLogReason)
     // Local-model accent (shared)
     case accentRequested(PetExpressionEvent)
     case accentAnswered(PetActivityLogModelAnswer)
@@ -214,22 +243,25 @@ public enum PetActivityLogEvent: Sendable, Equatable {
         case .restingStarted, .restingPaused, .restingStopped: return .resting
         case .walkStarted, .walkFinished, .walkPaused, .walkResumed, .walkStopped: return .walk
         case .manualStarted, .manualFinished, .manualStopped, .manualNotStarted: return .manual
+        case .gestureStarted: return .gesture
+        case .oopsStarted, .oopsNotStarted, .oopsStopped: return .interaction
         default: return .copilot
         }
     }
 
     public var stage: PetActivityLogStage {
         switch self {
-        case .observed: return .observed
+        case .observed, .observedSubagent: return .observed
         case .observationGap: return .notSampled
         case .reactionNotUsed, .reactionSkipped, .reactionStopped, .restingStopped,
              .walkPaused, .walkStopped, .manualStopped, .manualNotStarted,
-             .accentSkipped, .accentCancelled, .accentRemoved:
+             .accentSkipped, .accentCancelled, .accentRemoved,
+             .oopsNotStarted, .oopsStopped, .modelAnimationSkipped:
             return .suppressed
         case .reactionChosen, .accentRequested, .accentAnswered: return .interpreted
-        case .reactionHeld: return .deferred
+        case .reactionHeld, .modelAnimationHeld: return .deferred
         case .reactionStarted, .restingStarted, .restingPaused, .walkStarted, .walkResumed,
-             .manualStarted, .accentShown:
+             .manualStarted, .accentShown, .gestureStarted, .oopsStarted, .modelAnimationStarted:
             return .applied
         case .walkFinished, .manualFinished: return .ended
         }
@@ -239,11 +271,14 @@ public enum PetActivityLogEvent: Sendable, Equatable {
     public var title: String {
         switch self {
         case .observed(let kind): return "Copilot: \(Self.label(kind))"
+        case .observedSubagent(let role):
+            return "Copilot: \(Self.label(.subagentActive)) (agent type: \(role.label))"
         case .observationGap(let count):
             return count == 1 ? "1 live event not seen" : "\(count) live events not seen"
         case .reactionNotUsed: return "Not used for a reaction"
         case .reactionChosen(let kind, _): return "Reaction picked for “\(Self.label(kind))”"
         case .reactionHeld: return "Reaction waiting"
+        case .reactionStarted(.waiting): return "Reaction set: Waiting posture (not a wait)"
         case .reactionStarted(let row): return "Reaction set: \(row.displayName)"
         case .reactionSkipped: return "No reaction"
         case .reactionStopped: return "Reaction cut short"
@@ -259,10 +294,21 @@ public enum PetActivityLogEvent: Sendable, Equatable {
         case .manualFinished(let row): return "Action \(row.displayName) finished"
         case .manualStopped(let row, _): return "Action \(row.displayName) ended early"
         case .manualNotStarted(let row, _): return "Action \(row.displayName) not started"
+        case .gestureStarted(let row): return "Spontaneous gesture set: \(row.displayName)"
+        case .oopsStarted: return "Oops set (rapid clicks on the pet)"
+        case .oopsNotStarted: return "No Oops for the clicks"
+        case .oopsStopped: return "Oops cut short"
+        case .modelAnimationHeld(let animation): return "Local-model pose “\(animation.rawValue)” waiting"
+        case .modelAnimationStarted(let animation): return "Local-model pose set: \(animation.rawValue)"
+        case .modelAnimationSkipped(let animation, _): return "Local-model pose “\(animation.rawValue)” not shown"
         case .accentRequested(let kind): return "Local model asked about “\(Self.label(kind))”"
         case .accentAnswered(.accent(let expression)): return "Local model chose “\(expression.rawValue)”"
         case .accentAnswered(.noAccent): return "Local model chose no accent"
         case .accentAnswered(.noValidAnswer): return "No valid local-model answer"
+        case .accentAnswered(.animation(let animation, let expression)):
+            return expression == .none
+                ? "Local model chose the “\(animation.rawValue)” pose"
+                : "Local model chose “\(expression.rawValue)” and the “\(animation.rawValue)” pose"
         case .accentShown(let expression): return "Accent set: \(expression.rawValue)"
         case .accentSkipped: return "No accent"
         case .accentCancelled: return "Local-model request cancelled"
@@ -274,12 +320,17 @@ public enum PetActivityLogEvent: Sendable, Equatable {
     public var detail: String {
         switch self {
         case .observed: return "Anonymous live category from the watcher (no session, name or text)."
+        case .observedSubagent(.other):
+            return "Anonymous live category; its agent type is not on the exact local list or not linked (no name is kept)."
+        case .observedSubagent:
+            return "Anonymous live category; agent type from an exact local list of names (no name is kept). It says nothing about how long the helper works."
         case .observationGap:
             return "The watcher's short event window dropped them before the app read it; they are not listed."
         case .reactionNotUsed(let reason), .reactionSkipped(let reason), .reactionStopped(let reason),
              .restingStopped(let reason), .walkPaused(let reason), .walkStopped(let reason),
              .manualStopped(_, let reason), .manualNotStarted(_, let reason),
-             .accentSkipped(let reason), .accentRemoved(let reason):
+             .accentSkipped(let reason), .accentRemoved(let reason),
+             .oopsNotStarted(let reason), .oopsStopped(let reason), .modelAnimationSkipped(_, let reason):
             return reason.text
         case .accentCancelled(let reason): return reason.text + " Its answer is never shown."
         case .reactionChosen(_, let count):
@@ -293,11 +344,26 @@ public enum PetActivityLogEvent: Sendable, Equatable {
         case .walkResumed: return "Continues to the same spot."
         case .manualStarted: return "Your press; applied to the desktop pet's state for 3 s."
         case .manualFinished: return "Played its full 3 s."
+        case .gestureStarted:
+            return "Spontaneous life after a walk; it means nothing happened: not a completion and not a request for your attention."
+        case .oopsStarted:
+            return "Your 4 quick clicks on the desktop pet (within 2 s); not an error. At most one every 10 s."
+        case .modelAnimationHeld: return "Held until the activity reaction ends; dropped if no longer fresh."
+        case .modelAnimationStarted:
+            return "A validated, fresh local-model choice among the poses allowed for this category; 3 s on the desktop pet. It changes no status."
         case .accentRequested: return "One request with categories only."
         case .accentAnswered(.noValidAnswer):
             return "Failed, timed out, unavailable or unusable output; nothing is shown."
-        case .accentAnswered: return "Validated answer."
+        case .accentAnswered: return "Validated answer (closed lists only)."
         case .accentShown: return "Applied to the shared accent state for 2.5 s; what was drawn is not recorded."
+        }
+    }
+
+    /// An observation entry (links point to these).
+    var isObservation: Bool {
+        switch self {
+        case .observed, .observedSubagent: return true
+        default: return false
         }
     }
 
@@ -369,7 +435,9 @@ public struct PetActivityLog: Sendable {
                 let count = Int(min(missing, UInt64(Self.maxReportedGap)))
                 append(.observationGap(omitted: count), surface: .watcher, at: event.at, links: [], unlinked: 0)
             }
-            let entry = append(.observed(event.kind), surface: .watcher, at: event.at, links: [], unlinked: 0)
+            let observed: PetActivityLogEvent = event.kind == .subagentActive
+                ? .observedSubagent(event.agentRole ?? .other) : .observed(event.kind)
+            let entry = append(observed, surface: .watcher, at: event.at, links: [], unlinked: 0)
             observationByToken[event.token] = entry.sequence
             liveCursor = event.token
         }
@@ -413,10 +481,7 @@ public struct PetActivityLog: Sendable {
         entries.append(entry)
         if entries.count > Self.capacity {
             let overflow = entries.count - Self.capacity
-            let evictedObservation = entries.prefix(overflow).contains {
-                if case .observed = $0.event { return true }
-                return false
-            }
+            let evictedObservation = entries.prefix(overflow).contains { $0.event.isObservation }
             entries.removeFirst(overflow)
             // Sequences only grow, so everything below the oldest retained
             // sequence is gone. Drop those from the token map and from every

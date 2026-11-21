@@ -28,7 +28,8 @@ import Foundation
 //
 // Not implemented (no verified record contract in this repository):
 // `subagent.failed` reactions, requested/waiting input, errors, permission
-// denials, named review roles, and a root turn end. A completion never
+// denials, and a root turn end. (Agent *types* of live sub-agent starts are
+// categorized separately, by exact name only: `PetAgentRole.swift`.) A completion never
 // closes, idles or finishes a session, and never implies all work is done.
 //
 // Live boundary: the collector marks a slice live only when it continues a

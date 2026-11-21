@@ -44,7 +44,7 @@ struct PetExpressionSettingsView: View {
             }
             .help("When the watcher sees new work or a finished sub-agent, a model on this Mac may add a brief nod or small symbol. The pet's status is unchanged.")
             if expressions.provider != .off {
-                note("Only event categories such as “work started” are used; no session text, names, IDs or paths. Not a chat, and the pet never shows model text. Status, cues and activity never depend on a model; if it is unavailable, nothing changes. Choices are not quality-tested.")
+                note("Only event categories such as “work started” (and a sub-agent's anonymous type: review, plan/test or other) are used; no session text, names, IDs or paths. Not a chat, and the pet never shows model text. The model may pick a small accent and, on the desktop pet, one of the poses allowed for that category, shown after any activity reaction. Status, cues and activity never depend on a model; if it is unavailable, nothing changes. Choices are not quality-tested.")
             }
             switch expressions.provider {
             case .off: EmptyView()

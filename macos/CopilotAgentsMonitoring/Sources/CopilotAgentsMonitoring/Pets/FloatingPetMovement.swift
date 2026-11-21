@@ -3,8 +3,11 @@ import CoreGraphics
 import Foundation
 
 // Pure, AppKit-free roaming rules for the optional floating pet. Roaming is
-// a transient horizontal offset from the pet's home frame (default corner
-// or dragged anchor); it is never persisted and never changes the home.
+// a transient 2D offset from the pet's home frame (default corner or
+// dragged anchor): walks go in any direction — left/right, up/down and the
+// diagonals — at one constant speed along a straight line, within a bounded
+// neighbourhood of home that stays inside the display's visible area (the
+// whole panel). It is never persisted and never changes the home.
 // `FloatingPetCoordinator` drives it from its own injected movement tick
 // and decides when it may run; tests can step it directly.
 
@@ -13,8 +16,11 @@ import Foundation
 struct FloatingPetRoamConfiguration: Equatable {
     /// Walking speed, points per second.
     var speed: CGFloat = 16
-    /// Farthest distance from home either way, points.
+    /// Farthest horizontal distance from home either way, points.
     var halfRange: CGFloat = 120
+    /// Farthest vertical distance from home either way, points (0: walks
+    /// stay horizontal, exactly as before 2D walking).
+    var verticalHalfRange: CGFloat = 80
     /// Shortest walk worth taking, points.
     var minimumWalk: CGFloat = 24
     /// Rest after each walk, seconds.
@@ -32,6 +38,16 @@ struct FloatingPetRoamConfiguration: Equatable {
     /// the Idle life (one draw in 0...1 per opportunity; walk below it).
     /// Non-finite values use 0.5; others are clamped to 0...1.
     var companionWalkChance: Double = 0.5
+    /// Spontaneous gestures after a finished walk (desktop pet only; only
+    /// where resting life is on, Moderate/Frequent). Each has its own
+    /// shortest gap, sampled once per gap, seconds; never a completion and
+    /// never a request for attention.
+    /// Hop (Jumping row).
+    var gestureGap: ClosedRange<Double> = 90...180
+    /// Wave (Waving row).
+    var waveGap: ClosedRange<Double> = 45...90
+    /// Shortest time between any two spontaneous gestures, seconds.
+    var gestureSpacing: TimeInterval = 20
 
     static let standard = FloatingPetRoamConfiguration()
 }
@@ -44,7 +60,9 @@ enum FloatingPetLifeChoice: Equatable {
     case idle
 }
 
-/// Actual horizontal locomotion during the last step.
+/// Facing of the last step (the sprite has left/right run rows only; a
+/// vertical walk keeps the facing of its horizontal part, or the previous
+/// one when it has none — no up/down rows are invented).
 enum FloatingPetLocomotion: Equatable {
     case left
     case right
@@ -62,6 +80,7 @@ struct FloatingPetRoamState: Equatable {
     enum Phase: Equatable {
         /// Resting; `until` is chosen on the first step (nil before).
         case resting(until: Date?)
+        /// Horizontal target; the vertical one is `verticalTarget`.
         case walking(target: CGFloat)
         /// Companion life chose the Idle life: no walking until the caller
         /// reports its end (`endLife`), which starts the next rest.
@@ -70,6 +89,12 @@ struct FloatingPetRoamState: Equatable {
 
     /// Horizontal offset from the home frame, points.
     private(set) var offset: CGFloat = 0
+    /// Vertical offset from the home frame, points (AppKit: up is positive).
+    private(set) var verticalOffset: CGFloat = 0
+    /// Vertical target of the current walk (meaningful only while walking).
+    private(set) var verticalTarget: CGFloat = 0
+    /// Facing kept across walks (a purely vertical walk keeps it).
+    private(set) var facing: FloatingPetLocomotion = .right
     private(set) var phase: Phase = .resting(until: nil)
     /// Set only by a step that actually moved the pet.
     private(set) var locomotion: FloatingPetLocomotion?
@@ -86,6 +111,22 @@ struct FloatingPetRoamState: Equatable {
         let upper = min(visibleFrame.maxX - home.maxX, halfRange)
         guard lower <= 0, upper >= 0 else { return 0...0 }
         return lower...upper
+    }
+
+    /// Vertical offsets that keep `home` inside `visibleFrame`, at most
+    /// `halfRange` either way; `0...0` for unusable geometry or no range.
+    static func verticalOffsetRange(home: CGRect, visibleFrame: CGRect, halfRange: CGFloat) -> ClosedRange<CGFloat> {
+        guard FloatingPetPlacement.isUsable(home), FloatingPetPlacement.fits(home.size, in: visibleFrame),
+              halfRange.isFinite, halfRange > 0 else { return 0...0 }
+        let lower = max(visibleFrame.minY - home.minY, -halfRange)
+        let upper = min(visibleFrame.maxY - home.maxY, halfRange)
+        guard lower <= 0, upper >= 0 else { return 0...0 }
+        return lower...upper
+    }
+
+    /// Both offsets lie inside their ranges.
+    func isInside(_ range: ClosedRange<CGFloat>, vertical: ClosedRange<CGFloat>) -> Bool {
+        range.contains(offset) && vertical.contains(verticalOffset)
     }
 
     /// Stops locomotion and forgets the step time, keeping the offset and
@@ -140,9 +181,17 @@ struct FloatingPetRoamState: Equatable {
     /// `companionWalkChance` it walks (when there is room), otherwise it
     /// enters `living` and returns `.idle` for the caller to start the Idle
     /// life. Returns the choice only on the step that took it.
+    ///
+    /// `verticalRange` (from `verticalOffsetRange`; default `0...0`) enables
+    /// 2D walks: a destination is a direction (any angle: cardinal, diagonal
+    /// or in between) and a distance of at least `minimumWalk` that stays in
+    /// both ranges; the pet then moves in a straight line at `speed` (the
+    /// norm of each step, never more than `speed * maximumStep`). With no
+    /// vertical room it walks horizontally exactly as before.
     @discardableResult
     mutating func step(
         now: Date, range: ClosedRange<CGFloat>,
+        verticalRange: ClosedRange<CGFloat> = 0...0,
         configuration: FloatingPetRoamConfiguration = .standard,
         companion: Bool = false,
         random: (ClosedRange<Double>) -> Double
@@ -150,11 +199,13 @@ struct FloatingPetRoamState: Equatable {
         let previous = lastStep
         lastStep = now
         locomotion = nil
-        guard range.lowerBound.isFinite, range.upperBound.isFinite else { return nil }
-        if !range.contains(offset) {
+        guard range.lowerBound.isFinite, range.upperBound.isFinite,
+              verticalRange.lowerBound.isFinite, verticalRange.upperBound.isFinite else { return nil }
+        if !range.contains(offset) || !verticalRange.contains(verticalOffset) {
             // Only reachable if the caller did not reset after a geometry
             // change; settle inside and rest rather than walk from outside.
             offset = min(max(offset, range.lowerBound), range.upperBound)
+            verticalOffset = min(max(verticalOffset, verticalRange.lowerBound), verticalRange.upperBound)
             phase = .resting(until: nil)
         }
         func rest(_ duration: ClosedRange<Double>) -> Phase {
@@ -180,36 +231,94 @@ struct FloatingPetRoamState: Equatable {
             }
             guard now >= until else { return nil }
             guard companion else {
-                if let target = Self.target(from: offset, in: range, minimumWalk: configuration.minimumWalk, random: random) {
-                    phase = .walking(target: target)
-                } else {
-                    phase = rest(pause)
+                if beginWalk(range: range, verticalRange: verticalRange, configuration: configuration, random: random) {
+                    return nil
                 }
+                phase = rest(pause)
                 return nil
             }
             // One draw per opportunity, before any destination is sampled;
             // no room to walk falls back to the Idle life.
             if Self.pick(0...1, random) < Self.walkChance(configuration),
-               let target = Self.target(from: offset, in: range, minimumWalk: configuration.minimumWalk, random: random) {
-                phase = .walking(target: target)
+               beginWalk(range: range, verticalRange: verticalRange, configuration: configuration, random: random) {
                 return .walk
             }
             phase = .living
             return .idle
         case .walking(let rawTarget):
             let target = min(max(rawTarget, range.lowerBound), range.upperBound)
-            let distance = target - offset
+            let targetY = min(max(verticalTarget, verticalRange.lowerBound), verticalRange.upperBound)
+            let dx = target - offset, dy = targetY - verticalOffset
+            let distance = (dx * dx + dy * dy).squareRoot()
             let stride = configuration.speed * CGFloat(elapsed)
-            guard stride.isFinite, stride > 0 else { return nil }
-            if abs(distance) <= stride {
+            guard stride.isFinite, stride > 0, distance.isFinite else { return nil }
+            if distance <= stride {
                 offset = target
+                verticalOffset = targetY
                 phase = rest(pause)
             } else {
-                offset += distance < 0 ? -stride : stride
+                // Constant speed along the straight line (norm = stride).
+                offset += dx / distance * stride
+                verticalOffset += dy / distance * stride
             }
-            if distance != 0 { locomotion = distance < 0 ? .left : .right }
+            if distance != 0 {
+                // Facing follows the horizontal part; a (nearly) vertical
+                // walk keeps the last facing (no up/down rows exist).
+                if abs(dx) > Self.facingThreshold { facing = dx < 0 ? .left : .right }
+                locomotion = facing
+            }
             return nil
         }
+    }
+
+    /// Horizontal remainder below which a step does not change the facing.
+    static let facingThreshold: CGFloat = 0.01
+
+    /// Picks a destination and enters `walking`; false when there is no room.
+    /// With vertical room: one direction draw (0...2π) and one distance draw;
+    /// if that ray has less than `minimumWalk` of room, the opposite ray,
+    /// then the horizontal-only rule. Without: the horizontal-only rule.
+    private mutating func beginWalk(
+        range: ClosedRange<CGFloat>, verticalRange: ClosedRange<CGFloat>,
+        configuration: FloatingPetRoamConfiguration, random: (ClosedRange<Double>) -> Double
+    ) -> Bool {
+        let walk = max(configuration.minimumWalk, 0)
+        if verticalRange.lowerBound < verticalRange.upperBound {
+            let angle = Self.pick(0...(2 * Double.pi), random)
+            for direction in [angle, angle + Double.pi] {
+                let ux = CGFloat(cos(direction)), uy = CGFloat(sin(direction))
+                let room = Self.room(from: CGPoint(x: offset, y: verticalOffset), ux: ux, uy: uy,
+                                     range: range, verticalRange: verticalRange)
+                guard room >= walk, room > 0 else { continue }
+                let length = CGFloat(Self.pick(Double(walk)...Double(room), random))
+                let x = min(max(offset + ux * length, range.lowerBound), range.upperBound)
+                let y = min(max(verticalOffset + uy * length, verticalRange.lowerBound), verticalRange.upperBound)
+                phase = .walking(target: x)
+                verticalTarget = y
+                return true
+            }
+        }
+        guard let target = Self.target(from: offset, in: range, minimumWalk: configuration.minimumWalk, random: random) else {
+            return false
+        }
+        phase = .walking(target: target)
+        verticalTarget = verticalOffset
+        return true
+    }
+
+    /// How far a ray from `origin` in unit direction (`ux`, `uy`) stays in
+    /// both ranges (0 when it leaves at once).
+    static func room(
+        from origin: CGPoint, ux: CGFloat, uy: CGFloat,
+        range: ClosedRange<CGFloat>, verticalRange: ClosedRange<CGFloat>
+    ) -> CGFloat {
+        func limit(_ value: CGFloat, _ unit: CGFloat, _ bounds: ClosedRange<CGFloat>) -> CGFloat {
+            guard abs(unit) > 1e-9 else { return .infinity }
+            let edge = unit > 0 ? bounds.upperBound : bounds.lowerBound
+            return max((edge - value) / unit, 0)
+        }
+        let room = min(limit(origin.x, ux, range), limit(origin.y, uy, verticalRange))
+        return room.isFinite ? room : 0
     }
 
     private static func walkChance(_ configuration: FloatingPetRoamConfiguration) -> Double {

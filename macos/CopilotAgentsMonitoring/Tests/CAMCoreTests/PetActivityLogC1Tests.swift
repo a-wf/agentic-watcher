@@ -13,6 +13,38 @@ final class PetActivityLogC1Tests: XCTestCase {
         .init(kind: .workStarted, at: date(seconds), token: token)
     }
 
+    func testNewTypedEntriesKeepGestureClicksAndCopilotOriginsDistinctAndClearSafe() {
+        var log = PetActivityLog()
+        let events = [
+            PetLiveEvent(kind: .subagentActive, at: date(0), token: 1, agentRole: .review),
+            .init(kind: .subagentActive, at: date(0), token: 2, agentRole: .planTest),
+            .init(kind: .subagentActive, at: date(0), token: 3, agentRole: .other)
+        ]
+        log.observeLiveEvents(events)
+        XCTAssertEqual(log.entries.map(\.event), [.observedSubagent(.review), .observedSubagent(.planTest), .observedSubagent(.other)])
+        for row in [PetAnimationState.waving, .jumping] {
+            let event = PetActivityLogEvent.gestureStarted(row)
+            XCTAssertEqual(event.origin, .gesture)
+            XCTAssertEqual(event.stage, .applied)
+            XCTAssertFalse(event.title.contains("attention"))
+            XCTAssertFalse(event.title.contains("completed"))
+            log.record(event, surface: .desktop, at: date(1))
+        }
+        XCTAssertEqual(PetActivityLogEvent.oopsStarted.origin, .interaction)
+        XCTAssertEqual(PetActivityLogEvent.oopsStarted.origin.label, "Clicks")
+        for index in 0..<500 {
+            log.record(.oopsStarted, surface: .desktop, at: date(Double(index)))
+        }
+        XCTAssertEqual(log.entries.count, 500)
+        XCTAssertTrue(log.entries.allSatisfy { $0.event == .oopsStarted && $0.links.isEmpty })
+        let sequence = log.entries.last?.sequence
+        log.removeAllEntries()
+        XCTAssertFalse(log.observeLiveEvents(events), "New typed observations obey the same clear cursor")
+        let next = log.record(.modelAnimationStarted(.review), surface: .desktop, at: date(501), liveTokens: [1])
+        XCTAssertEqual(next.sequence, (sequence ?? 0) + 1)
+        XCTAssertEqual(next.unlinkedSources, 1)
+    }
+
     func testFiveHundredAndFirstEntryEvictsOldestWithoutWallClockReordering() {
         var log = PetActivityLog()
         for index in 1...501 {
@@ -254,8 +286,9 @@ final class PetActivityLogC1Tests: XCTestCase {
         let livePass = collector.runPass(now: now.addingTimeInterval(64))
         route(livePass)
         XCTAssertEqual(log.entries.map(\.event), [
-            .observed(.sessionOpened), .observed(.workStarted), .observed(.subagentActive),
-            .observed(.subagentCompleted), .reactionChosen(.subagentCompleted, considered: 4),
+            .observed(.sessionOpened), .observed(.workStarted), .observedSubagent(.other),
+            .observed(.subagentCompleted), .reactionNotUsed(.waveReserved),
+            .reactionChosen(.subagentCompleted, considered: 4),
             .reactionStarted(.jumping)
         ])
         XCTAssertEqual(log.entries.suffix(2).map(\.links), [[1, 2, 3, 4], [1, 2, 3, 4]])

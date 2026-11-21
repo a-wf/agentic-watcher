@@ -52,7 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.floatingPet = floatingPet
         let expressions = PetExpressionController(
             inputs: .app(model: model, pets: pets, floatingPet: floatingPet), floatingContent: floatingPet.content,
-            localModels: PetLocalModelCenter(), activityLog: activityLog
+            localModels: PetLocalModelCenter(), animationSink: floatingPet, activityLog: activityLog
         )
         self.expressions = expressions
         statusController = StatusPopoverController(

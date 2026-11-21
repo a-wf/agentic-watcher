@@ -50,7 +50,20 @@ enum AppleIntelligenceExpressionEngine {
         #endif
     }
 
+    /// Legacy form (strict single-key answer).
     static func expression(for event: PetExpressionEvent, prompt: String) async -> PetExpression? {
+        guard let text = await respond(prompt) else { return nil }
+        return PetExpressionResponse.expression(fromModelText: text, event: event)
+    }
+
+    /// The validated choice (accent and optional animation from the query's
+    /// closed lists, same shared prompt and validation as every engine).
+    static func choice(for query: PetExpressionQuery, prompt: String) async -> PetExpressionChoice? {
+        guard let text = await respond(prompt) else { return nil }
+        return PetExpressionResponse.choice(fromModelText: text, query: query)
+    }
+
+    private static func respond(_ prompt: String) async -> String? {
         guard !prompt.isEmpty, prompt.utf8.count <= PetExpressionPrompt.maxBytes else { return nil }
         #if canImport(FoundationModels)
         if #available(macOS 26, *) {
@@ -58,7 +71,7 @@ enum AppleIntelligenceExpressionEngine {
                 await FoundationModelsBridge.respond(prompt)
             }
             guard let text, !Task.isCancelled else { return nil }
-            return PetExpressionResponse.expression(fromModelText: text, event: event)
+            return text
         }
         #endif
         return nil

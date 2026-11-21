@@ -8,14 +8,25 @@ import Foundation
 /// - `acknowledgment`: a fresh committed live Copilot event (`observe`), its
 ///   row looped for exactly `eventDuration` (3 s), started only by a fresh
 ///   event (never by a clock), and rate-limited start-to-start by the event
-///   cooldown (15/8/6 s; never below `minimumCooldown`, 6 s).
+///   cooldown (15/8/6 s; never below `minimumCooldown`, 6 s). Rows
+///   (`PetVisualPendingCue.row(for:role:)`): verified completion → Jumping;
+///   work started/added and other/unknown sub-agent starts → Running (Work);
+///   a `review`-type sub-agent start → Review; a `plan_test`-type start →
+///   Waiting, as a calm posture only (never a claim that anything waits).
+///   A session opening has no cue. Waving is never an event cue: it is
+///   only an occasional spontaneous gesture (below), and never stands for a
+///   request for the user's attention (no verified record provides one).
 /// - `ambient`: an optional resting "life" cue (`observeAmbient`): the Idle
 ///   row only, carrying no meaning, with one life duration sampled in
 ///   `ambientDurationRange` (3–10 s; random source injected). It never
 ///   reads snapshots or events and never touches the event cooldown. It
 ///   starts from the interval wait, or only from the caller's own
 ///   opportunities (`startAmbientLife`; the desktop companion's Frequent
-///   wandering), never both.
+///   wandering), never both. A caller may also start a short ambient
+///   *gesture* (`startAmbientLife(gesture:)`, e.g. the desktop pet's wave
+///   or hop after a walk): same rules, a different row, reported as a
+///   gesture; it carries no meaning, is never a completion and never a
+///   request for attention.
 ///
 /// Ambient protection, pause and resume: the first `ambientProtectedTime`
 /// (3 s) of ambient activity is never taken over. A fresh event arriving
@@ -234,17 +245,22 @@ public struct PetVisualRhythm: Sendable {
         // Snapshot age gates only new events (0–30 s at acceptance); an older
         // snapshot never cuts a cue that is already visible.
         let age = now.timeIntervalSince(snapshot.generatedAt)
+        // Only categories with a cue row compete (a session opening has none).
+        let cueEvents = batch.accepted.filter { PetVisualPendingCue.row(for: $0.kind, role: $0.agentRole) != nil }
+        let uncued = batch.accepted.filter { PetVisualPendingCue.row(for: $0.kind, role: $0.agentRole) == nil }
+        if !uncued.isEmpty { report(.reactionNotUsed(.waveReserved), at: now, tokens: uncued.map(\.token)) }
         if age >= 0, age <= PetTransitionDetector.freshness,
-           let event = PetTransitionDetector.mostSignificant(events) {
-            report(.reactionChosen(event, considered: events.count), at: now, tokens: tokens)
+           let chosen = PetTransitionDetector.mostSignificantEvent(cueEvents) {
+            report(.reactionChosen(chosen.kind, considered: events.count), at: now, tokens: tokens)
             offer(
                 PetVisualPendingCue(
-                    event: event, observedAt: now, passAt: snapshot.generatedAt, notBefore: now, liveTokens: tokens
+                    event: chosen.kind, observedAt: now, passAt: snapshot.generatedAt, notBefore: now,
+                    liveTokens: tokens, agentRole: chosen.agentRole
                 ),
                 now: now, interval: interval
             )
-        } else if !events.isEmpty {
-            report(.reactionSkipped(.stale), at: now, tokens: tokens)
+        } else if !cueEvents.isEmpty {
+            report(.reactionSkipped(.stale), at: now, tokens: cueEvents.map(\.token))
         }
         promote(now: now, interval: interval)
     }
@@ -353,11 +369,18 @@ public struct PetVisualRhythm: Sendable {
     /// but never starts a cue from the interval wait: the caller's own
     /// opportunities start them with `startAmbientLife`, so ambient has a
     /// single clock.
+    ///
+    /// `gesture` (e.g. the desktop pet's due spontaneous wave or hop): when this
+    /// check would start an interval Idle life, that gesture plays instead
+    /// (`gestureLoops` cycles, no random draw, same rules; reported as a
+    /// gesture). Returns true only when such a gesture started, so the caller
+    /// can restart its own gap. Same clock, never an extra start.
+    @discardableResult
     public mutating func observeAmbient(
         interval: TimeInterval?, factualState: PetAnimationState, canAnimate: Bool, now: Date,
-        startsOnInterval: Bool = true,
+        startsOnInterval: Bool = true, gesture: PetAnimationState? = nil,
         random: (ClosedRange<Double>) -> Double = { Double.random(in: $0) }
-    ) {
+    ) -> Bool {
         // Retire an ended event cue (a paused ambient then resumes exactly
         // as scheduled); never changes the event cooldown or a pending event.
         if let acknowledgment, acknowledgment.state(at: now) == nil { self.acknowledgment = nil }
@@ -370,7 +393,7 @@ public struct PetVisualRhythm: Sendable {
                 reason = .settingChanged
             }
             resetAmbient(at: now, reason: reason)
-            return
+            return false
         }
         let gap = max(Self.ambientMinimumInterval, interval)
         let continuous = ambientCheckedAt.map {
@@ -385,17 +408,23 @@ public struct PetVisualRhythm: Sendable {
             ambient = nil
             ambientInterval = gap
             ambientAnchor = now
-            return
+            return false
         }
         // An event cue is shown: keep a paused ambient, start nothing.
-        guard acknowledgment == nil else { return }
-        if let ambient, now.timeIntervalSince(ambient.startedAt) < ambient.duration { return }
+        guard acknowledgment == nil else { return false }
+        if let ambient, now.timeIntervalSince(ambient.startedAt) < ambient.duration { return false }
         ambient = nil
-        guard startsOnInterval, pending == nil, now.timeIntervalSince(anchor) >= gap else { return }
+        guard startsOnInterval, pending == nil, now.timeIntervalSince(anchor) >= gap else { return false }
+        if let gesture, gesture != .idle {
+            // The caller's due gesture replaces this interval's Idle life.
+            startGesture(gesture, now: now)
+            return true
+        }
         let life = PetVisualAcknowledgment(row: .idle, startedAt: now, duration: Self.ambientDuration(random))
         ambient = life
         ambientAnchor = now
         report(.restingStarted(seconds: Int(life.duration.rounded())), at: now)
+        return false
     }
 
     /// Starts one ambient Idle life now, on a caller's own opportunity
@@ -407,19 +436,41 @@ public struct PetVisualRhythm: Sendable {
     /// at most `ambientMaximumCheckGap` ago), no event cue is shown or
     /// pending, and no ambient life is running or paused. Returns whether it
     /// started; a refusal changes nothing (no retry, backlog or replay).
+    ///
+    /// `gesture` (e.g. `.jumping`): instead of an Idle life, one short
+    /// meaningless gesture of that row for `gestureLoops` atlas cycles (no
+    /// random draw), under exactly the same conditions and rules; reported
+    /// as a gesture (never as an event, a completion or a reaction).
     @discardableResult
     public mutating func startAmbientLife(
-        now: Date, random: (ClosedRange<Double>) -> Double = { Double.random(in: $0) }
+        now: Date, gesture: PetAnimationState? = nil,
+        random: (ClosedRange<Double>) -> Double = { Double.random(in: $0) }
     ) -> Bool {
         guard ambientInterval != nil, ambientAnchor != nil, let checked = ambientCheckedAt,
               now >= checked, now.timeIntervalSince(checked) <= Self.ambientMaximumCheckGap,
               acknowledgment == nil, pending == nil else { return false }
         if let ambient, now.timeIntervalSince(ambient.startedAt) < ambient.duration { return false }
+        if let gesture, gesture != .idle {
+            startGesture(gesture, now: now)
+            return true
+        }
         let life = PetVisualAcknowledgment(row: .idle, startedAt: now, duration: Self.ambientDuration(random))
         ambient = life
         ambientAnchor = now
         report(.restingStarted(seconds: Int(life.duration.rounded())), at: now)
         return true
+    }
+
+    /// Atlas cycles of one ambient gesture (`startAmbientLife(gesture:)`).
+    public static let gestureLoops: Double = 2
+
+    /// One meaningless ambient gesture of `row` from `now` (callers checked
+    /// every condition).
+    private mutating func startGesture(_ row: PetAnimationState, now: Date) {
+        let cycle = Double(row.loopMilliseconds) / 1_000
+        ambient = PetVisualAcknowledgment(row: row, startedAt: now, duration: cycle * Self.gestureLoops)
+        ambientAnchor = now
+        report(.gestureStarted(row), at: now)
     }
 }
 
@@ -443,25 +494,49 @@ public struct PetVisualPendingCue: Sendable, Equatable {
     public let notBefore: Date
     /// Anonymous tokens of the batch it stands for (activity log links only).
     public let liveTokens: [UInt64]
+    /// Agent-type category of a sub-agent start (nil for other categories).
+    public let agentRole: PetAgentRole?
 
-    public init(event: PetExpressionEvent, observedAt: Date, passAt: Date, notBefore: Date, liveTokens: [UInt64] = []) {
+    public init(
+        event: PetExpressionEvent, observedAt: Date, passAt: Date, notBefore: Date, liveTokens: [UInt64] = [],
+        agentRole: PetAgentRole? = nil
+    ) {
         self.event = event
         self.observedAt = observedAt
         self.passAt = passAt
         self.notBefore = notBefore
         self.liveTokens = liveTokens
+        self.agentRole = event == .subagentActive ? agentRole : nil
     }
 
+    /// The cue row (only categories with a row are ever offered).
     public var row: PetAnimationState {
+        Self.row(for: event, role: agentRole) ?? .idle
+    }
+
+    /// Cue row per category: completion → Jumping; work and other/unknown
+    /// sub-agent starts → Running; `review` start → Review; `plan_test`
+    /// start → Waiting (a posture, not a wait). A session opening → nil:
+    /// Waving is only a spontaneous gesture, never an event cue.
+    public static func row(for event: PetExpressionEvent, role: PetAgentRole?) -> PetAnimationState? {
         switch event {
         case .subagentCompleted: return .jumping
-        case .workStarted, .workAdded, .subagentActive: return .running
-        case .sessionOpened: return .waving
+        case .workStarted, .workAdded: return .running
+        case .subagentActive:
+            switch role ?? .other {
+            case .review: return .review
+            case .planTest: return .waiting
+            case .other: return .running
+            }
+        case .sessionOpened: return nil
         }
     }
 
     func waiting(until date: Date) -> PetVisualPendingCue {
-        PetVisualPendingCue(event: event, observedAt: observedAt, passAt: passAt, notBefore: date, liveTokens: liveTokens)
+        PetVisualPendingCue(
+            event: event, observedAt: observedAt, passAt: passAt, notBefore: date, liveTokens: liveTokens,
+            agentRole: agentRole
+        )
     }
 }
 

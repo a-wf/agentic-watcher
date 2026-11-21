@@ -84,6 +84,7 @@ final class PetLocalModelCenterC1Tests: XCTestCase {
         XCTAssertEqual(rig.controller.requestsStarted, 1)
         XCTAssertFalse(rig.center.qwenReady)
         XCTAssertNil(rig.center.requester(for: .integratedQwen))
+        XCTAssertNil(rig.center.choiceRequester(for: .integratedQwen))
         XCTAssertFalse(rig.center.qwenLoaded)
         XCTAssertFalse(rig.center.qwenLoadFailed, "Runtime failure is not a model-load failure")
         XCTAssertNil(rig.controller.overlay)
@@ -122,6 +123,8 @@ final class PetLocalModelCenterC1Tests: XCTestCase {
         center.setQwenActivated(true)
         XCTAssertNil(center.requester(for: .off))
         XCTAssertNil(center.requester(for: .legacyOllama))
+        XCTAssertNil(center.choiceRequester(for: .off))
+        XCTAssertNil(center.choiceRequester(for: .legacyOllama))
         XCTAssertFalse(center.qwenActivated)
         XCTAssertFalse(center.qwenLoaded)
         XCTAssertEqual(center.runtime, .unchecked)
@@ -130,6 +133,10 @@ final class PetLocalModelCenterC1Tests: XCTestCase {
         XCTAssertEqual(probes.counts.check, 0)
         XCTAssertEqual(probes.counts.open, 0)
         center.shutdown()
+        for provider in PetExpressionProvider.allCases {
+            XCTAssertNil(center.requester(for: provider))
+            XCTAssertNil(center.choiceRequester(for: provider))
+        }
     }
 
     @MainActor
@@ -151,17 +158,24 @@ final class PetLocalModelCenterC1Tests: XCTestCase {
                       .appleIntelligenceNotEnabled, .modelNotReady, .unavailable, .available] {
             availability = state
             XCTAssertEqual(center.requester(for: .appleIntelligence) != nil, state == .available)
+            XCTAssertEqual(center.choiceRequester(for: .appleIntelligence) != nil, state == .available)
             XCTAssertEqual(center.apple, state)
             XCTAssertNil(center.requester(for: .integratedQwen))
             XCTAssertNil(center.requester(for: .legacyOllama))
+            XCTAssertNil(center.choiceRequester(for: .integratedQwen))
+            XCTAssertNil(center.choiceRequester(for: .legacyOllama))
+            XCTAssertNil(center.choiceRequester(for: .off))
         }
-        XCTAssertEqual(reads, 8)
+        XCTAssertEqual(reads, 15, "Activation once, then the same availability gate for both requester forms")
         center.shutdown()
         availability = .unavailable
         center.refresh()
         center.activate(provider: .appleIntelligence)
         XCTAssertNil(center.requester(for: .appleIntelligence))
-        XCTAssertEqual(reads, 8, "Shutdown prevents even availability reads")
+        for provider in PetExpressionProvider.allCases {
+            XCTAssertNil(center.choiceRequester(for: provider))
+        }
+        XCTAssertEqual(reads, 15, "Shutdown prevents even availability reads")
     }
 
     @MainActor
@@ -194,6 +208,7 @@ final class PetLocalModelCenterC1Tests: XCTestCase {
         XCTAssertFalse(center.qwenActivated, "Activation requires installation")
         XCTAssertFalse(center.qwenReady)
         XCTAssertNil(center.requester(for: .integratedQwen))
+        XCTAssertNil(center.choiceRequester(for: .integratedQwen))
         XCTAssertEqual(probes.counts.fetch, 0)
         XCTAssertEqual(probes.counts.open, 0)
         center.download() // Represents the caller's explicit consent action, not UI consent validation.
@@ -202,8 +217,13 @@ final class PetLocalModelCenterC1Tests: XCTestCase {
         XCTAssertEqual(probes.counts.fetch, 1)
         XCTAssertFalse(center.qwenReady, "Downloading alone is not lazy-load consent")
         XCTAssertFalse(center.qwenLoaded)
+        XCTAssertNil(center.requester(for: .integratedQwen))
+        XCTAssertNil(center.choiceRequester(for: .integratedQwen), "Installation without activation is not consent")
         center.setQwenActivated(true)
         XCTAssertTrue(center.qwenReady)
+        XCTAssertEqual(center.choiceRequester(for: .integratedQwen) != nil,
+                       center.requester(for: .integratedQwen) != nil,
+                       "Both forms include the same current energy gate, without running inference")
         XCTAssertTrue(PresentationPreferences.loadPetQwenActivation(defaults: defaults))
         XCTAssertEqual(probes.counts.open, 0, "Even activation never opens or loads until a new eligible event")
         center.activate(provider: .off)
@@ -213,6 +233,8 @@ final class PetLocalModelCenterC1Tests: XCTestCase {
         XCTAssertFalse(center.qwenActivated)
         XCTAssertFalse(PresentationPreferences.loadPetQwenActivation(defaults: defaults))
         XCTAssertNil(store.loadablePath())
+        XCTAssertNil(center.requester(for: .integratedQwen))
+        XCTAssertNil(center.choiceRequester(for: .integratedQwen))
         center.shutdown()
         let saved = defaults.persistentDomain(forName: suite)! as NSDictionary
         center.download()
@@ -255,7 +277,80 @@ final class PetLocalModelCenterC1Tests: XCTestCase {
         XCTAssertEqual(center.runtime, .unchecked)
         XCTAssertFalse(center.qwenReady)
         XCTAssertNil(center.requester(for: .integratedQwen))
+        XCTAssertNil(center.choiceRequester(for: .integratedQwen))
         XCTAssertNil(defaults.persistentDomain(forName: suite))
+    }
+
+    @MainActor
+    func testRealCenterUnavailableProviderLogsSkippedWithoutOverridesPoseOrNetworkFallback() async throws {
+        for provider in [PetExpressionProvider.appleIntelligence, .integratedQwen] {
+            let suite = "PetLocalModels-unavailable-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            PresentationPreferences.savePetExpressionProvider(provider, defaults: defaults)
+            let probes = LocalModelProbes()
+            let center = PetLocalModelCenter(
+                store: .init(location: .inMemory, transport: .init { _, _, _, _ in
+                    probes.fetch()
+                    XCTFail("No install or fallback is permitted")
+                    throw QwenModelError.unavailable
+                }), defaults: defaults,
+                appleAvailability: { .unavailable },
+                runtimeCheck: { probes.check(); return .ready },
+                runtimeOpen: { probes.open(); XCTFail("Unavailable provider must not open a runtime"); return .ready }
+            )
+            let snapshots = PassthroughSubject<PetExpressionSnapshot, Never>()
+            let log = PetActivityLogStore()
+            log.observeLiveEvents(from: snapshots.map { $0.frame.liveEvents }.eraseToAnyPublisher())
+            let sink = UnavailableLocalAnimationSink()
+            let origin = Date(timeIntervalSince1970: 1_794_312_000)
+            let date = origin.addingTimeInterval(1)
+            LocalEngineNoNetwork.reset()
+            URLProtocol.registerClass(LocalEngineNoNetwork.self)
+            let controller = PetExpressionController(
+                inputs: .init(
+                    snapshots: snapshots.eraseToAnyPublisher(), completionReactions: { true },
+                    surfaceVisible: { true }, dragging: { false }, statusAllowsAccent: { _ in true },
+                    changes: Empty<Void, Never>().eraseToAnyPublisher()
+                ),
+                localModels: center, animationSink: sink, defaults: defaults, now: { date }, activityLog: log
+                // No requester/choiceRequester override: follows the real center gate.
+            )
+            defer {
+                controller.shutdown()
+                URLProtocol.unregisterClass(LocalEngineNoNetwork.self)
+                defaults.removePersistentDomain(forName: suite)
+            }
+            if provider == .integratedQwen {
+                try await waitForLocalState { center.runtime == .ready && center.qwenPhase == .unavailable }
+            }
+            var frame = PetActivityFrame(
+                sessions: [.init(rootOpening: origin.addingTimeInterval(-1), rootWork: origin, latestEvent: origin)],
+                ingestionPaused: false
+            )
+            snapshots.send(.init(frame: frame, generatedAt: origin, backfillInProgress: false))
+            for _ in 0..<16 { await Task.yield() }
+            // Wait for the baseline main-queue delivery, not only actor tasks.
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+            frame.liveEvents = [.init(kind: .subagentActive, at: date, token: 1, agentRole: .review)]
+            snapshots.send(.init(frame: frame, generatedAt: date, backfillInProgress: false))
+            try await waitForLocalState { log.log.entries.contains { $0.event == .accentSkipped(.modelUnavailable) } }
+            XCTAssertEqual(log.log.entries.map(\.event), [.observedSubagent(.review), .accentSkipped(.modelUnavailable)])
+            XCTAssertEqual(controller.requestsStarted, 0)
+            XCTAssertFalse(controller.hasRequestInFlight)
+            XCTAssertNil(controller.overlay)
+            XCTAssertTrue(sink.requests.isEmpty)
+            XCTAssertEqual(probes.counts.open, 0)
+            XCTAssertEqual(probes.counts.fetch, 0)
+            XCTAssertEqual(LocalEngineNoNetwork.requestsStarted, 0)
+            let saved = log.log.entries
+            snapshots.send(.init(frame: frame, generatedAt: date, backfillInProgress: false))
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+            XCTAssertEqual(log.log.entries, saved, "An unavailable provider does not replay the consumed event")
+        }
     }
 
     func testDisabledEngineAndInvalidPromptsNeverOpenRuntimeAndShutdownCannotReenable() async {
@@ -421,6 +516,17 @@ private final class LocalControllerEngineRig {
         defaults.removePersistentDomain(forName: suite)
         try? FileManager.default.removeItem(at: root)
     }
+}
+
+@MainActor
+private final class UnavailableLocalAnimationSink: PetModelAnimationSink {
+    private(set) var requests: [PetModelAnimationRequest] = []
+    func playModelAnimation(_ request: PetModelAnimationRequest) -> Bool {
+        requests.append(request)
+        XCTFail("Unavailable engines must not send any pose to the sink")
+        return false
+    }
+    func cancelModelAnimation(reason: PetActivityLogReason) {}
 }
 
 private final class LocalEngineNoNetwork: URLProtocol, @unchecked Sendable {

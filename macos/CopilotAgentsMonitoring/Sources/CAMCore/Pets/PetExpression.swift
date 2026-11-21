@@ -1,10 +1,13 @@
 import Foundation
 
 // Pet expressions: an optional, local-model choice of a tiny nonverbal
-// accent (a bob or a small system symbol) when the watcher observes a
-// reaction-worthy transition. It refines, never replaces, the pet's factual
-// status row and the completion acknowledgment, which are always shown
-// first and without the model.
+// accent (a bob or a small system symbol) and, optionally, one sprite
+// animation from a closed per-category list (`PetModelAnimation`, see
+// `PetAgentRole.swift`) when the watcher observes a reaction-worthy
+// transition. It refines, never replaces, the pet's factual status row and
+// the deterministic reactions, which are always shown first and without the
+// model; the desktop pet plays a chosen animation only after any reaction
+// that is showing, and only while still fresh (`FloatingPetCoordinator`).
 //
 // Inputs are only the anonymous pet frames the collector already publishes:
 // the session states (for a coarse status) and `liveEvents`, the ordered
@@ -12,7 +15,8 @@ import Foundation
 // `PetLiveEvents.swift`: same live proof as completion reactions; history,
 // backfill, first reads of any log, rewrites, rediscovery and rolled-back
 // slices never produce one). No log, event, prompt, name, ID, path or
-// project text is read or sent; the model sees only categories.
+// project text is read or sent; the model sees only categories (including
+// a sub-agent start's anonymous agent-type category, never a name).
 //
 // A snapshot's new events are the live events with a token above the last
 // one seen (the first snapshot after enabling, and any snapshot while
@@ -21,7 +25,8 @@ import Foundation
 // reactions. The most significant new event triggers a request; all new
 // events, in collector order, extend the ephemeral timeline.
 // Never derived: completion from idle or expiry, a root turn end, errors,
-// requests for input, permissions, review roles, project meaning.
+// requests for input or attention, permissions, project meaning, an agent
+// type from anything but the exact list in `PetAgentRole.swift`.
 
 /// Reaction-worthy transition categories (the only facts sent to the model).
 public enum PetExpressionEvent: String, Sendable, CaseIterable, Equatable {
@@ -133,6 +138,25 @@ public struct PetTransitionDetector: Sendable {
         priority.first { events.contains($0) }
     }
 
+    /// The most significant live event, agent-type aware: a verified
+    /// completion first, then a sub-agent start of a known type (review,
+    /// plan/test), then the `priority` order; ties keep collector order.
+    public static func mostSignificantEvent(_ events: [PetLiveEvent]) -> PetLiveEvent? {
+        func rank(_ event: PetLiveEvent) -> Int {
+            switch event.kind {
+            case .subagentCompleted: return 0
+            case .subagentActive:
+                return event.agentRole == .review || event.agentRole == .planTest ? 1 : 4
+            case .workStarted: return 2
+            case .workAdded: return 3
+            case .sessionOpened: return 5
+            }
+        }
+        var best: PetLiveEvent?
+        for event in events where best.map({ rank(event) < rank($0) }) ?? true { best = event }
+        return best
+    }
+
     /// New live events in collector order (empty for a baseline snapshot).
     public mutating func observe(_ snapshot: PetExpressionSnapshot, completionReactions: Bool) -> [PetExpressionEvent] {
         observeBatch(snapshot, completionReactions: completionReactions).accepted.map(\.kind)
@@ -235,34 +259,62 @@ public struct PetExpressionTimeline: Sendable {
     }
 }
 
-/// The fixed prompt (categories only, at most `maxBytes`).
+/// The fixed prompt (closed categories only, at most `maxBytes`), shared
+/// by every engine (Apple Intelligence, the integrated Qwen model and the
+/// legacy Ollama path). It explains the accents and the animations allowed
+/// for this category, the anonymous agent type of a sub-agent start, and
+/// that the model must not infer anything else.
 public enum PetExpressionPrompt {
     public static let maxBytes = 1_024
 
-    /// - Parameters:
-    ///   - sequence: recent categories, oldest first, ending with this
-    ///     batch (at most `PetExpressionTimeline.capacity`); no times.
-    ///   - recent: category count buckets over the same window.
+    /// Legacy entry point (no agent type; `subagent_active` is then `other`).
     public static func make(
         event: PetExpressionEvent, status: PetExpressionStatus,
         sequence: [PetExpressionEvent], recent: [(PetExpressionEvent, String)]
     ) -> String? {
-        let allowed = event.allowedExpressions
-        let order = sequence.isEmpty ? "none" : sequence.suffix(PetExpressionTimeline.capacity)
-            .map(\.rawValue).joined(separator: " > ")
+        make(query: PetExpressionQuery(event: event), status: status, sequence: sequence, recent: recent)
+    }
+
+    /// - Parameters:
+    ///   - query: the category (and agent type) the lists are built from.
+    ///   - sequence: recent categories, oldest first, ending with this
+    ///     batch (at most `PetExpressionTimeline.capacity`); no times.
+    ///   - recent: category count buckets over the same window.
+    /// nil only if even the shortened form exceeds `maxBytes`.
+    public static func make(
+        query: PetExpressionQuery, status: PetExpressionStatus,
+        sequence: [PetExpressionEvent], recent: [(PetExpressionEvent, String)]
+    ) -> String? {
+        // Full order first; a shorter tail if the bound would be exceeded.
+        for keep in [PetExpressionTimeline.capacity, 4, 1] {
+            if let prompt = build(query: query, status: status, sequence: Array(sequence.suffix(keep)), recent: recent),
+               prompt.utf8.count <= maxBytes {
+                return prompt
+            }
+        }
+        return nil
+    }
+
+    private static func build(
+        query: PetExpressionQuery, status: PetExpressionStatus,
+        sequence: [PetExpressionEvent], recent: [(PetExpressionEvent, String)]
+    ) -> String? {
+        let order = sequence.isEmpty ? "none" : sequence.map(\.rawValue).joined(separator: " > ")
         let history = recent.isEmpty ? "none" : recent.map { "\($0.0.rawValue)=\($0.1)" }.joined(separator: ", ")
-        let meanings = allowed.map { "\($0.rawValue)=\($0.meaning)" }.joined(separator: "; ")
-        let prompt = """
-        You pick a tiny nonverbal accent for a desktop pet that watches a coding assistant. Never write words.
-        Event: \(event.rawValue)
+        let expressions = query.allowedExpressions.map { "\($0.rawValue)=\($0.meaning)" }.joined(separator: "; ")
+        let animations = query.allowedAnimations.map { "\($0.rawValue)=\($0.meaning)" }.joined(separator: "; ")
+        let agent = query.agentRole.map { "\nAgent type: \($0.rawValue)" } ?? ""
+        return """
+        Pick a tiny nonverbal reaction for a desktop pet watching a coding assistant. No words; invent nothing.
+        Event: \(query.event.rawValue)\(agent)
         Status: \(status.rawValue)
-        Recent order (last 60 s, oldest first): \(order)
-        Recent counts: \(history)
-        Allowed: \(allowed.map(\.rawValue).joined(separator: ", "))
-        Meanings: \(meanings)
-        Prefer none when the event is routine. Answer only JSON: {"expression":"<allowed value>"}
+        Recent (60 s, oldest first): \(order)
+        Counts: \(history)
+        Expressions: \(expressions)
+        Animations: \(animations)
+        Agent type (review, plan_test or other) comes from an exact local list; never guess one. wait is a posture only, never a claim that anyone waits. Prefer none when routine.
+        Answer only JSON: {"expression":"<expression>","animation":"<animation>"}
         """
-        return prompt.utf8.count <= maxBytes ? prompt : nil
     }
 }
 
@@ -270,28 +322,169 @@ public enum PetExpressionPrompt {
 public enum PetExpressionResponse {
     public static let maxModelTextBytes = 256
 
-    /// The chosen expression, or nil for anything not exactly
+    /// Legacy: the chosen expression, or nil for anything not exactly
     /// `{"expression":"<allowed>"}` inside a completed Ollama
     /// `/api/generate` non-streaming reply.
     public static func expression(from body: Data, event: PetExpressionEvent) -> PetExpression? {
-        guard body.count <= OllamaExpressionClient.maxResponseBytes,
-              let outer = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-              let done = outer["done"] as? NSNumber, CFGetTypeID(done) == CFBooleanGetTypeID(), done.boolValue,
-              let text = outer["response"] as? String else { return nil }
+        guard let text = ollamaText(body) else { return nil }
         return expression(fromModelText: text, event: event)
     }
 
-    /// The chosen expression from a local engine's raw text (Apple
-    /// Intelligence or the integrated Qwen model): at most 256 bytes that
-    /// parse as exactly `{"expression":"<allowed>"}` (surrounding whitespace
-    /// only; no code fences, prose or extra keys). Anything else is nil.
+    /// Legacy: the chosen expression from a local engine's raw text: at most
+    /// 256 bytes that parse as exactly `{"expression":"<allowed>"}`
+    /// (surrounding whitespace only; no code fences, prose or extra keys).
     public static func expression(fromModelText text: String, event: PetExpressionEvent) -> PetExpression? {
-        guard text.utf8.count <= maxModelTextBytes,
-              let inner = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
-              inner.count == 1, let raw = inner["expression"] as? String,
+        guard let inner = object(text), inner.count == 1, let raw = inner["expression"] as? String,
               let expression = PetExpression(rawValue: raw),
               event.allowedExpressions.contains(expression) else { return nil }
         return expression
+    }
+
+    /// The validated choice inside a completed Ollama non-streaming reply.
+    public static func choice(from body: Data, query: PetExpressionQuery) -> PetExpressionChoice? {
+        guard let text = ollamaText(body) else { return nil }
+        return choice(fromModelText: text, query: query)
+    }
+
+    /// The validated choice from a local engine's raw text: at most 256 bytes
+    /// that parse as exactly `{"expression":"<allowed>"}` (the earlier form;
+    /// no animation) or `{"expression":"<allowed>","animation":"<allowed>"}`
+    /// — string values from the query's closed lists, no other key, no code
+    /// fences or prose. Anything else is nil (nothing is shown).
+    public static func choice(fromModelText text: String, query: PetExpressionQuery) -> PetExpressionChoice? {
+        guard let inner = object(text), let raw = inner["expression"] as? String,
+              let expression = PetExpression(rawValue: raw),
+              query.allowedExpressions.contains(expression) else { return nil }
+        switch inner.count {
+        case 1:
+            return PetExpressionChoice(expression: expression)
+        case 2:
+            guard let rawAnimation = inner["animation"] as? String,
+                  let animation = PetModelAnimation(rawValue: rawAnimation),
+                  query.allowedAnimations.contains(animation) else { return nil }
+            return PetExpressionChoice(expression: expression, animation: animation)
+        default:
+            return nil
+        }
+    }
+
+    private static func ollamaText(_ body: Data) -> String? {
+        guard body.count <= OllamaExpressionClient.maxResponseBytes,
+              !StrictJSON.hasDuplicateKeys(body),
+              let outer = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let done = outer["done"] as? NSNumber, CFGetTypeID(done) == CFBooleanGetTypeID(), done.boolValue,
+              let text = outer["response"] as? String else { return nil }
+        return text
+    }
+
+    /// One JSON object, refusing any object (at any depth) that repeats a
+    /// key: `JSONSerialization` silently keeps one of them, which strict
+    /// validation must not accept.
+    private static func object(_ text: String) -> [String: Any]? {
+        guard text.utf8.count <= maxModelTextBytes else { return nil }
+        let data = Data(text.utf8)
+        guard !StrictJSON.hasDuplicateKeys(data) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+}
+
+/// Duplicate-key detection for small JSON texts (model output ≤ 256 bytes,
+/// Ollama envelope ≤ 4 KiB). It only tracks object keys; syntax itself is
+/// left to `JSONSerialization`, which runs afterwards on the same bytes.
+/// Keys are compared after decoding escapes (`\"`, `\\`, `\/`, `\b`, `\f`,
+/// `\n`, `\r`, `\t`, `\uXXXX` including surrogate pairs), so an escaped
+/// spelling of the same key is a duplicate too. Comparison uses Swift string
+/// equality (canonical equivalence), which can only reject more, never
+/// accept a repeated key. Unparseable input is reported as duplicated
+/// (fail closed).
+enum StrictJSON {
+    static func hasDuplicateKeys(_ data: Data) -> Bool {
+        let bytes = [UInt8](data)
+        enum Container {
+            case object(keys: Set<String>, expectsKey: Bool)
+            case array
+        }
+        var stack: [Container] = []
+        var index = 0
+        while index < bytes.count {
+            let byte = bytes[index]
+            switch byte {
+            case UInt8(ascii: "{"):
+                stack.append(.object(keys: [], expectsKey: true))
+                index += 1
+            case UInt8(ascii: "["):
+                stack.append(.array)
+                index += 1
+            case UInt8(ascii: "}"), UInt8(ascii: "]"):
+                guard !stack.isEmpty else { return true }
+                stack.removeLast()
+                index += 1
+            case UInt8(ascii: ","):
+                if case .object(let keys, _)? = stack.last {
+                    stack[stack.count - 1] = .object(keys: keys, expectsKey: true)
+                }
+                index += 1
+            case UInt8(ascii: "\""):
+                guard let (string, next) = decodeString(bytes, from: index + 1) else { return true }
+                index = next
+                if case .object(var keys, true)? = stack.last {
+                    guard keys.insert(string).inserted else { return true }
+                    stack[stack.count - 1] = .object(keys: keys, expectsKey: false)
+                }
+            default:
+                index += 1
+            }
+        }
+        return false
+    }
+
+    /// The decoded string starting after an opening quote, and the index
+    /// after its closing quote; nil if unterminated or malformed.
+    private static func decodeString(_ bytes: [UInt8], from start: Int) -> (String, Int)? {
+        var units: [UInt16] = []
+        var raw: [UInt8] = []
+        func flush() {
+            guard !raw.isEmpty else { return }
+            units.append(contentsOf: String(decoding: raw, as: UTF8.self).utf16)
+            raw.removeAll()
+        }
+        var index = start
+        while index < bytes.count {
+            let byte = bytes[index]
+            if byte == UInt8(ascii: "\"") {
+                flush()
+                return (String(decoding: units, as: UTF16.self), index + 1)
+            }
+            guard byte == UInt8(ascii: "\\") else {
+                raw.append(byte)
+                index += 1
+                continue
+            }
+            flush()
+            guard index + 1 < bytes.count else { return nil }
+            let escape = bytes[index + 1]
+            switch escape {
+            case UInt8(ascii: "\""): units.append(0x22)
+            case UInt8(ascii: "\\"): units.append(0x5C)
+            case UInt8(ascii: "/"): units.append(0x2F)
+            case UInt8(ascii: "b"): units.append(0x08)
+            case UInt8(ascii: "f"): units.append(0x0C)
+            case UInt8(ascii: "n"): units.append(0x0A)
+            case UInt8(ascii: "r"): units.append(0x0D)
+            case UInt8(ascii: "t"): units.append(0x09)
+            case UInt8(ascii: "u"):
+                guard index + 5 < bytes.count,
+                      let unit = UInt16(String(decoding: bytes[(index + 2)...(index + 5)], as: UTF8.self), radix: 16)
+                else { return nil }
+                units.append(unit)
+                index += 6
+                continue
+            default:
+                return nil
+            }
+            index += 2
+        }
+        return nil
     }
 }
 

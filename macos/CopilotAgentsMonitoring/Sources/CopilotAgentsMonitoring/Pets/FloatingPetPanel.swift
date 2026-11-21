@@ -144,9 +144,11 @@ final class FloatingPetInteractionView: NSView {
 }
 
 /// Shared calm rest/live cue renderer, filling the panel (aspect-fit).
-/// Reduce Motion and occlusion suppress cues and the drag motion. No
-/// SwiftUI hit testing; pointer handling and factual roaming eligibility
-/// remain with AppKit (its mask undoes the same drag-motion transform).
+/// Reduce Motion and occlusion suppress cues, their drawings and the drag
+/// motion. No SwiftUI hit testing; pointer handling and factual roaming
+/// eligibility remain with AppKit (its mask undoes the same drag-motion
+/// transform and never includes a drawing). Cues and drawings hide while
+/// the pet is carried (an actual drag), not during a click.
 struct FloatingPetView: View {
     @ObservedObject var content: FloatingPetContent
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -156,16 +158,29 @@ struct FloatingPetView: View {
             // Always the same wrapper (stable identity); with no motion its
             // schedule has a single entry and the transform is identity.
             let motion = reduceMotion || content.isOccluded ? nil : content.dragMotion
+            let showsCues = !reduceMotion && !content.isOccluded && !content.isCarried
+                && content.sheet != nil && content.state != .waiting && content.state != .failed
             TimelineView(FloatingPetDragMotionSchedule(motion: motion)) { context in
                 PetSpriteView(
                     sheet: content.sheet, state: content.state, animate: !reduceMotion && !content.isOccluded,
-                    acknowledgment: content.isDragging ? nil : content.acknowledgment,
-                    resuming: content.isDragging ? nil : content.resumingCue
+                    acknowledgment: content.isCarried ? nil : content.acknowledgment,
+                    resuming: content.isCarried ? nil : content.resumingCue
                 )
                     .frame(width: geometry.size.width, height: geometry.size.height)
                     .transformEffect(motion?.swiftUITransform(at: context.date) ?? .identity)
             }
                 .frame(width: geometry.size.width, height: geometry.size.height)
+                // Small drawings of the cue's established context (inside
+                // the panel; never hit-tested; none for rest or walks).
+                .overlay {
+                    if showsCues {
+                        FloatingPetGraffitiLayer(
+                            cue: content.acknowledgment, mark: content.cueMark,
+                            resuming: content.resumingCue, resumingMark: content.resumingMark
+                        )
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                    }
+                }
                 // Optional local-model accent; never during a drag.
                 .modifier(PetExpressionAccent(
                     overlay: content.isDragging ? nil : content.expression, reduceMotion: reduceMotion,

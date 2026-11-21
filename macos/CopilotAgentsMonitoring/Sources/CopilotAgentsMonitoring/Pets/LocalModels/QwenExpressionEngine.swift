@@ -132,7 +132,21 @@ final class QwenExpressionEngine: @unchecked Sendable {
 
     /// The validated expression, or nil (never throws). Cancelling the
     /// calling task cancels native work; the call returns after it stopped.
+    /// Legacy form (strict single-key answer).
     func expression(for event: PetExpressionEvent, prompt: String) async -> PetExpression? {
+        guard let text = await generate(prompt) else { return nil }
+        return PetExpressionResponse.expression(fromModelText: text, event: event)
+    }
+
+    /// The validated choice (accent and optional animation from the query's
+    /// closed lists; same shared prompt and validation as every engine).
+    func choice(for query: PetExpressionQuery, prompt: String) async -> PetExpressionChoice? {
+        guard let text = await generate(prompt) else { return nil }
+        return PetExpressionResponse.choice(fromModelText: text, query: query)
+    }
+
+    /// Raw generated text, or nil (cancelled, refused or failed).
+    private func generate(_ prompt: String) async -> String? {
         guard let chat = PetExpressionLocalPrompt.qwenChatML(prompt) else { return nil }
         let token = LlamaCancelToken()
         guard token.raw != nil, begin(token) else { return nil }
@@ -145,7 +159,7 @@ final class QwenExpressionEngine: @unchecked Sendable {
         }
         end(token)
         guard let text, !token.isCancelled, !Task.isCancelled else { return nil }
-        return PetExpressionResponse.expression(fromModelText: text, event: event)
+        return text
     }
 
     // MARK: - Internals

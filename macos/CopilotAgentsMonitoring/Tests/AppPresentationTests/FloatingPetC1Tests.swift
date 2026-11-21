@@ -210,6 +210,8 @@ final class FloatingPetC1Tests: XCTestCase {
             XCTAssertTrue(coordinator.playAction(row), row.rawValue)
             let cue = try XCTUnwrap(coordinator.content.acknowledgment)
             XCTAssertEqual(cue.row, row)
+            XCTAssertEqual(coordinator.content.cueMark, PetCueMark.forPreview(row))
+            XCTAssertNotEqual(coordinator.content.cueMark, .attention, "Wave preview is a greeting, not an alert")
             XCTAssertEqual(cue.startedAt, start)
             XCTAssertEqual(cue.duration, 3)
             XCTAssertNotNil(sheet.frame(cue.row, index: cue.frameIndex(at: start)), row.rawValue)
@@ -358,7 +360,11 @@ final class FloatingPetC1Tests: XCTestCase {
         try await drain()
         XCTAssertNil(coordinator.content.acknowledgment, "Retained committed tokens do not replay after manual expiry")
         try await publishLive(.sessionOpened, token: 3, after: 0, in: harness)
-        XCTAssertEqual(coordinator.content.acknowledgment?.row, .waving,
+        XCTAssertNil(coordinator.content.acknowledgment, "Opening never becomes Wave or replays the consumed completion")
+        XCTAssertNil(coordinator.content.resumingCue)
+        XCTAssertTrue(harness.activeCueDeadlines.isEmpty)
+        try await publishLive(.workAdded, token: 4, after: 0.125, in: harness)
+        XCTAssertEqual(coordinator.content.acknowledgment?.row, .running,
                        "A manual preview or its consumed events must not spend the 15 s event cooldown")
         harness.tickCue(after: 3)
         harness.time = start.addingTimeInterval(30)
@@ -2201,10 +2207,19 @@ final class FloatingPetC1Tests: XCTestCase {
         coordinator.setEnabled(true)
         try await waitUntil { coordinator.isShowing }
         let frame = try XCTUnwrap(coordinator.surfaceFrame)
-        let pointer = CGPoint(x: frame.midX, y: frame.minY + frame.height * 0.75)
+        // Atlas (96,104) is inside this fixture's opaque 80..<112 × 96..<128
+        // block. The faint corner pixels remain visual-only, never press targets.
+        let pointer = CGPoint(x: frame.midX, y: frame.midY)
+        let inputSheet = try XCTUnwrap(coordinator.content.sheet)
+        let inputMask = try XCTUnwrap(FloatingPetOpacityMask.make(sheet: inputSheet, state: coordinator.content.state))
+        XCTAssertTrue(inputMask.contains(
+            CGPoint(x: pointer.x - frame.minX, y: pointer.y - frame.minY), in: frame.size
+        ), "The synthetic press must be on an actually opaque pixel")
         harness.buttonDown = true
         XCTAssertTrue(coordinator.floatingPetDragBegan(at: pointer))
+        XCTAssertTrue(coordinator.isDragging)
         coordinator.floatingPetDragMoved(to: CGPoint(x: pointer.x - 60, y: pointer.y))
+        XCTAssertNotNil(coordinator.content.dragMotion, "An opaque press followed by 60 pt travel must pick up the sprite")
         let pickupDate = harness.time
         let sheet = try XCTUnwrap(coordinator.content.sheet)
         let mask = try XCTUnwrap(FloatingPetOpacityMask.make(sheet: sheet, state: coordinator.content.state))
@@ -3109,7 +3124,7 @@ final class FloatingPetC1Tests: XCTestCase {
     func testCompanionVerifiedThreeSecondEventsPauseWalkingAndResumeWithoutCatchUpOrDraw() async throws {
         for (kind, row) in [
             (PetExpressionEvent.workStarted, PetAnimationState.running),
-            (.sessionOpened, .waving), (.subagentCompleted, .jumping)
+            (.workAdded, .running), (.subagentCompleted, .jumping)
         ] {
             let pets = try await pets(library())
             let harness = FloatingPetC1Harness()
@@ -3804,7 +3819,7 @@ final class FloatingPetC1Tests: XCTestCase {
         XCTAssertNil(coordinator.content.resumingCue)
         XCTAssertEqual(harness.activeCueDeadlines, [start.addingTimeInterval(3)])
         let registrations = harness.tickerIntervals.count
-        try await publishLive(.sessionOpened, token: 2, after: 1.5, in: harness)
+        try await publishLive(.workAdded, token: 2, after: 1.5, in: harness)
         XCTAssertEqual(coordinator.content.acknowledgment, idle)
         XCTAssertEqual(harness.activeCueDeadlines, [start.addingTimeInterval(3)])
         XCTAssertEqual(harness.tickerIntervals.count, registrations, "Replacing the pending event does not add timers")
@@ -3813,7 +3828,7 @@ final class FloatingPetC1Tests: XCTestCase {
         harness.time = start.addingTimeInterval(3)
         harness.tickCue()
         let event = try XCTUnwrap(coordinator.content.acknowledgment)
-        XCTAssertEqual(event.row, .waving, "Latest fresh event wins over the older completion")
+        XCTAssertEqual(event.row, .running, "Latest fresh event wins over the older completion")
         XCTAssertEqual(event.startedAt, harness.time)
         XCTAssertEqual(event.duration, 3)
         XCTAssertEqual(harness.activeCueDeadlines, [start.addingTimeInterval(6)])
@@ -3927,8 +3942,8 @@ final class FloatingPetC1Tests: XCTestCase {
             harness.activityChanges.send(())
             try await drain()
             XCTAssertNil(coordinator.content.acknowledgment, "\(frequency): no replay when the boundary passes")
-            try await publishLive(.sessionOpened, token: 3, after: 0, in: harness)
-            XCTAssertEqual(coordinator.content.acknowledgment?.row, .waving, "\(frequency)")
+            try await publishLive(.workAdded, token: 3, after: 0, in: harness)
+            XCTAssertEqual(coordinator.content.acknowledgment?.row, .running, "\(frequency)")
             XCTAssertEqual(
                 try XCTUnwrap(coordinator.content.acknowledgment).startedAt.timeIntervalSince(first.startedAt),
                 gap, accuracy: 0.000001
@@ -3950,6 +3965,10 @@ final class FloatingPetC1Tests: XCTestCase {
             let harness = FloatingPetC1Harness()
             harness.frequency = frequency
             harness.ambientLife = 9
+            // Isolate the existing Idle pause/resume contract; the new default
+            // gesture cadence is exercised separately below.
+            harness.roamConfiguration.waveGap = 450...900
+            harness.roamConfiguration.gestureGap = 900...1800
             let coordinator = harness.coordinator(pets)
             defer { coordinator.shutdown(); pets.shutdown() }
             coordinator.setEnabled(true)
@@ -3971,9 +3990,9 @@ final class FloatingPetC1Tests: XCTestCase {
                 XCTAssertEqual(ambient.startedAt, harness.time)
                 XCTAssertTrue(harness.frame.liveEvents.isEmpty, "Ambient never invents activity")
                 XCTAssertTrue(harness.frame.reactions.isEmpty)
-                try await publishLive(.sessionOpened, token: 1, after: 4, in: harness)
+                try await publishLive(.workAdded, token: 1, after: 4, in: harness)
                 let event = try XCTUnwrap(coordinator.content.acknowledgment)
-                XCTAssertEqual(event.row, .waving, "A fresh real event pauses an unprotected Idle life")
+                XCTAssertEqual(event.row, .running, "A fresh real event pauses an unprotected Idle life")
                 XCTAssertEqual(event.startedAt, harness.time)
                 XCTAssertNotNil(coordinator.content.resumingCue)
                 harness.time = harness.time.addingTimeInterval(3)
@@ -4021,6 +4040,7 @@ final class FloatingPetC1Tests: XCTestCase {
             }
             coordinator.setEnabled(true)
             try await waitUntil { coordinator.isShowing }
+            var shownAt = harness.time
             harness.tick()
             let frame = try XCTUnwrap(coordinator.surfaceFrame)
             for _ in 0..<4 { tickActivity(after: 5, in: harness) }
@@ -4074,9 +4094,11 @@ final class FloatingPetC1Tests: XCTestCase {
             case "hidden":
                 coordinator.setEnabled(true)
                 try await waitUntil { coordinator.isShowing }
+                shownAt = harness.time
             case "sheet":
                 pets.select(selected)
                 try await waitUntil { coordinator.isShowing }
+                shownAt = harness.time
             case "busy":
                 FloatingPetC1HeldTransport.fail()
                 try await waitUntil { !pets.isBusy }
@@ -4091,17 +4113,33 @@ final class FloatingPetC1Tests: XCTestCase {
                 XCTAssertNil(coordinator.content.acknowledgment, "\(reason) needs a full new wait")
             }
             tickActivity(after: 5, in: harness)
-            XCTAssertEqual(coordinator.content.acknowledgment?.row, .idle, reason)
-            XCTAssertEqual(coordinator.content.acknowledgment?.startedAt, harness.time, reason)
+            // The 20 s life wait is unchanged. A greeting replaces Idle when
+            // 45 s have elapsed since this appearance; hide/sheet start a new
+            // appearance and therefore a new first-gesture delay.
+            let expected: PetAnimationState = harness.time.timeIntervalSince(shownAt) >= 45 ? .waving : .idle
+            let duration = expected == .waving ? 1.4 : 3.0
+            let cue = try XCTUnwrap(coordinator.content.acknowledgment, reason)
+            XCTAssertEqual(cue.row, expected, reason)
+            XCTAssertEqual(cue.duration, duration, accuracy: 0.000001, reason)
+            XCTAssertEqual(cue.startedAt, harness.time, reason)
+            XCTAssertEqual(coordinator.content.cueMark, expected == .waving ? .greeting : nil, reason)
+            XCTAssertNotEqual(coordinator.content.cueMark, .attention, reason)
+            XCTAssertNil(coordinator.content.resumingCue, "No blocked event may resume over the new life")
             XCTAssertEqual(coordinator.surfaceFrame, frame)
             XCTAssertNil(coordinator.savedPlacement)
             XCTAssertTrue(coordinator.isEnabled)
             XCTAssertFalse(coordinator.roams)
             XCTAssertEqual(coordinator.size, .medium)
             XCTAssertEqual(harness.activeActivityTickCount, 1, "No accumulated activity timers after \(reason)")
-            XCTAssertEqual(harness.activeCueDeadlines, [harness.time.addingTimeInterval(3)], reason)
+            XCTAssertEqual(harness.activeCueDeadlines, [harness.time.addingTimeInterval(duration)], reason)
             XCTAssertEqual(harness.activeTicks.count, 2, "One activity ticker plus one bounded deadline after \(reason)")
             XCTAssertEqual(harness.activeMotionTicks.count, 1, "Only one alpha probe after \(reason)")
+            XCTAssertEqual(cue.state(at: cue.startedAt.addingTimeInterval(duration - 0.001)), expected, reason)
+            XCTAssertNil(cue.state(at: cue.startedAt.addingTimeInterval(duration + 0.001)), reason)
+            harness.tickCue(after: duration + 0.001)
+            XCTAssertNil(coordinator.content.acknowledgment, "\(reason): no replay after the new life's own expiry")
+            XCTAssertNil(coordinator.content.resumingCue)
+            XCTAssertTrue(harness.activeCueDeadlines.isEmpty)
         }
     }
 
@@ -4133,11 +4171,23 @@ final class FloatingPetC1Tests: XCTestCase {
             XCTAssertNil(coordinator.content.acknowledgment, "No ambient backlog after walking stops")
         }
         tickActivity(after: 5, in: harness)
-        XCTAssertEqual(coordinator.content.acknowledgment?.row, .idle)
-        XCTAssertEqual(coordinator.content.acknowledgment?.startedAt, harness.time)
+        // The full post-walk wait ends beyond the first 45 s greeting delay.
+        // It may greet, but it must not recover the interrupted Idle life.
+        let cue = try XCTUnwrap(coordinator.content.acknowledgment)
+        XCTAssertEqual(cue.row, .waving)
+        XCTAssertEqual(cue.duration, 1.4, accuracy: 0.000001)
+        XCTAssertEqual(cue.startedAt, harness.time)
+        XCTAssertEqual(coordinator.content.cueMark, .greeting)
+        XCTAssertNil(coordinator.content.resumingCue)
+        XCTAssertEqual(harness.activeCueDeadlines, [harness.time.addingTimeInterval(1.4)])
         XCTAssertNil(coordinator.savedPlacement, "Neither roaming nor ambient persists a new position")
         XCTAssertTrue(harness.frame.liveEvents.isEmpty)
         XCTAssertTrue(harness.frame.reactions.isEmpty)
+        harness.tickCue(after: 1.401)
+        XCTAssertNil(coordinator.content.acknowledgment, "No walk or old-life backlog after the greeting expires")
+        XCTAssertNil(coordinator.content.resumingCue)
+        XCTAssertTrue(harness.activeCueDeadlines.isEmpty)
+        XCTAssertEqual(coordinator.surfaceFrame, home)
     }
 
     @MainActor
@@ -4203,8 +4253,8 @@ final class FloatingPetC1Tests: XCTestCase {
         harness.tick()
         try await drain()
         XCTAssertNil(coordinator.content.acknowledgment, "Duplicate callbacks do not make an acknowledgment")
-        try await publishLive(.sessionOpened, token: 4, after: 1, in: harness)
-        XCTAssertEqual(coordinator.content.acknowledgment?.row, .waving)
+        try await publishLive(.workAdded, token: 4, after: 1, in: harness)
+        XCTAssertEqual(coordinator.content.acknowledgment?.row, .running)
         XCTAssertEqual(harness.surfaces.count, 2)
         XCTAssertEqual(harness.surfaces.first?.closeCount, 1)
         XCTAssertEqual(harness.activeActivityTickCount, 1)
@@ -4779,6 +4829,598 @@ private final class FloatingPetC1Surface: FloatingPetSurface {
 }
 
 extension FloatingPetC1Tests {
+    func testEightDirectionWalkingUsesVectorNormBoundsAndNoLateTickCatchUp() throws {
+        let config = FloatingPetRoamConfiguration(
+            speed: 20, halfRange: 120, verticalHalfRange: 80,
+            minimumWalk: 24, pause: 10...10, initialPause: 0...0, maximumStep: 0.2
+        )
+        for direction in 0..<8 {
+            var roam = FloatingPetRoamState()
+            let angle = Double(direction) * .pi / 4
+            let random: (ClosedRange<Double>) -> Double = { range in
+                range == 0...(2 * Double.pi) ? angle : range.upperBound
+            }
+            let range: ClosedRange<CGFloat> = -120...120
+            let vertical: ClosedRange<CGFloat> = -80...80
+            let start = FloatingPetC1Harness.epoch
+            roam.step(now: start, range: range, verticalRange: vertical, configuration: config, random: random)
+            roam.step(now: start, range: range, verticalRange: vertical, configuration: config, random: random)
+            guard case .walking(let x) = roam.phase else { return XCTFail("No walk for direction \(direction)") }
+            let y = roam.verticalTarget
+            XCTAssertTrue(range.contains(x))
+            XCTAssertTrue(vertical.contains(y))
+            XCTAssertGreaterThanOrEqual(hypot(x, y), 24 - 0.000001)
+            let targetLength = hypot(x, y)
+            XCTAssertEqual(x / targetLength, CGFloat(cos(angle)), accuracy: 0.000001)
+            XCTAssertEqual(y / targetLength, CGFloat(sin(angle)), accuracy: 0.000001)
+            var position = CGPoint.zero
+            for (time, expectedStride) in [(0.125, 2.5), (10.0, 4.0), (10.125, 2.5)] {
+                roam.step(now: start.addingTimeInterval(time), range: range, verticalRange: vertical,
+                          configuration: config, random: random)
+                let next = CGPoint(x: roam.offset, y: roam.verticalOffset)
+                XCTAssertEqual(hypot(next.x - position.x, next.y - position.y), expectedStride, accuracy: 0.000001)
+                XCTAssertTrue(roam.isInside(range, vertical: vertical))
+                position = next
+            }
+            roam.pause()
+            roam.step(now: start.addingTimeInterval(100), range: range, verticalRange: vertical,
+                      configuration: config, random: random)
+            XCTAssertEqual(CGPoint(x: roam.offset, y: roam.verticalOffset), position, "Resume records time, not accumulated travel")
+            for step in 1...100 {
+                roam.step(now: start.addingTimeInterval(100 + Double(step) / 8),
+                          range: range, verticalRange: vertical, configuration: config, random: random)
+                XCTAssertTrue(roam.isInside(range, vertical: vertical))
+                if case .resting = roam.phase { break }
+            }
+            XCTAssertEqual(roam.offset, x, accuracy: 0.000001)
+            XCTAssertEqual(roam.verticalOffset, y, accuracy: 0.000001)
+            roam.reset()
+            XCTAssertEqual(roam.offset, 0)
+            XCTAssertEqual(roam.verticalOffset, 0)
+        }
+    }
+
+    func testTwoDimensionalRangesContainEntirePanelForEverySizeAndSmallNegativeScreen() throws {
+        for size in FloatingPetSize.allCases {
+            let screen = CGRect(x: -1000, y: -800, width: 1000, height: 800)
+            let home = try XCTUnwrap(FloatingPetPlacement.frame(in: screen, size: size.points))
+            let x = FloatingPetRoamState.offsetRange(home: home, visibleFrame: screen, halfRange: 120)
+            let y = FloatingPetRoamState.verticalOffsetRange(home: home, visibleFrame: screen, halfRange: 80)
+            for dx in [x.lowerBound, 0, x.upperBound] {
+                for dy in [y.lowerBound, 0, y.upperBound] {
+                    let moved = home.offsetBy(dx: dx, dy: dy)
+                    XCTAssertTrue(screen.contains(moved))
+                    XCTAssertEqual(moved.size, size.points)
+                    XCTAssertLessThanOrEqual(abs(dx), 120)
+                    XCTAssertLessThanOrEqual(abs(dy), 80)
+                }
+            }
+            let tiny = CGRect(origin: CGPoint(x: -500, y: -500), size: size.points)
+            XCTAssertEqual(FloatingPetRoamState.offsetRange(home: tiny, visibleFrame: tiny, halfRange: 120), 0...0)
+            XCTAssertEqual(FloatingPetRoamState.verticalOffsetRange(home: tiny, visibleFrame: tiny, halfRange: 80), 0...0)
+            let tooSmall = CGRect(x: tiny.minX, y: tiny.minY, width: size.points.width - 1, height: size.points.height)
+            XCTAssertNil(FloatingPetPlacement.frame(in: tooSmall, size: size.points), "Do not shrink the pet to force a fit")
+            XCTAssertEqual(FloatingPetRoamState.verticalOffsetRange(home: tiny, visibleFrame: tooSmall, halfRange: 80), 0...0)
+            XCTAssertEqual(FloatingPetRoamState.verticalOffsetRange(home: home, visibleFrame: .infinite, halfRange: 80), 0...0)
+            XCTAssertEqual(FloatingPetRoamState.verticalOffsetRange(home: home, visibleFrame: screen, halfRange: .nan), 0...0)
+        }
+    }
+
+    @MainActor
+    func testDiagonalCoordinatorPreservesTwoOffsetsThroughReduceMotionActionAndDrag() async throws {
+        let pets = try await pets(library())
+        let h = FloatingPetC1Harness()
+        h.frame = .empty
+        h.roamConfiguration.verticalHalfRange = 80
+        h.walkAngle = .pi / 4
+        FloatingPetPreference.savePlacement(
+            .init(displayID: 1, anchor: try XCTUnwrap(FloatingPetAnchor(x: 0.5, y: 0.5))), defaults: h.defaults
+        )
+        let c = h.coordinator(pets)
+        defer { c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        let home = try XCTUnwrap(c.homeFrame)
+        c.setRoams(true)
+        h.tickMotion(interval: FloatingPetClock.roamInterval)
+        h.tickMotion(after: 1, interval: FloatingPetClock.roamInterval)
+        h.tickMotion(after: 0.125, interval: FloatingPetClock.roamInterval)
+        let moved = try XCTUnwrap(c.surfaceFrame)
+        XCTAssertGreaterThan(moved.minX, home.minX)
+        XCTAssertGreaterThan(moved.minY, home.minY)
+        XCTAssertEqual(hypot(moved.minX - home.minX, moved.minY - home.minY), 2.5, accuracy: 0.000001)
+        let writes = h.defaults.writes.count
+        h.reducesMotion = true
+        h.reduceMotionChanges.send(())
+        try await drain()
+        XCTAssertFalse(c.isRoaming)
+        h.time = h.time.addingTimeInterval(100)
+        h.generatedAt = h.time
+        h.reducesMotion = false
+        h.reduceMotionChanges.send(())
+        try await drain()
+        h.tickMotion(interval: FloatingPetClock.roamInterval)
+        XCTAssertEqual(c.surfaceFrame, moved, "No catch-up on Reduce Motion recovery")
+        XCTAssertTrue(c.playAction(.runningLeft))
+        h.tickMotion(after: 0.125, interval: FloatingPetClock.roamInterval)
+        let preview = try XCTUnwrap(c.surfaceFrame)
+        XCTAssertEqual(preview.minX, moved.minX - 5, accuracy: 0.000001)
+        XCTAssertEqual(preview.minY, moved.minY, accuracy: 0.000001)
+        XCTAssertEqual(h.defaults.writes.count, writes)
+        h.tickCue(after: 2.875)
+        XCTAssertEqual(c.homeFrame, preview, "Action folds both transient offsets into its new unsaved home")
+        XCTAssertEqual(c.roam.verticalOffset, 0)
+        let pointer = CGPoint(x: preview.midX, y: preview.midY)
+        h.buttonDown = true
+        XCTAssertTrue(c.floatingPetDragBegan(at: pointer))
+        let release = CGPoint(x: pointer.x - 10, y: pointer.y + 10)
+        c.floatingPetDragMoved(to: release)
+        h.buttonDown = false
+        c.floatingPetDragEnded(at: release)
+        XCTAssertEqual(c.surfaceFrame?.minY ?? 0, preview.minY + 10, accuracy: 0.000001)
+        XCTAssertEqual(c.roam.verticalOffset, 0)
+        XCTAssertEqual(h.defaults.writes.count, writes + 1, "Only the completed drag saves placement")
+    }
+
+    func testClickCounterRequiresFourRealShortPressesWithinTwoSecondsAndTenSecondCooldown() {
+        let start = FloatingPetC1Harness.epoch
+        var clicks = FloatingPetClickCounter()
+        for (offset, outcome) in [(0.0, FloatingPetClickCounter.Outcome.counted(1)), (0.5, .counted(2)), (1, .counted(3)), (2, .reached)] {
+            let date = start.addingTimeInterval(offset)
+            XCTAssertEqual(clicks.click(at: date, pressedAt: date.addingTimeInterval(-0.5)), outcome)
+        }
+        XCTAssertEqual(clicks.click(at: start.addingTimeInterval(11.999), pressedAt: start.addingTimeInterval(11.9)), .coolingDown)
+        XCTAssertTrue(clicks.clicks.isEmpty)
+        XCTAssertEqual(clicks.click(at: start.addingTimeInterval(12), pressedAt: start.addingTimeInterval(12)), .counted(1))
+        XCTAssertEqual(clicks.click(at: start.addingTimeInterval(12.6), pressedAt: start.addingTimeInterval(12)), .ignored)
+        XCTAssertTrue(clicks.clicks.isEmpty, "A long press breaks the sequence")
+        XCTAssertEqual(clicks.click(at: start.addingTimeInterval(13), pressedAt: start.addingTimeInterval(13.1)), .ignored)
+        var expired = FloatingPetClickCounter()
+        for offset in [0.0, 0.5, 1] {
+            _ = expired.click(at: start.addingTimeInterval(offset), pressedAt: start.addingTimeInterval(offset))
+        }
+        XCTAssertEqual(expired.click(at: start.addingTimeInterval(2.001), pressedAt: start.addingTimeInterval(2.001)), .counted(3))
+    }
+
+    @MainActor
+    private func click(_ c: FloatingPetCoordinator, _ h: FloatingPetC1Harness) throws {
+        let frame = try XCTUnwrap(c.surfaceFrame)
+        h.pointer = CGPoint(x: frame.midX, y: frame.midY)
+        h.buttonDown = false
+        h.tickMotion(interval: FloatingPetClock.probeFarInterval)
+        h.tickMotion(interval: FloatingPetClock.probeNearInterval)
+        XCTAssertTrue(c.capturesPointer, "Only the opaque synthetic sprite gets a delivered click")
+        h.buttonDown = true
+        XCTAssertTrue(c.floatingPetDragBegan(at: h.pointer))
+        h.time = h.time.addingTimeInterval(0.125)
+        h.generatedAt = h.time
+        h.buttonDown = false
+        c.floatingPetDragEnded(at: h.pointer)
+    }
+
+    @MainActor
+    func testFourOpaqueClicksRenderOopsWithSeparateJournalAndNoSavedPlacementOrBacklog() async throws {
+        let pets = try await pets(library(sparse: true))
+        let h = FloatingPetC1Harness()
+        let log = PetActivityLogStore()
+        let c = h.coordinator(pets, activityLog: log)
+        defer { c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        let home = c.surfaceFrame
+        let writes = h.defaults.writes.count
+        for _ in 0..<3 { try click(c, h); XCTAssertNil(c.content.acknowledgment) }
+        try click(c, h)
+        let cue = try XCTUnwrap(c.content.acknowledgment)
+        XCTAssertEqual(cue.row, .failed)
+        XCTAssertEqual(cue.duration, 2.44, accuracy: 0.000001)
+        XCTAssertEqual(c.content.cueMark, .oops)
+        XCTAssertEqual(log.log.entries.map(\.event), [.oopsStarted])
+        XCTAssertEqual(log.log.entries.first?.origin, .interaction)
+        XCTAssertEqual(c.surfaceFrame, home)
+        XCTAssertEqual(h.defaults.writes.count, writes)
+        for _ in 0..<4 { try click(c, h) }
+        XCTAssertEqual(c.content.acknowledgment, cue, "Cooldown does not extend an Oops")
+        XCTAssertEqual(log.log.entries.count, 1)
+        h.time = cue.startedAt.addingTimeInterval(10)
+        h.tickCue()
+        XCTAssertNil(c.content.acknowledgment)
+        for _ in 0..<3 { try click(c, h); XCTAssertNil(c.content.acknowledgment) }
+        try click(c, h)
+        XCTAssertEqual(log.log.entries.map(\.event), [.oopsStarted, .oopsStarted])
+    }
+
+    @MainActor
+    func testDragHoldHideAndOutsideProbeBreakClickSequenceAndMissedMouseUpNeverCounts() async throws {
+        for interruption in ["drag", "hold", "hide", "outside", "missed"] {
+            let pets = try await pets(library(sparse: true))
+            let h = FloatingPetC1Harness()
+            let log = PetActivityLogStore()
+            let c = h.coordinator(pets, activityLog: log)
+            defer { c.shutdown(); pets.shutdown() }
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            let count = interruption == "missed" ? 2 : 3
+            for _ in 0..<count { try click(c, h) }
+            switch interruption {
+            case "hide":
+                c.setEnabled(false)
+                c.setEnabled(true)
+                try await waitUntil { c.isShowing }
+            case "outside":
+                let frame = try XCTUnwrap(c.surfaceFrame)
+                h.pointer = CGPoint(x: frame.minX + 1, y: frame.minY + 1)
+                h.tickMotion(interval: FloatingPetClock.probeNearInterval)
+                XCTAssertFalse(c.capturesPointer)
+            default:
+                h.buttonDown = true
+                XCTAssertTrue(c.floatingPetDragBegan(at: h.pointer))
+                if interruption == "drag" {
+                    h.pointer.x -= 3
+                    c.floatingPetDragMoved(to: h.pointer)
+                } else if interruption == "hold" {
+                    h.time = h.time.addingTimeInterval(0.625)
+                }
+                h.buttonDown = false
+                if interruption == "missed" {
+                    h.tickMotion(interval: FloatingPetClock.probeNearInterval)
+                    XCTAssertFalse(c.isDragging)
+                } else {
+                    c.floatingPetDragEnded(at: h.pointer)
+                }
+            }
+            try click(c, h)
+            XCTAssertNotEqual(c.content.acknowledgment?.row, .failed, interruption)
+            XCTAssertFalse(log.log.entries.contains { $0.event == .oopsStarted }, interruption)
+        }
+    }
+
+    @MainActor
+    func testTransparentPressDeliveredBetweenProbesCannotCountAsOpaqueClick() async throws {
+        let pets = try await pets(library(sparse: true))
+        let h = FloatingPetC1Harness()
+        let c = h.coordinator(pets)
+        defer { c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        let frame = try XCTUnwrap(c.surfaceFrame)
+        for _ in 0..<4 {
+            // Probe over an opaque pixel, then a press arrives over transparent
+            // padding before the next probe (the actual view targets the panel).
+            h.pointer = CGPoint(x: frame.midX, y: frame.midY)
+            h.buttonDown = false
+            h.tickMotion(interval: FloatingPetClock.probeFarInterval)
+            h.tickMotion(interval: FloatingPetClock.probeNearInterval)
+            XCTAssertTrue(c.capturesPointer)
+            h.pointer = CGPoint(x: frame.minX + 1, y: frame.minY + 1)
+            h.buttonDown = true
+            let accepted = c.floatingPetDragBegan(at: h.pointer)
+            XCTAssertFalse(accepted, "A stale capture latch is not evidence of an opaque press")
+            XCTAssertFalse(c.capturesPointer, "Rejecting transparent input drops the stale capture")
+            XCTAssertFalse(c.isDragging)
+            h.time = h.time.addingTimeInterval(0.125)
+            h.buttonDown = false
+            if accepted { c.floatingPetDragEnded(at: h.pointer) }
+        }
+        XCTAssertNotEqual(c.content.acknowledgment?.row, .failed, "Transparent presses cannot trigger Oops")
+    }
+
+    @MainActor
+    func testOpaquePressAtNewPositionAfterStaleProbeStillCountsWithoutDraggingOrSaving() async throws {
+        let pets = try await pets(library(sparse: true))
+        let h = FloatingPetC1Harness()
+        let log = PetActivityLogStore()
+        let c = h.coordinator(pets, activityLog: log)
+        defer { c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        let frame = try XCTUnwrap(c.surfaceFrame)
+        let writes = h.defaults.writes.count
+        for count in 1...4 {
+            h.pointer = CGPoint(x: frame.midX - 2, y: frame.midY)
+            h.buttonDown = false
+            h.tickMotion(interval: FloatingPetClock.probeFarInterval)
+            h.tickMotion(interval: FloatingPetClock.probeNearInterval)
+            XCTAssertTrue(c.capturesPointer)
+            // No new probe: the press is at a different, still opaque pixel.
+            h.pointer.x = frame.midX + 2
+            h.buttonDown = true
+            XCTAssertTrue(c.floatingPetDragBegan(at: h.pointer), "Revalidation must accept a genuine opaque press")
+            XCTAssertNil(c.content.dragMotion)
+            h.time = h.time.addingTimeInterval(0.125)
+            h.generatedAt = h.time
+            h.buttonDown = false
+            c.floatingPetDragEnded(at: h.pointer)
+            XCTAssertFalse(c.isDragging)
+            XCTAssertEqual(c.surfaceFrame, frame)
+            XCTAssertNil(c.savedPlacement)
+            XCTAssertEqual(h.defaults.writes.count, writes)
+            if count < 4 { XCTAssertNil(c.content.acknowledgment) }
+        }
+        XCTAssertEqual(c.content.acknowledgment?.row, .failed)
+        XCTAssertEqual(c.content.cueMark, .oops)
+        XCTAssertEqual(log.log.entries.map(\.event), [.oopsStarted])
+        XCTAssertEqual(log.log.entries.first?.origin, .interaction)
+    }
+
+    @MainActor
+    func testOopsSafetyGatesSuppressAndRecoveryNeverReplaysClicks() async throws {
+        for (gate, reason) in [("reduceMotion", PetActivityLogReason.reduceMotion), ("health", .statusRow), ("occlusion", .hidden)] {
+            let pets = try await pets(library(sparse: true))
+            let h = FloatingPetC1Harness()
+            let log = PetActivityLogStore()
+            let c = h.coordinator(pets, activityLog: log)
+            defer { c.shutdown(); pets.shutdown() }
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            if gate == "reduceMotion" { h.reducesMotion = true; h.reduceMotionChanges.send(()) }
+            if gate == "health" { h.statusOverride = .waiting }
+            if gate == "occlusion" { c.content.isOccluded = true }
+            try await drain()
+            for _ in 0..<4 { try click(c, h) }
+            XCTAssertNil(c.content.acknowledgment)
+            XCTAssertEqual(log.log.entries.filter { $0.origin == .interaction }.map(\.event), [.oopsNotStarted(reason)])
+            h.reducesMotion = false
+            h.statusOverride = nil
+            c.content.isOccluded = false
+            h.reduceMotionChanges.send(())
+            h.activityChanges.send(())
+            try await drain()
+            XCTAssertNil(c.content.acknowledgment, "Recovery cannot replay clicks suppressed by \(gate)")
+        }
+    }
+
+    func testGraffitiMappingsNeverProduceAttentionForWaveOrAnyCurrentCueAndFocusIsUnchanged() {
+        XCTAssertEqual(PetCueMark.forPreview(.waving), .greeting)
+        XCTAssertEqual(PetCueMark.forGesture(.waving), .greeting)
+        for map in [PetCueMark.forReaction, PetCueMark.forPreview, PetCueMark.forGesture] {
+            XCTAssertEqual(map(.jumping), .celebrate)
+            for row in PetAnimationState.allCases { XCTAssertNotEqual(map(row), .attention) }
+        }
+        for row in [PetAnimationState.idle, .runningLeft, .runningRight] {
+            XCTAssertNil(PetCueMark.forPreview(row))
+            XCTAssertNil(PetCueMark.forGesture(row))
+        }
+        XCTAssertEqual(PetCueMark.forReaction(.running), .work)
+        XCTAssertEqual(PetCueMark.forReaction(.review), .review)
+        XCTAssertEqual(PetCueMark.forReaction(.waiting), .wait)
+        XCTAssertEqual(PetCueMark.forPreview(.failed), .oops)
+        XCTAssertFalse(PetCueMark.celebrate.accessibilityDescription.contains("completion"))
+        let focus = PetExpressionOverlay(id: 1, expression: .focus, expiresAt: FloatingPetC1Harness.epoch)
+        XCTAssertEqual(focus.symbolName, "scope")
+        XCTAssertFalse(focus.bobs)
+    }
+
+    @MainActor
+    func testSpontaneousWaveAndJumpWithoutWalkingUseExistingLifeChecksCadenceAndGestureJournal() async throws {
+        for frequency in [PetReactionFrequency.moderate, .frequent] {
+            let pets = try await pets(library())
+            let h = FloatingPetC1Harness()
+            h.frequency = frequency
+            let log = PetActivityLogStore()
+            let c = h.coordinator(pets, activityLog: log)
+            defer { c.shutdown(); pets.shutdown() }
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            let shown = h.time
+            h.tick() // First eligible life check at appearance, not the poll at +5 s.
+            let frame = c.surfaceFrame
+            let writes = h.defaults.writes.count
+            for _ in 0..<36 {
+                tickActivity(after: 5, in: h)
+                if let row = c.content.acknowledgment?.state(at: h.time), row == .waving || row == .jumping {
+                    XCTAssertEqual(c.content.cueMark, PetCueMark.forGesture(row))
+                    XCTAssertNotEqual(c.content.cueMark, .attention)
+                }
+                XCTAssertEqual(h.activeActivityTickCount, 1)
+                XCTAssertEqual(h.activeMotionTicks.count, 1, "Only the existing pointer probe, no gesture timer")
+                XCTAssertLessThanOrEqual(h.activeCueDeadlines.count, 1)
+                XCTAssertFalse(c.isRoaming)
+                XCTAssertEqual(c.surfaceFrame, frame)
+            }
+            let gestures = log.log.entries.filter { $0.origin == .gesture }
+            let firstWave = try XCTUnwrap(gestures.first { $0.event == .gestureStarted(.waving) })
+            let firstJump = try XCTUnwrap(gestures.first { $0.event == .gestureStarted(.jumping) })
+            XCTAssertGreaterThanOrEqual(firstWave.at.timeIntervalSince(shown), 45)
+            XCTAssertLessThanOrEqual(firstWave.at.timeIntervalSince(shown), 90)
+            XCTAssertGreaterThanOrEqual(firstJump.at.timeIntervalSince(shown), 90)
+            for pair in zip(gestures, gestures.dropFirst()) {
+                XCTAssertGreaterThanOrEqual(pair.1.at.timeIntervalSince(pair.0.at), 20)
+            }
+            if frequency == .moderate {
+                // The injected gap sampler picks the lower bounds. With the
+                // initial life check at t=0, these are feasible 45 s life checks.
+                XCTAssertEqual(gestures.map(\.event), [
+                    .gestureStarted(.waving), .gestureStarted(.jumping),
+                    .gestureStarted(.waving), .gestureStarted(.jumping)
+                ], "Both due at 90/180 s: Jump wins a tie, with no double start")
+                XCTAssertEqual(gestures.map { $0.at.timeIntervalSince(shown) }, [45, 90, 135, 180])
+            }
+            XCTAssertFalse(log.log.entries.contains { $0.origin == .copilot || $0.origin == .interaction })
+            XCTAssertTrue(h.frame.liveEvents.isEmpty)
+            XCTAssertTrue(h.frame.reactions.isEmpty)
+            XCTAssertEqual(h.defaults.writes.count, writes)
+        }
+    }
+
+    @MainActor
+    func testSpontaneousGesturesSuppressedBySafetyGatesAndNoCatchUpAfterLongCheckGap() async throws {
+        for gate in ["reduceMotion", "occlusion", "hover", "health", "action", "model"] {
+            let pets = try await pets(library(sparse: true))
+            let h = FloatingPetC1Harness()
+            h.frequency = .moderate
+            let log = PetActivityLogStore()
+            let c = h.coordinator(pets, activityLog: log)
+            defer { c.shutdown(); pets.shutdown() }
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            for _ in 0..<8 { tickActivity(after: 5, in: h) }
+            switch gate {
+            case "reduceMotion": h.reducesMotion = true; h.reduceMotionChanges.send(())
+            case "occlusion": c.content.isOccluded = true
+            case "hover":
+                let frame = try XCTUnwrap(c.surfaceFrame)
+                h.pointer = CGPoint(x: frame.midX, y: frame.midY)
+                h.tickMotion(interval: FloatingPetClock.probeFarInterval)
+            case "health": h.statusOverride = .waiting
+            case "action": XCTAssertTrue(c.playAction(.review))
+            default:
+                XCTAssertTrue(c.playModelAnimation(.init(animation: .review, detectedAt: h.time, freshness: 6, liveTokens: [])))
+            }
+            try await drain()
+            // A late refresh crosses multiple due dates. It may retire a
+            // short Actions/model cue but must first restart the life wait.
+            tickActivity(after: 1000, in: h)
+            XCTAssertFalse(log.log.entries.contains { $0.origin == .gesture }, gate)
+            XCTAssertNotEqual(c.content.acknowledgment?.row, .waving, gate)
+        }
+    }
+
+    @MainActor
+    func testOldestDueGestureWinsAfterSuppressionAndSecondWaitsTwentySecondsWithoutBacklog() async throws {
+        let pets = try await pets(library())
+        let h = FloatingPetC1Harness()
+        h.frequency = .frequent
+        h.reducesMotion = true
+        let log = PetActivityLogStore()
+        let c = h.coordinator(pets, activityLog: log)
+        defer { c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        for _ in 0..<20 { tickActivity(after: 5, in: h) }
+        XCTAssertFalse(log.log.entries.contains { $0.origin == .gesture })
+        h.reducesMotion = false
+        h.reduceMotionChanges.send(())
+        try await drain()
+        for _ in 0..<4 { tickActivity(after: 5, in: h) }
+        XCTAssertEqual(log.log.entries.filter { $0.origin == .gesture }.map(\.event), [.gestureStarted(.waving)],
+                       "Wave was due longest: no simultaneous Jump or catch-up burst")
+        for _ in 0..<4 { tickActivity(after: 5, in: h) }
+        let gestures = log.log.entries.filter { $0.origin == .gesture }
+        XCTAssertEqual(gestures.map(\.event), [.gestureStarted(.waving), .gestureStarted(.jumping)])
+        let first = try XCTUnwrap(gestures.first)
+        XCTAssertEqual(gestures.last?.at.timeIntervalSince(first.at), 20)
+    }
+
+    @MainActor
+    func testFrequentWanderingGesturesOnlyStartAtWalkArrivalWithOneMovementOwner() async throws {
+        let pets = try await pets(library())
+        let h = FloatingPetC1Harness()
+        h.frame = .empty
+        h.companionExpectations = true
+        h.frequency = .frequent
+        let log = PetActivityLogStore()
+        let c = h.coordinator(pets, activityLog: log)
+        defer { c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        c.setRoams(true)
+        companionStep(in: h)
+        for step in 1...900 {
+            companionStep(after: 0.2, in: h)
+            if h.activeCueDeadlines.first.map({ $0 <= h.time }) ?? false { h.tickCue() }
+            if step.isMultiple(of: 25) { h.tick() }
+            XCTAssertLessThanOrEqual(h.activeMotionTicks.count, 2, "Pointer probe and at most one movement owner")
+            if let row = c.content.acknowledgment?.state(at: h.time), row == .waving || row == .jumping {
+                XCTAssertEqual(c.content.cueMark, PetCueMark.forGesture(row))
+                XCTAssertNil(c.roam.locomotion)
+            }
+        }
+        let gestures = log.log.entries.filter { $0.origin == .gesture }
+        XCTAssertTrue(gestures.contains { $0.event == .gestureStarted(.waving) })
+        XCTAssertTrue(gestures.contains { $0.event == .gestureStarted(.jumping) })
+        for gesture in gestures {
+            XCTAssertTrue(log.log.entries.contains { $0.event == .walkFinished && $0.at == gesture.at },
+                          "Frequent wandering gestures are arrivals, never mid-walk starts")
+        }
+        XCTAssertTrue(h.frame.liveEvents.isEmpty)
+        XCTAssertTrue(h.frame.reactions.isEmpty)
+    }
+
+    @MainActor
+    func testValidatedModelChoiceActuallyReachesCoordinatorAfterReactionAndIsCancelledOnHealthChange() async throws {
+        let cases: [(PetExpressionEvent, PetAgentRole?, PetModelAnimation, PetAnimationState, PetCueMark)] = [
+            (.workStarted, nil, .work, .running, .work), (.subagentActive, .review, .review, .review, .review),
+            (.subagentActive, .planTest, .wait, .waiting, .wait), (.subagentCompleted, nil, .jump, .jumping, .celebrate)
+        ]
+        for (kind, role, animation, row, mark) in cases {
+            for cancelBeforeStart in [false, true] {
+                let pets = try await pets(library())
+                let h = FloatingPetC1Harness()
+                h.completionReactions = true
+                let log = PetActivityLogStore()
+                let c = h.coordinator(pets, activityLog: log)
+                let defaults = FloatingPetC1Defaults(initialValues: [PresentationPreferences.petExpressionsKey: true])
+                let controller = PetExpressionController(
+                    inputs: .init(
+                        snapshots: h.activityChanges.map { [unowned h] _ in
+                            PetExpressionSnapshot(frame: h.frame, generatedAt: h.generatedAt ?? h.time, backfillInProgress: false)
+                        }.eraseToAnyPublisher(),
+                        completionReactions: { true }, surfaceVisible: { [unowned c] in c.isShowing },
+                        dragging: { [unowned c] in c.isDragging },
+                        statusAllowsAccent: { [unowned h] _ in h.statusOverride != .waiting && h.statusOverride != .failed },
+                        changes: h.activityChanges.eraseToAnyPublisher()
+                    ),
+                    floatingContent: c.content,
+                    choiceRequester: { query, _ in
+                        let expression = animation == .jump ? "none" : "focus"
+                        return PetExpressionResponse.choice(
+                            fromModelText: #"{"expression":"\#(expression)","animation":"\#(animation.rawValue)"}"#, query: query
+                        )
+                    },
+                    animationSink: c, defaults: defaults, now: { [unowned h] in h.time }, activityLog: log
+                )
+                defer { controller.shutdown(); c.shutdown(); pets.shutdown() }
+                c.setEnabled(true)
+                try await waitUntil { c.isShowing }
+                h.activityChanges.send(())
+                try await drain()
+                h.time = h.time.addingTimeInterval(1)
+                h.generatedAt = h.time
+                h.frame.liveEvents = [.init(kind: kind, at: h.time, token: 1, agentRole: role)]
+                h.activityChanges.send(())
+                try await waitUntil { c.content.resumingCue != nil && !controller.hasRequestInFlight }
+                let event = try XCTUnwrap(c.content.acknowledgment)
+                let held = try XCTUnwrap(c.content.resumingCue)
+                XCTAssertEqual(event.row, row)
+                XCTAssertEqual(held.row, row)
+                XCTAssertEqual(c.content.resumingMark, mark)
+                XCTAssertEqual(held.startedAt, event.startedAt.addingTimeInterval(3))
+                XCTAssertNotNil(c.content.sheet?.frame(row, index: held.frameIndex(at: held.startedAt)))
+                let saved = c.surfaceFrame
+                if cancelBeforeStart {
+                    h.statusOverride = .waiting
+                    h.activityChanges.send(())
+                    try await drain()
+                    XCTAssertNil(c.content.resumingCue)
+                    XCTAssertNil(c.content.cueMark)
+                    h.statusOverride = nil
+                }
+                h.time = held.startedAt
+                h.generatedAt = h.time
+                h.tickCue()
+                h.activityChanges.send(())
+                try await drain()
+                if cancelBeforeStart {
+                    XCTAssertNil(c.content.acknowledgment, "A held model pose must never reappear after health recovery")
+                    XCTAssertFalse(log.log.entries.contains { $0.event == .modelAnimationStarted(animation) })
+                } else {
+                    XCTAssertEqual(c.content.acknowledgment, held, "Admissible pose is published by the actual coordinator")
+                    XCTAssertEqual(c.content.acknowledgment?.state(at: h.time), row)
+                    XCTAssertEqual(c.content.cueMark, mark)
+                    XCTAssertEqual(modelEntries(log).map(\.event), [.modelAnimationHeld(animation), .modelAnimationStarted(animation)])
+                    h.tickCue(after: 3)
+                    XCTAssertNil(c.content.acknowledgment)
+                    XCTAssertNil(c.content.cueMark)
+                    XCTAssertNil(c.content.resumingMark)
+                    XCTAssertEqual(modelEntries(log).map(\.event), [.modelAnimationHeld(animation), .modelAnimationStarted(animation)],
+                                   "All four validated animations end normally without a cancellation")
+                }
+                XCTAssertEqual(c.surfaceFrame, saved)
+            }
+        }
+    }
+
     @MainActor
     func testActivityLogRealHeaderDesktopAndAccentShareOnlyTheActualObservation() async throws {
         let pets = try await pets(library())
@@ -5519,6 +6161,626 @@ extension FloatingPetC1Tests {
     }
 }
 
+extension FloatingPetC1Tests {
+    @MainActor
+    private func modelEntries(_ log: PetActivityLogStore) -> [PetActivityLogEntry] {
+        log.log.entries.filter {
+            switch $0.event {
+            case .modelAnimationHeld, .modelAnimationStarted, .modelAnimationSkipped: return true
+            default: return false
+            }
+        }
+    }
+
+    @MainActor
+    private func expressionController(
+        _ h: FloatingPetC1Harness, _ c: FloatingPetCoordinator,
+        _ log: PetActivityLogStore, _ choices: FloatingModelChoiceRequests
+    ) -> PetExpressionController {
+        PetExpressionController(
+            inputs: .init(
+                snapshots: h.activityChanges.map { [unowned h] _ in
+                    PetExpressionSnapshot(frame: h.frame, generatedAt: h.generatedAt ?? h.time,
+                                          backfillInProgress: h.backfillInProgress)
+                }.eraseToAnyPublisher(),
+                completionReactions: { [unowned h] in h.completionReactions },
+                surfaceVisible: { [unowned c] in c.isShowing && !c.content.isOccluded },
+                dragging: { [unowned c] in c.isDragging },
+                statusAllowsAccent: { [unowned h] date in
+                    let state = PetActivityResolver.resolve(
+                        frame: h.frame, generatedAt: h.generatedAt,
+                        pollIntervalSeconds: h.pollInterval, now: date
+                    ).state
+                    return state != .waiting && state != .failed
+                },
+                changes: h.activityChanges.eraseToAnyPublisher()
+            ),
+            floatingContent: c.content,
+            choiceRequester: { query, _ in await choices.request(query) },
+            animationSink: c,
+            defaults: FloatingPetC1Defaults(initialValues: [PresentationPreferences.petExpressionsKey: true]),
+            now: { [unowned h] in h.time }, activityLog: log
+        )
+    }
+
+    @MainActor
+    func testAcceptedContextCancelsHeldOrVisibleModelPoseEvenWhenNewCueIsOnCooldownButUnchangedSnapshotDoesNot() async throws {
+        for stage in ["held", "visible", "unchanged"] {
+            let pets = try await pets(library())
+            let h = FloatingPetC1Harness()
+            h.completionReactions = true
+            let log = PetActivityLogStore()
+            let c = h.coordinator(pets, activityLog: log)
+            let choices = FloatingModelChoiceRequests()
+            let controller = expressionController(h, c, log, choices)
+            defer { controller.shutdown(); choices.replyAll(); c.shutdown(); pets.shutdown() }
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            h.activityChanges.send(()) // Controller's first snapshot is a baseline.
+            try await drain()
+            try await publishLive(.subagentCompleted, token: 1, after: 1, in: h)
+            try await waitUntil { choices.calls.count == 1 }
+            let completion = try XCTUnwrap(c.content.acknowledgment)
+            XCTAssertEqual(completion.row, .jumping)
+            XCTAssertEqual(completion.duration, 3)
+            XCTAssertEqual(c.content.cueMark, .celebrate)
+            XCTAssertEqual(choices.calls, [.init(event: .subagentCompleted)])
+            h.time = h.time.addingTimeInterval(1)
+            h.generatedAt = h.time
+            choices.reply(.init(expression: .none, animation: .jump))
+            try await waitUntil { c.content.resumingCue != nil && !controller.hasRequestInFlight }
+            let pose = try XCTUnwrap(c.content.resumingCue)
+            XCTAssertEqual(pose.startedAt, completion.startedAt.addingTimeInterval(3))
+            XCTAssertEqual(c.content.resumingMark, .celebrate)
+            XCTAssertEqual(modelEntries(log).map(\.event), [.modelAnimationHeld(.jump)])
+
+            if stage == "visible" {
+                h.time = pose.startedAt
+                h.generatedAt = h.time
+                h.tickCue()
+                XCTAssertEqual(c.content.acknowledgment, pose)
+                XCTAssertEqual(c.content.cueMark, .celebrate)
+            }
+            h.time = h.time.addingTimeInterval(stage == "visible" ? 0.5 : 1)
+            h.generatedAt = h.time
+            let contextChangedAt = h.time
+            let before = log.log.entries
+            if stage != "unchanged" {
+                h.frame.liveEvents.append(.init(kind: .subagentActive, at: h.time, token: 2, agentRole: .planTest))
+            }
+            h.activityChanges.send(())
+            try await drain()
+            if stage == "unchanged" {
+                XCTAssertEqual(log.log.entries, before, "A fresh snapshot with identical tokens is not a new context")
+                XCTAssertEqual(c.content.acknowledgment, completion)
+                XCTAssertEqual(c.content.resumingCue, pose)
+            } else {
+                var expected: [PetActivityLogEvent] = [.modelAnimationHeld(.jump)]
+                if stage == "visible" { expected.append(.modelAnimationStarted(.jump)) }
+                expected.append(.modelAnimationSkipped(.jump, .replaced))
+                let entries = modelEntries(log)
+                XCTAssertEqual(entries.map(\.event), expected)
+                XCTAssertEqual(entries.last?.at, h.time, "Cancellation happens at t2, not the previous cue's deadline")
+                XCTAssertTrue(entries.allSatisfy { $0.surface == .desktop && $0.links == [1] && $0.unlinkedSources == 0 })
+                XCTAssertNil(c.content.resumingCue)
+                XCTAssertNil(c.content.resumingMark)
+                if stage == "held" {
+                    XCTAssertEqual(c.content.acknowledgment, completion, "The real, non-model completion stays intact")
+                    XCTAssertEqual(c.content.cueMark, .celebrate)
+                } else {
+                    XCTAssertNil(c.content.acknowledgment)
+                    XCTAssertNil(c.content.cueMark)
+                }
+                XCTAssertEqual(log.log.entries.filter { $0.surface == .watcher }.map(\.event),
+                               [.observed(.subagentCompleted), .observedSubagent(.planTest)])
+                XCTAssertEqual(log.log.entries.filter { $0.surface == .shared }.map(\.event),
+                               [.accentRequested(.subagentCompleted), .accentAnswered(.animation(.jump, expression: .none))])
+                XCTAssertEqual(log.log.entries.filter {
+                    $0.surface == .desktop && ($0.event == .reactionStarted(.jumping) || $0.event == .reactionSkipped(.cooldown))
+                }.map(\.event), [.reactionStarted(.jumping), .reactionSkipped(.cooldown)])
+                XCTAssertFalse(log.log.entries.contains { $0.event == .reactionStopped(.replaced) })
+            }
+            h.time = stage == "visible" ? pose.startedAt.addingTimeInterval(3) : pose.startedAt
+            h.generatedAt = h.time
+            h.tickCue()
+            h.activityChanges.send(())
+            try await drain()
+            if stage == "unchanged" {
+                XCTAssertEqual(c.content.acknowledgment, pose, "The unchanged-snapshot control really renders the held pose")
+                XCTAssertEqual(c.content.cueMark, .celebrate)
+                h.tickCue(after: 3)
+                XCTAssertEqual(modelEntries(log).map(\.event), [.modelAnimationHeld(.jump), .modelAnimationStarted(.jump)])
+            } else {
+                XCTAssertNil(c.content.acknowledgment, "No old playback when its original deadline arrives")
+                XCTAssertNil(c.content.cueMark)
+                XCTAssertFalse(modelEntries(log).contains {
+                    $0.event == .modelAnimationStarted(.jump) && $0.at >= contextChangedAt
+                })
+            }
+            XCTAssertNil(c.content.acknowledgment)
+            XCTAssertNil(c.content.resumingCue)
+            XCTAssertNil(c.content.cueMark)
+            XCTAssertNil(c.content.resumingMark)
+            XCTAssertEqual(choices.calls.count, 1, "The cooldown cannot turn the replacement into a second immediate request")
+        }
+    }
+
+    @MainActor
+    func testModelArbitrationRefusalsAndInterruptionsLogRealSafetyReasonsAndNeverReplayAfterRecovery() async throws {
+        let gates: [(String, PetActivityLogReason)] = [
+            ("action", .actionPlaying), ("oops", .interactionPlaying), ("hover", .pointer), ("drag", .pointer),
+            ("reduceMotion", .reduceMotion), ("occlusion", .hidden), ("starting", .statusRow),
+            ("paused", .statusRow), ("stale", .statusRow), ("busy", .busy)
+        ]
+        for (gate, refusalReason) in gates {
+            // An Actions press cannot interrupt a genuine event, already
+            // tested by testActionsCannotInterruptCurrentCopilotCueAndRefusedPressNeverReplays.
+            let stages = gate == "action" ? ["refused", "playing"] : ["refused", "playing", "held"]
+            for stage in stages {
+                let pets = try await pets(
+                    library(sparse: true),
+                    transport: gate == "busy" ? FloatingPetC1HeldTransport.self : FloatingPetC1BlockedTransport.self
+                )
+                let h = FloatingPetC1Harness()
+                h.frame = .empty
+                let log = PetActivityLogStore()
+                let c = h.coordinator(pets, activityLog: log)
+                defer { FloatingPetC1HeldTransport.fail(); c.shutdown(); pets.shutdown() }
+                c.setEnabled(true)
+                try await waitUntil { c.isShowing }
+                if stage == "held" { try await publishLive(.workStarted, token: 1, after: 1, in: h) }
+                if stage != "refused" {
+                    XCTAssertTrue(c.playModelAnimation(.init(animation: .work, detectedAt: h.time, freshness: 6, liveTokens: [])))
+                    XCTAssertEqual(modelEntries(log).map(\.event),
+                                   [stage == "held" ? .modelAnimationHeld(.work) : .modelAnimationStarted(.work)])
+                }
+                let frame = try XCTUnwrap(c.surfaceFrame)
+                switch gate {
+                case "action":
+                    XCTAssertTrue(c.playAction(.review))
+                case "oops":
+                    for _ in 0..<4 { try click(c, h) }
+                    XCTAssertNotNil(c.interactionCue, "Four real opaque clicks, not an injected Oops")
+                    h.pointer = CGPoint(x: frame.minX - 200, y: frame.midY)
+                    h.tickMotion(interval: FloatingPetClock.probeNearInterval)
+                    h.tickMotion(interval: FloatingPetClock.probeFarInterval)
+                    XCTAssertFalse(c.capturesPointer, "Test the Oops gate, not a lingering hover")
+                case "hover":
+                    h.pointer = CGPoint(x: frame.midX, y: frame.midY)
+                    h.tickMotion(interval: FloatingPetClock.probeFarInterval)
+                    h.tickMotion(interval: FloatingPetClock.probeNearInterval)
+                    XCTAssertTrue(c.capturesPointer)
+                case "drag":
+                    h.pointer = CGPoint(x: frame.midX, y: frame.midY)
+                    h.buttonDown = true
+                    XCTAssertTrue(c.floatingPetDragBegan(at: h.pointer))
+                    h.pointer.x -= 20
+                    c.floatingPetDragMoved(to: h.pointer)
+                    XCTAssertTrue(c.content.isCarried)
+                case "reduceMotion":
+                    h.reducesMotion = true
+                    h.reduceMotionChanges.send(())
+                case "occlusion": c.content.isOccluded = true
+                case "starting": h.generatedAt = nil; h.activityChanges.send(())
+                case "paused": h.frame.ingestionPaused = true; h.activityChanges.send(())
+                case "stale": h.generatedAt = h.time.addingTimeInterval(-121); h.activityChanges.send(())
+                default:
+                    pets.urlText = "https://petdex.dev/pets/synthetic-pet"
+                    pets.lookUp()
+                    try await waitUntil { pets.isBusy && FloatingPetC1HeldTransport.isHolding }
+                }
+                try await drain()
+                if stage == "refused" {
+                    XCTAssertFalse(c.playModelAnimation(.init(animation: .work, detectedAt: h.time, freshness: 6, liveTokens: [])),
+                                   "\(gate), \(stage)")
+                }
+                // Real Oops input passes the pointer gate first: an existing
+                // pose is cancelled by that first press, not retroactively
+                // labelled interactionPlaying when the fourth click arrives.
+                let reason: PetActivityLogReason = gate == "oops" && stage != "refused" ? .pointer : refusalReason
+                var expected: [PetActivityLogEvent] = []
+                if stage != "refused" {
+                    expected.append(stage == "held" ? .modelAnimationHeld(.work) : .modelAnimationStarted(.work))
+                }
+                expected.append(.modelAnimationSkipped(.work, reason))
+                XCTAssertEqual(modelEntries(log).map(\.event), expected, "\(gate), \(stage)")
+                XCTAssertNil(c.content.resumingCue)
+                XCTAssertNil(c.content.resumingMark)
+
+                if gate == "busy" {
+                    FloatingPetC1HeldTransport.fail()
+                    try await waitUntil { !pets.isBusy }
+                }
+                if c.isDragging {
+                    h.buttonDown = false
+                    c.floatingPetDragEnded(at: h.pointer)
+                }
+                h.pointer = CGPoint(x: -500, y: -500)
+                h.buttonDown = false
+                h.tickMotion(interval: FloatingPetClock.probeNearInterval)
+                h.tickMotion(interval: FloatingPetClock.probeFarInterval)
+                h.reducesMotion = false
+                c.content.isOccluded = false
+                h.frame.ingestionPaused = false
+                h.generatedAt = h.time
+                h.reduceMotionChanges.send(())
+                h.activityChanges.send(())
+                try await drain()
+                h.time = h.time.addingTimeInterval(12)
+                h.generatedAt = h.time
+                h.tickCue()
+                h.tick()
+                h.deliverOldTicks()
+                try await drain()
+                XCTAssertEqual(modelEntries(log).map(\.event), expected, "No replay after reopening \(gate), \(stage)")
+                XCTAssertNil(c.content.acknowledgment)
+                XCTAssertNil(c.content.resumingCue)
+                XCTAssertNil(c.content.cueMark)
+                XCTAssertNil(c.content.resumingMark)
+                XCTAssertTrue(h.activeCueDeadlines.isEmpty)
+            }
+        }
+    }
+
+    @MainActor
+    func testEveryModelAnimationRendersItsRowAndMarkAtExactFreshnessBoundaryAndEndsNormally() async throws {
+        let cases: [(PetModelAnimation, PetAnimationState, PetCueMark)] = [
+            (.work, .running, .work), (.review, .review, .review),
+            (.wait, .waiting, .wait), (.jump, .jumping, .celebrate)
+        ]
+        for (animation, row, mark) in cases {
+            for held in [false, true] {
+                for expired in [false, true] {
+                    let pets = try await pets(library())
+                    let h = FloatingPetC1Harness()
+                    h.frame = .empty
+                    let log = PetActivityLogStore()
+                    let c = h.coordinator(pets, activityLog: log)
+                    defer { c.shutdown(); pets.shutdown() }
+                    c.setEnabled(true)
+                    try await waitUntil { c.isShowing }
+                    if held { try await publishLive(.workStarted, token: 1, after: 1, in: h) }
+                    let event = c.content.acknowledgment
+                    let start = event.map { $0.startedAt.addingTimeInterval($0.duration) } ?? h.time
+                    let request = PetModelAnimationRequest(
+                        animation: animation, detectedAt: start.addingTimeInterval(expired ? -6.001 : -6),
+                        freshness: 6, liveTokens: []
+                    )
+                    XCTAssertEqual(c.playModelAnimation(request), !expired, "\(animation), held=\(held), expired=\(expired)")
+                    if expired {
+                        XCTAssertEqual(modelEntries(log).map(\.event), [.modelAnimationSkipped(animation, .reactionPlaying)])
+                        XCTAssertNil(c.content.resumingCue)
+                        XCTAssertEqual(c.content.acknowledgment, event, "A refused pose cannot disturb the genuine cue")
+                    } else {
+                        if held {
+                            XCTAssertEqual(c.content.acknowledgment, event)
+                            XCTAssertEqual(c.content.resumingMark, mark)
+                            XCTAssertEqual(c.content.resumingCue?.startedAt, start)
+                        }
+                        h.time = start
+                        h.generatedAt = h.time
+                        h.tickCue()
+                        let pose = try XCTUnwrap(c.content.acknowledgment)
+                        XCTAssertEqual(pose.state(at: h.time), row, "Actual published animation, not only a mapping accessor")
+                        XCTAssertEqual(c.content.cueMark, mark)
+                        XCTAssertNil(c.content.resumingCue)
+                        XCTAssertNil(c.content.resumingMark)
+                        XCTAssertEqual(c.content.state, .idle, "Wait/work/jump poses never rewrite factual rest")
+                        XCTAssertNotNil(c.content.sheet?.frame(row, index: pose.frameIndex(at: h.time)))
+                        h.tickCue(after: 2.999)
+                        XCTAssertEqual(c.content.acknowledgment, pose)
+                        XCTAssertEqual(c.content.cueMark, mark)
+                        h.time = pose.startedAt.addingTimeInterval(3)
+                        h.generatedAt = h.time
+                        h.tickCue()
+                        XCTAssertNil(c.content.acknowledgment)
+                        XCTAssertNil(c.content.cueMark)
+                        let expected: [PetActivityLogEvent] = held
+                            ? [.modelAnimationHeld(animation), .modelAnimationStarted(animation)]
+                            : [.modelAnimationStarted(animation)]
+                        XCTAssertEqual(modelEntries(log).map(\.event), expected, "Normal end is not logged as a cancellation")
+                    }
+                    h.time = start.addingTimeInterval(10)
+                    h.generatedAt = h.time
+                    h.tickCue()
+                    h.tick()
+                    XCTAssertNil(c.content.acknowledgment)
+                    XCTAssertNil(c.content.resumingCue)
+                    XCTAssertNil(c.content.cueMark)
+                    XCTAssertNil(c.content.resumingMark)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testNewGenuineCueOverlappingPlayingModelPoseWinsAndOldPoseNeverResumes() async throws {
+        let pets = try await pets(library())
+        let h = FloatingPetC1Harness()
+        h.frequency = .frequent
+        let log = PetActivityLogStore()
+        let c = h.coordinator(pets, activityLog: log)
+        defer { c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        try await publishLive(.workStarted, token: 1, after: 1, in: h)
+        let first = try XCTUnwrap(c.content.acknowledgment)
+        h.tickCue(after: 4)
+        h.generatedAt = h.time
+        XCTAssertNil(c.content.acknowledgment)
+        XCTAssertTrue(c.playModelAnimation(.init(animation: .work, detectedAt: first.startedAt, freshness: 6, liveTokens: [1])))
+        let pose = try XCTUnwrap(c.content.acknowledgment)
+        // The new cue is exactly at the minimum 6 s reaction cooldown; the
+        // late (but fresh) pose still has one second of its three seconds.
+        h.time = first.startedAt.addingTimeInterval(6)
+        h.generatedAt = h.time
+        h.frame.liveEvents.append(.init(kind: .subagentActive, at: h.time, token: 2, agentRole: .review))
+        h.activityChanges.send(())
+        try await drain()
+        let next = try XCTUnwrap(c.content.acknowledgment)
+        XCTAssertNotEqual(next, pose)
+        XCTAssertEqual(next.row, .review)
+        XCTAssertEqual(c.content.cueMark, .review)
+        XCTAssertNil(c.content.resumingCue)
+        XCTAssertNil(c.content.resumingMark)
+        XCTAssertEqual(modelEntries(log).map(\.event),
+                       [.modelAnimationStarted(.work), .modelAnimationSkipped(.work, .reactionPlaying)])
+        XCTAssertTrue(modelEntries(log).allSatisfy { $0.links == [1] && $0.unlinkedSources == 0 })
+        h.tickCue(after: 3)
+        XCTAssertNil(c.content.acknowledgment)
+        XCTAssertNil(c.content.cueMark)
+        XCTAssertEqual(modelEntries(log).count, 2, "The preempted pose never resumes behind the new cue")
+    }
+
+    func testTwoDimensionalAsymmetricEdgesCornersZeroAxesAndFallbacksSettleWithinBoundsAtConstantSpeed() throws {
+        let config = FloatingPetRoamConfiguration(
+            speed: 20, halfRange: 80, verticalHalfRange: 80,
+            minimumWalk: 24, pause: 10...10, initialPause: 0...0, maximumStep: 0.2
+        )
+        let cases: [(String, ClosedRange<CGFloat>, ClosedRange<CGFloat>, Double, Bool)] = [
+            ("bottom-left opposite", 0...70, 0...50, 5 * .pi / 4, true),
+            ("top-right opposite", -70...0, -50...0, .pi / 4, true),
+            ("asymmetric horizontal fallback", -7...60, -12...12, 3 * .pi / 4, true),
+            ("zero horizontal axis", 0...0, -40...60, .pi / 2, true),
+            ("zero vertical axis", -40...60, 0...0, .pi / 4, true),
+            ("no minimum walk fits", 0...0, -8...8, .pi / 2, false),
+            ("initial offset outside both axes", 10...70, -55 ... -5, .pi / 4, true)
+        ]
+        for (name, xRange, yRange, angle, walks) in cases {
+            var roam = FloatingPetRoamState()
+            let origin = FloatingPetC1Harness.epoch
+            let random: (ClosedRange<Double>) -> Double = { range in
+                range == 0...(2 * Double.pi) ? angle : range.lowerBound
+            }
+            roam.step(now: origin, range: xRange, verticalRange: yRange, configuration: config, random: random)
+            let initial = CGPoint(x: roam.offset, y: roam.verticalOffset)
+            XCTAssertTrue(roam.isInside(xRange, vertical: yRange), name)
+            if name == "initial offset outside both axes" { XCTAssertEqual(initial, CGPoint(x: 10, y: -5)) }
+            roam.step(now: origin, range: xRange, verticalRange: yRange, configuration: config, random: random)
+            guard case .walking(let x) = roam.phase else {
+                XCTAssertFalse(walks, name)
+                XCTAssertEqual(CGPoint(x: roam.offset, y: roam.verticalOffset), initial)
+                continue
+            }
+            XCTAssertTrue(walks, name)
+            let target = CGPoint(x: x, y: roam.verticalTarget)
+            XCTAssertTrue(xRange.contains(target.x) && yRange.contains(target.y), name)
+            XCTAssertGreaterThanOrEqual(hypot(target.x - initial.x, target.y - initial.y), 24 - 0.000001, name)
+            if name.contains("opposite") {
+                XCTAssertEqual(target.x - initial.x, target.y - initial.y, accuracy: 0.000001)
+                XCTAssertEqual(target.x > initial.x, name == "bottom-left opposite")
+            }
+            if name.contains("horizontal fallback") {
+                XCTAssertEqual(target, CGPoint(x: 24, y: 0), "Both diagonal rays are too short; horizontal room remains")
+            }
+            if name == "zero horizontal axis" { XCTAssertEqual(target, CGPoint(x: 0, y: 24)) }
+            if name == "zero vertical axis" { XCTAssertEqual(target, CGPoint(x: -40, y: 0)) }
+            var previous = initial
+            for step in 1...30 {
+                roam.step(now: origin.addingTimeInterval(Double(step) * 0.2),
+                          range: xRange, verticalRange: yRange, configuration: config, random: random)
+                let position = CGPoint(x: roam.offset, y: roam.verticalOffset)
+                let remaining = hypot(target.x - previous.x, target.y - previous.y)
+                XCTAssertEqual(hypot(position.x - previous.x, position.y - previous.y),
+                               min(4, remaining), accuracy: 0.00001, name)
+                XCTAssertTrue(roam.isInside(xRange, vertical: yRange), name)
+                previous = position
+                if case .resting = roam.phase { break }
+            }
+            XCTAssertEqual(previous.x, target.x, accuracy: 0.000001, name)
+            XCTAssertEqual(previous.y, target.y, accuracy: 0.000001, name)
+        }
+
+        // Exercise a real, already-moving offset that becomes out of range,
+        // not just a range helper's returned constants.
+        var moving = FloatingPetRoamState()
+        let origin = FloatingPetC1Harness.epoch
+        let diagonal: (ClosedRange<Double>) -> Double = { $0 == 0...(2 * Double.pi) ? .pi / 4 : $0.lowerBound }
+        for seconds in [0.0, 0.0, 0.2, 0.4] {
+            moving.step(now: origin.addingTimeInterval(seconds), range: -80...80, verticalRange: -80...80,
+                        configuration: config, random: diagonal)
+        }
+        XCTAssertGreaterThan(moving.offset, 2)
+        XCTAssertGreaterThan(moving.verticalOffset, 1)
+        moving.step(now: origin.addingTimeInterval(0.6), range: -2...2, verticalRange: -1...1,
+                    configuration: config, random: diagonal)
+        XCTAssertEqual(moving.offset, 2)
+        XCTAssertEqual(moving.verticalOffset, 1)
+        XCTAssertNil(moving.locomotion)
+        if case .resting = moving.phase {} else { XCTFail("Clamped geometry must rest instead of continuing an old ray") }
+    }
+
+    @MainActor
+    func testCornerAnchoredDiagonalRoamAndReducedScreensKeepWholePanelInsideAndResetOffsetsWithoutSaving() async throws {
+        let pets = try await pets(library())
+        let h = FloatingPetC1Harness()
+        h.frame = .empty
+        h.roamConfiguration.verticalHalfRange = 80
+        h.walkAngle = 7 * .pi / 4 // Outward at bottom-right: must use the opposite ray.
+        h.defaults.values[FloatingPetPreference.placementKey] = ["displayID": 1, "anchorX": 1.0, "anchorY": 0.0]
+        let c = h.coordinator(pets)
+        defer { c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        let saved = c.savedPlacement
+        c.setRoams(true)
+        let writes = h.defaults.writes.count
+        let home = try XCTUnwrap(c.homeFrame)
+        companionStep(in: h)
+        companionStep(after: 1, in: h)
+        companionStep(after: 0.125, in: h)
+        let moved = try XCTUnwrap(c.surfaceFrame)
+        XCTAssertLessThan(moved.minX, home.minX)
+        XCTAssertGreaterThan(moved.minY, home.minY)
+        XCTAssertEqual(hypot(c.roam.offset, c.roam.verticalOffset), 2.5, accuracy: 0.000001)
+        XCTAssertTrue(h.displays[0].visibleFrame.contains(moved))
+
+        for area in [
+            CGRect(x: -500, y: -50, width: home.width + 30, height: home.height + 20),
+            CGRect(x: -500, y: -50, width: home.width, height: home.height)
+        ] {
+            h.displays = [.init(id: 1, frame: area, visibleFrame: area)]
+            h.screenChanged()
+            try await drain()
+            XCTAssertEqual(c.roam.offset, 0)
+            XCTAssertEqual(c.roam.verticalOffset, 0, "Screen reduction re-places from the saved corner, never old transient Y")
+            XCTAssertEqual(c.surfaceFrame, c.homeFrame)
+            XCTAssertEqual(c.savedPlacement, saved)
+            XCTAssertEqual(h.defaults.writes.count, writes)
+            let xRange = FloatingPetRoamState.offsetRange(home: try XCTUnwrap(c.homeFrame), visibleFrame: area, halfRange: 80)
+            let yRange = FloatingPetRoamState.verticalOffsetRange(home: try XCTUnwrap(c.homeFrame), visibleFrame: area, halfRange: 80)
+            companionStep(in: h)
+            companionStep(after: 1, in: h)
+            for _ in 0..<12 {
+                companionStep(after: 0.2, in: h)
+                let panel = try XCTUnwrap(c.surfaceFrame)
+                XCTAssertTrue(area.contains(panel))
+                XCTAssertEqual(panel.size, home.size)
+                XCTAssertTrue(c.roam.isInside(xRange, vertical: yRange))
+                XCTAssertEqual(h.defaults.writes.count, writes)
+            }
+            if area.size == home.size {
+                XCTAssertNil(c.roam.locomotion, "No movement when the full panel fills the visible frame")
+                XCTAssertEqual(c.roam.verticalOffset, 0)
+                XCTAssertEqual(c.surfaceFrame, area)
+            }
+        }
+    }
+
+    @MainActor
+    func testDiscreetNeverProducesSpontaneousWaveJumpOrGestureJournalAcrossLongIdleAndWalkArrivals() async throws {
+        for walking in [false, true] {
+            let pets = try await pets(library())
+            let h = FloatingPetC1Harness()
+            h.frame = .empty
+            h.frequency = .discreet
+            h.companionExpectations = true
+            h.roamConfiguration.verticalHalfRange = 80
+            h.walkAngle = 3 * .pi / 4
+            let log = PetActivityLogStore()
+            let c = h.coordinator(pets, activityLog: log)
+            defer { c.shutdown(); pets.shutdown() }
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            if walking { c.setRoams(true) }
+            companionStep(in: h)
+            for step in 1...1800 { // 360 s, beyond both maximum spontaneous gesture gaps.
+                companionStep(after: 0.2, in: h)
+                if step.isMultiple(of: 25) { h.tick() }
+                XCTAssertNotEqual(c.content.acknowledgment?.row, .waving)
+                XCTAssertNotEqual(c.content.acknowledgment?.row, .jumping)
+                XCTAssertNil(c.content.cueMark)
+            }
+            XCTAssertTrue(log.log.entries.filter { $0.origin == .gesture }.isEmpty)
+            XCTAssertTrue(h.frame.liveEvents.isEmpty)
+            if walking {
+                XCTAssertGreaterThan(log.log.entries.filter { $0.event == .walkFinished }.count, 5,
+                                     "This control really crosses multiple walk arrivals, not only idle polls")
+            } else {
+                XCTAssertTrue(log.log.entries.isEmpty)
+            }
+        }
+    }
+
+    @MainActor
+    func testAnonymousRolesAndWorkCompletionOpeningPublishActualCueAndGraffitiWithoutChangingFactualStatus() async throws {
+        let cases: [(PetExpressionEvent, PetAgentRole?, PetAnimationState?, PetCueMark?)] = [
+            (.workStarted, nil, .running, .work), (.workAdded, nil, .running, .work),
+            (.subagentActive, .review, .review, .review), (.subagentActive, .planTest, .waiting, .wait),
+            (.subagentActive, .other, .running, .work), (.subagentCompleted, nil, .jumping, .celebrate),
+            (.sessionOpened, nil, nil, nil)
+        ]
+        for (kind, role, row, mark) in cases {
+            let pets = try await pets(library())
+            let h = FloatingPetC1Harness()
+            h.completionReactions = true
+            let log = PetActivityLogStore()
+            let c = h.coordinator(pets, activityLog: log)
+            defer { c.shutdown(); pets.shutdown() }
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            let facts = h.frame.sessions
+            let factualState = PetActivityResolver.resolve(
+                frame: h.frame, generatedAt: h.generatedAt, pollIntervalSeconds: h.pollInterval, now: h.time
+            ).state
+            h.time = h.time.addingTimeInterval(1)
+            h.generatedAt = h.time
+            h.frame.liveEvents = [.init(kind: kind, at: h.time, token: 1, agentRole: role)]
+            if kind == .subagentCompleted {
+                h.frame.reactions = [.init(kind: .subagentCompleted, at: h.time, token: 1)]
+            }
+            h.activityChanges.send(())
+            try await drain()
+            XCTAssertEqual(c.content.acknowledgment?.state(at: h.time), row)
+            XCTAssertEqual(c.content.cueMark, mark)
+            XCTAssertNil(c.content.resumingCue)
+            XCTAssertNil(c.content.resumingMark)
+            XCTAssertNotEqual(c.content.cueMark, .attention)
+            XCTAssertNotEqual(c.content.cueMark, .greeting)
+            XCTAssertEqual(h.frame.sessions, facts)
+            XCTAssertEqual(PetActivityResolver.resolve(
+                frame: h.frame, generatedAt: h.generatedAt, pollIntervalSeconds: h.pollInterval, now: h.time
+            ).state, factualState)
+            XCTAssertEqual(c.content.state, .idle, "The Working status is calm at rest, even under a plan/test Wait pose")
+            let observed: PetActivityLogEvent = kind == .subagentActive ? .observedSubagent(role ?? .other) : .observed(kind)
+            XCTAssertEqual(log.log.entries.filter { $0.surface == .watcher }.map(\.event), [observed])
+            let expected: [PetActivityLogEvent] = row.map {
+                [.reactionChosen(kind, considered: 1), .reactionStarted($0)]
+            } ?? [.reactionNotUsed(.waveReserved)]
+            XCTAssertEqual(log.log.entries.filter { $0.surface == .desktop }.map(\.event), expected)
+            if let cue = c.content.acknowledgment, let row {
+                XCTAssertNotNil(c.content.sheet?.frame(row, index: cue.frameIndex(at: h.time)))
+            }
+            h.tickCue(after: 3)
+            XCTAssertNil(c.content.acknowledgment)
+            XCTAssertNil(c.content.cueMark)
+        }
+    }
+}
+
+@MainActor
+private final class FloatingModelChoiceRequests {
+    private(set) var calls: [PetExpressionQuery] = []
+    private var continuation: CheckedContinuation<PetExpressionChoice?, Never>?
+    func request(_ query: PetExpressionQuery) async -> PetExpressionChoice? {
+        calls.append(query)
+        return await withCheckedContinuation {
+            XCTAssertNil(continuation, "Only one choice request can be in flight")
+            continuation = $0
+        }
+    }
+    func reply(_ choice: PetExpressionChoice?) {
+        guard let held = continuation else { return XCTFail("Expected an in-flight synthetic choice request") }
+        continuation = nil
+        held.resume(returning: choice)
+    }
+    func replyAll() {
+        let held = continuation
+        continuation = nil
+        held?.resume(returning: nil)
+    }
+}
+
 @MainActor
 private final class HeaderActivityExpressionRequests {
     private(set) var calls: [PetExpressionEvent] = []
@@ -5533,7 +6795,10 @@ private final class HeaderActivityExpressionRequests {
 private final class FloatingPetC1Harness {
     nonisolated static let epoch = Date(timeIntervalSince1970: 1_700_000_000)
     nonisolated static let roaming = FloatingPetRoamConfiguration(
-        speed: 20, halfRange: 80, minimumWalk: 24, pause: 1...1, initialPause: 1...1, maximumStep: 0.2
+        // Existing exact horizontal/drag tests retain the supported no-Y-room
+        // fallback. New multidirectional integration cases explicitly enable Y.
+        speed: 20, halfRange: 80, verticalHalfRange: 0,
+        minimumWalk: 24, pause: 1...1, initialPause: 1...1, maximumStep: 0.2
     )
     let defaults = FloatingPetC1Defaults()
     let activityChanges = PassthroughSubject<Void, Never>()
@@ -5552,6 +6817,8 @@ private final class FloatingPetC1Harness {
     var companionExpectations = false
     var companionCoin = 0.0
     var companionPause = 6.0
+    var roamConfiguration = FloatingPetC1Harness.roaming
+    var walkAngle: Double = 0
     var randomRanges: [ClosedRange<Double>] = []
     var companionDrawCount: Int { randomRanges.filter { $0 == 0...1 }.count }
     var ambientLife = 3.0
@@ -5673,6 +6940,7 @@ private final class FloatingPetC1Harness {
                 random: { [unowned self] range in
                     randomRanges.append(range)
                     if range == 0...1 { return companionCoin }
+                    if range == 0...(2 * Double.pi) { return walkAngle }
                     if range == 6...10 { return companionPause }
                     if range == 3...10 {
                         ambientSamples += 1
@@ -5680,7 +6948,7 @@ private final class FloatingPetC1Harness {
                     }
                     return range.lowerBound
                 },
-                roaming: Self.roaming
+                roaming: roamConfiguration
             ),
             activityLog: activityLog
         )

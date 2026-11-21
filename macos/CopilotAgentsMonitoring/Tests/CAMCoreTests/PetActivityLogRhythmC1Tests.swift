@@ -66,8 +66,10 @@ final class PetActivityLogRhythmC1Tests: XCTestCase {
         XCTAssertEqual(rhythm.takeReports().map(\.event), [.restingStarted(seconds: 9)])
         observe(&rhythm, 21, [event(.workAdded, 1, 21), event(.sessionOpened, 2, 21)])
         let held = rhythm.takeReports()
-        XCTAssertEqual(held.map(\.event), [.reactionChosen(.workAdded, considered: 2), .reactionHeld])
-        XCTAssertEqual(held.map(\.liveTokens), [[1, 2], [1, 2]])
+        XCTAssertEqual(held.map(\.event), [
+            .reactionNotUsed(.waveReserved), .reactionChosen(.workAdded, considered: 2), .reactionHeld
+        ])
+        XCTAssertEqual(held.map(\.liveTokens), [[2], [1, 2], [1, 2]])
         XCTAssertNil(rhythm.acknowledgment)
         XCTAssertEqual(rhythm.pending?.event, .workAdded)
         observe(&rhythm, 22, [event(.subagentCompleted, 3, 22)])

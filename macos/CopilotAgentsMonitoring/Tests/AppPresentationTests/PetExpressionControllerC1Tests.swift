@@ -9,6 +9,125 @@ import XCTest
 // No AppModel, GUI, collector service, actual logs or model/network service.
 final class PetExpressionControllerC1Tests: XCTestCase {
     @MainActor
+    func testInjectedChoiceRequesterUsesSameAnonymousPromptAcrossProviderSelectionsAndRejectsInvalidAnimation() async {
+        var prompts: [String] = []
+        for provider in [PetExpressionProvider.appleIntelligence, .integratedQwen, .legacyOllama] {
+            let choices = ControlledChoiceRequester()
+            let sink = ChoiceAnimationSink()
+            let log = PetActivityLogStore()
+            let h = ExpressionControllerHarness(
+                choiceRequester: { query, prompt in await choices.request(query, prompt) },
+                animationSink: sink, activityLog: log
+            )
+            if provider != .legacyOllama { h.controller.setProvider(provider) }
+            h.publish()
+            await drainExpressionTasks()
+            h.advance(1)
+            h.publish([.workStarted, .subagentActive], agentRole: .review)
+            await drainExpressionTasks()
+            XCTAssertEqual(choices.calls.first?.query, .init(event: .subagentActive, agentRole: .review))
+            if let prompt = choices.calls.first?.prompt { prompts.append(prompt) }
+            choices.reply(0, .init(expression: .focus, animation: .review))
+            await drainExpressionTasks()
+            XCTAssertEqual(h.controller.overlay?.expression, .focus)
+            XCTAssertEqual(sink.requests.map(\.animation), [.review])
+            XCTAssertEqual(sink.requests.first?.liveTokens, [1, 2])
+            XCTAssertEqual(sink.requests.first?.freshness, 6)
+            h.advance(11)
+            h.publish([.workStarted])
+            await drainExpressionTasks()
+            // A test seam returning an invalid animation must be rejected just
+            // like raw model text; no allowed accent may sneak through with it.
+            choices.reply(1, .init(expression: .focus, animation: .review))
+            await drainExpressionTasks()
+            XCTAssertEqual(sink.requests.count, 1)
+            XCTAssertEqual(log.log.entries.last?.event, .accentAnswered(.noValidAnswer))
+            choices.replyAll()
+            await h.finish()
+        }
+        XCTAssertEqual(prompts.count, 3)
+        XCTAssertEqual(Set(prompts).count, 1, "One bounded category prompt for all provider selections")
+        // This override deliberately bypasses provider routing. Real-center
+        // availability/routing is covered in PetLocalModelCenterC1Tests.
+    }
+
+    @MainActor
+    func testModelPoseDoesNotApplyAfterNewAnonymousContextSupersedesInFlightQuery() async {
+        // Also exercise the symbolic (focus) and bobbing (nod) accents:
+        // neither half of an otherwise valid choice may answer old context.
+        for expression in [PetExpression.none, .focus, .nod] {
+            let choices = ControlledChoiceRequester()
+            let sink = ChoiceAnimationSink()
+            let log = PetActivityLogStore()
+            let h = ExpressionControllerHarness(
+                choiceRequester: { query, prompt in await choices.request(query, prompt) },
+                animationSink: sink, activityLog: log
+            )
+            h.publish()
+            await drainExpressionTasks()
+            h.advance(1)
+            h.publish([.subagentActive], agentRole: .review)
+            await drainExpressionTasks()
+            h.advance(1)
+            h.publish([.subagentActive], agentRole: .planTest)
+            await drainExpressionTasks()
+            choices.reply(0, .init(expression: expression, animation: .review))
+            await drainExpressionTasks()
+            XCTAssertTrue(sink.requests.isEmpty, "A fresh-in-time but superseded review context must not render late")
+            XCTAssertNil(h.controller.overlay)
+            XCTAssertNil(h.content.expression)
+            XCTAssertNil(h.content.expression?.symbolName)
+            XCTAssertFalse(h.content.expression?.bobs ?? false)
+            XCTAssertFalse(h.delays.hasWait(2.5), "A replaced answer never schedules an accent lifetime")
+            XCTAssertEqual(choices.calls.count, 1, "No concurrent replacement; existing cooldown/join protections remain")
+            var expected: [PetActivityLogEvent] = [
+                .accentRequested(.subagentActive), .accentAnswered(.animation(.review, expression: expression))
+            ]
+            if expression != .none { expected.append(.accentSkipped(.replaced)) }
+            expected.append(.modelAnimationSkipped(.review, .replaced))
+            let shared = log.log.entries.filter { $0.surface == .shared }
+            XCTAssertEqual(shared.map(\.event), expected, "A valid but replaced answer is not an error or an applied pose")
+            XCTAssertTrue(shared.allSatisfy { $0.links == [1] && $0.unlinkedSources == 0 },
+                          "Replacement decisions refer to the original review observation")
+            XCTAssertFalse(log.log.entries.contains { $0.event == .accentShown(expression) })
+            let saved = log.log.entries
+            h.advance(0.125)
+            h.publish() // Unchanged tokens cannot replay the replaced answer.
+            await drainExpressionTasks()
+            XCTAssertEqual(log.log.entries, saved)
+            XCTAssertTrue(sink.requests.isEmpty)
+            XCTAssertNil(h.controller.overlay)
+            XCTAssertEqual(choices.calls.count, 1)
+            choices.replyAll()
+            await h.finish()
+        }
+    }
+
+    @MainActor
+    func testAnimationAnswerExpiredOrReturnedAfterCancellationNeverReachesSink() async {
+        for cancelled in [false, true] {
+            let choices = ControlledChoiceRequester()
+            let sink = ChoiceAnimationSink()
+            let h = ExpressionControllerHarness(
+                choiceRequester: { query, prompt in await choices.request(query, prompt) }, animationSink: sink
+            )
+            h.publish()
+            await drainExpressionTasks()
+            h.advance(1)
+            h.publish([.subagentActive], agentRole: .planTest)
+            await drainExpressionTasks()
+            if cancelled { h.block(0) } else { h.advance(6.001) }
+            await drainExpressionTasks()
+            choices.reply(0, .init(expression: .focus, animation: .wait))
+            await drainExpressionTasks()
+            XCTAssertTrue(sink.requests.isEmpty)
+            XCTAssertNil(h.controller.overlay)
+            choices.replyAll()
+            await h.finish()
+        }
+    }
+
+    @MainActor
     func testDisabledDefaultStrictPreferenceAndOnlyExplicitProviderChoiceIsPersisted() async {
         let h = ExpressionControllerHarness(enabled: false)
         XCTAssertFalse(h.controller.isEnabled)
@@ -716,7 +835,7 @@ final class PetActivityLogControllerC1Tests: XCTestCase {
         await drainExpressionTasks()
         XCTAssertEqual(log.log.entries.last?.event, .accentSkipped(.replaced))
         XCTAssertEqual(log.log.entries.last?.links, openingSequence.map { [$0] })
-        let activeSequence = log.log.entries.first { $0.event == .observed(.subagentActive) }?.sequence
+        let activeSequence = log.log.entries.first { $0.event == .observedSubagent(.other) }?.sequence
         h.advance(8)
         h.delays.wake(9)
         await drainExpressionTasks()
@@ -756,6 +875,7 @@ private final class ExpressionControllerHarness {
 
     init(
         enabled: Bool = true, requester external: PetExpressionRequester? = nil, injectRequester: Bool = true,
+        choiceRequester: PetExpressionChoiceRequester? = nil, animationSink: PetModelAnimationSink? = nil,
         activityLog: PetActivityLogStore? = nil
     ) {
         defaults = UserDefaults(suiteName: suiteName)!
@@ -775,6 +895,7 @@ private final class ExpressionControllerHarness {
             ),
             floatingContent: content,
             requester: injectRequester ? (external ?? { event, prompt in await requests.request(event, prompt) }) : nil,
+            choiceRequester: choiceRequester, animationSink: animationSink,
             sleeper: { seconds in await delays.sleep(seconds) },
             defaults: defaults, now: { [weak self] in self?.clock ?? .distantPast }, activityLog: activityLog
         )
@@ -783,10 +904,10 @@ private final class ExpressionControllerHarness {
     func advance(_ seconds: TimeInterval) { clock = clock.addingTimeInterval(seconds) }
     func change() { changes.send(()) }
 
-    func publish(_ kinds: [PetExpressionEvent] = []) {
+    func publish(_ kinds: [PetExpressionEvent] = [], agentRole: PetAgentRole? = nil) {
         for kind in kinds {
             token += 1
-            events.append(.init(kind: kind, at: clock, token: token))
+            events.append(.init(kind: kind, at: clock, token: token, agentRole: agentRole))
         }
         let snapshot = PetExpressionSnapshot(
             frame: .init(
@@ -817,6 +938,36 @@ private final class ExpressionControllerHarness {
         delays.wakeAll()
         await drainExpressionTasks()
         defaults.removePersistentDomain(forName: suiteName)
+    }
+}
+
+@MainActor
+private final class ChoiceAnimationSink: PetModelAnimationSink {
+    private(set) var requests: [PetModelAnimationRequest] = []
+    func playModelAnimation(_ request: PetModelAnimationRequest) -> Bool { requests.append(request); return true }
+    func cancelModelAnimation(reason: PetActivityLogReason) {}
+}
+
+@MainActor
+private final class ControlledChoiceRequester {
+    struct Call { let query: PetExpressionQuery; let prompt: String }
+    private(set) var calls: [Call] = []
+    private var continuations: [Int: CheckedContinuation<PetExpressionChoice?, Never>] = [:]
+    func request(_ query: PetExpressionQuery, _ prompt: String) async -> PetExpressionChoice? {
+        let index = calls.count
+        calls.append(.init(query: query, prompt: prompt))
+        return await withCheckedContinuation { continuations[index] = $0 }
+    }
+    func reply(_ index: Int, _ choice: PetExpressionChoice?) {
+        guard let continuation = continuations.removeValue(forKey: index) else {
+            return XCTFail("Expected held choice request \(index), observed \(calls.count) calls")
+        }
+        continuation.resume(returning: choice)
+    }
+    func replyAll() {
+        let held = Array(continuations.values)
+        continuations.removeAll()
+        held.forEach { $0.resume(returning: nil) }
     }
 }
 

@@ -32,7 +32,7 @@ struct PetActivityLogSection: View {
                     .accessibilityHint("Clears the activity log only. Pets, settings and watcher data are not changed, and cleared events are not added again.")
             }
             if entries.isEmpty {
-                Text("Nothing logged yet. Fresh Copilot activity seen while the app runs, the pet's reactions to it, resting animations, walks and Actions moves appear here. Earlier history is never added.")
+                Text("Nothing logged yet. Fresh Copilot activity seen while the app runs (with a sub-agent's anonymous type: review, plan/test or other/unknown), the pet's reactions to it, local-model choices, resting animations and spontaneous gestures, walks, Actions moves and your clicks on the desktop pet appear here, each labelled by origin. Earlier history is never added.")
                     .font(.system(size: 10.5))
                     .foregroundStyle(Theme.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)

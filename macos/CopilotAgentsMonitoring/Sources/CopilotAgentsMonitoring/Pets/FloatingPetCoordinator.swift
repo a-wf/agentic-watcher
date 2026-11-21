@@ -161,7 +161,8 @@ extension FloatingPetSurface {
 
 /// Pointer callbacks from the surface (screen coordinates). The surface
 /// sends them only while it captures the pointer and the press began on it;
-/// the coordinator validates every call.
+/// the coordinator validates every call (a press must also hit the sprite's
+/// opaque pixels as drawn at that moment, not only a stale capture).
 @MainActor
 protocol FloatingPetInteraction: AnyObject {
     /// Returns whether a drag may start.
@@ -181,16 +182,27 @@ final class FloatingPetContent: ObservableObject {
     /// Rest/health row, or directional running only during actual roaming.
     /// Factual activity remains private to the coordinator for roaming eligibility.
     @Published fileprivate(set) var state: PetAnimationState = .idle
-    /// The cue shown first: a running Actions preview, else a live event
-    /// cue, else the optional ambient Idle cue (`PetVisualRhythm.displayedCue`).
+    /// The cue shown first: a running Actions preview, else the Oops for
+    /// rapid clicks, else a live event cue (or a local-model pose when no
+    /// event cue shows), else the optional ambient Idle cue or gesture
+    /// (`PetVisualRhythm.displayedCue`).
     @Published fileprivate(set) var acknowledgment: PetVisualAcknowledgment?
     /// An ambient cue paused by the event cue, shifted to resume exactly at
-    /// the event end (`PetVisualRhythm.resumingCue`).
+    /// the event end (`PetVisualRhythm.resumingCue`), or a local-model pose
+    /// held to start exactly when the event cue ends.
     @Published fileprivate(set) var resumingCue: PetVisualAcknowledgment?
+    /// Small drawing for `acknowledgment` (nil: none; never for ambient,
+    /// walks or rest). It restates the cue's already established context.
+    @Published fileprivate(set) var cueMark: PetCueMark?
+    /// Small drawing for `resumingCue` (a held local-model pose only).
+    @Published fileprivate(set) var resumingMark: PetCueMark?
     @Published var isOccluded = false
     /// A drag of the sprite is in progress (mirrors the coordinator; read
     /// by the optional expression accents, which never show during a drag).
     @Published fileprivate(set) var isDragging = false
+    /// The press became an actual drag (moved past the threshold). Cues are
+    /// hidden only then, so a click does not blank the Oops it may extend.
+    @Published fileprivate(set) var isCarried = false
     /// Purely visual pickup/sway/landing motion of the sprite (nil at rest,
     /// under Reduce Motion and while occluded). The view and the pointer
     /// mask evaluate the same transform from it; the panel never moves for it.
@@ -243,11 +255,52 @@ final class FloatingPetContent: ObservableObject {
 ///   them at once (no resume); an actual roaming step clears ambient. Cues
 ///   never change status, placement, roaming eligibility or the event
 ///   cooldown (ambient).
-/// - Roaming (opt-in): a transient horizontal walk near home on its own
-///   movement tick, only while Copilot is idle and the pet is shown,
-///   unoccluded, not hovered or dragged, no event cue plays, no import is
-///   busy and Reduce Motion is off. Never persisted; `runningLeft`/
-///   `runningRight` are shown only while it actually moves.
+/// - Roaming (opt-in): a transient 2D walk near home (left/right, up/down
+///   and diagonals; constant speed, straight lines; at most 120 pt
+///   horizontally and 80 pt vertically from home, always inside the
+///   display's visible area) on its own movement tick, only while Copilot
+///   is idle and the pet is shown, unoccluded, not hovered or dragged, no
+///   event cue, Oops or local-model pose plays, no import is busy and Reduce
+///   Motion is off. Never persisted; `runningLeft`/`runningRight` are shown
+///   only while it actually moves (facing follows the horizontal part; a
+///   vertical walk keeps the last facing — there are no up/down rows).
+///   With resting life on (Moderate/Frequent), a finished walk may end with
+///   one short spontaneous gesture (2 cycles): a wave at most once per
+///   45–90 s or a hop at most once per 90–180 s (first gaps from when the
+///   pet is shown at their lower bounds, then sampled; when both are due the
+///   one due longest first; at least 20 s between any two gestures), started
+///   through the rhythm's ambient rules (`startAmbientLife(gesture:)`).
+///   Outside companion life (wandering off, or on at Moderate) a due wave or
+///   hop also replaces the next interval Idle life on the existing ambient
+///   checks (`observeAmbient(gesture:)`; no new timer). Logged as a gesture — never
+///   as a completion or a request for attention. A hop shows the stars like
+///   every jump; a wave its greeting strokes; never the exclamation mark.
+/// - Clicks: 4 quick clicks (each press ≤ 0.5 s without moving 3 pt,
+///   released on the sprite's own mouse-up) within 2 s play the Oops row
+///   once (2 cycles) with a small drop-and-flame drawing; then 10 s of
+///   cooldown during which clicks do not count. Drags, holds, hover, a
+///   pointer leaving the sprite, a missed mouse-up or clicks elsewhere never
+///   count and reset the sequence. It is the user's interaction, never an
+///   error (no verified error record exists), and is logged as such. It
+///   outranks event cues (which are consumed meanwhile, never replayed) and
+///   is cut by hiding, occlusion, Reduce Motion, a busy import, a drag, a
+///   health row or a new sheet.
+/// - Local-model poses (`PetModelAnimationSink`): a validated, fresh
+///   choice from `PetExpressionController` plays its row for 3 s with its
+///   drawing — after an event cue that is showing (held exactly until its
+///   end, if still within the request's freshness), never over an Actions
+///   preview, an Oops, hover/drag, a health row, Reduce Motion, occlusion or
+///   a busy import; a later fresh event cue cuts it. Ambient and wandering
+///   wait meanwhile. Nothing here runs without a model.
+/// - Drawings (`PetCueMark`, `FloatingPetGraffiti.swift`): Work gear,
+///   Review magnifier, Wait bubble, Jump stars (every jump shown: verified
+///   completion, model pose, spontaneous hop, preview; stars never imply a
+///   completion), Wave greeting strokes (spontaneous wave, preview), Oops
+///   drop and flame. The attention mark is reserved for a verified request
+///   for action, which no source provides yet, so it is never shown (not
+///   with Wave, live or previewed). Drawn inside the panel,
+///   never hit-tested (the pointer mask is the sprite's), hidden with their
+///   cue; none for walks, rest or an Idle life.
 /// - Companion life (roaming on at Frequent; `wandersOften`): the movement
 ///   tick becomes the single resting-life clock and the rhythm's 20 s
 ///   interval start is off. After each visible 6–10 s rest, one opportunity
@@ -287,11 +340,13 @@ final class FloatingPetContent: ObservableObject {
 ///   rhythm's actual decisions (`PetVisualRhythm.reportsTransitions`), walk
 ///   start/pause/resume/finish/abandon (phase changes this coordinator
 ///   makes; no position or destination) and Actions start/finish/early end
-///   or refusal, each at the transition with the reason the existing rules
+///   or refusal, spontaneous gestures, the Oops for clicks (origin
+///   "Clicks", never an error) and local-model poses (held/started/not
+///   shown), each at the transition with the reason the existing rules
 ///   took it for (`unknown` when not proven). Recording never changes a
 ///   decision and adds no timer, tick or check.
 @MainActor
-final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
+final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, PetModelAnimationSink {
     /// Pointer travel before a press on the sprite becomes a drag.
     static let dragThreshold: CGFloat = 3
 
@@ -361,10 +416,32 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     private var manualTick: AnyCancellable?
     /// Transient horizontal shift left by a Run action (never persisted).
     private var manualShift: CGFloat = 0
+    /// Transient vertical shift (a 2D wandering offset folded in when an
+    /// Actions preview starts or ends; never persisted).
+    private var manualShiftY: CGFloat = 0
+
+    /// The Oops played for rapid clicks (nil when none).
+    private(set) var interactionCue: PetVisualAcknowledgment?
+    private var clickCounter = FloatingPetClickCounter()
+    /// A local-model pose, held behind an event cue or playing.
+    private struct ModelCue {
+        let animation: PetModelAnimation
+        let cue: PetVisualAcknowledgment
+        let liveTokens: [UInt64]
+        /// Its start was logged (a held pose logs when it starts).
+        var announced: Bool
+    }
+    private var modelCue: ModelCue?
+    /// Earliest next spontaneous hop / wave (nil: not sampled yet; both
+    /// reset on hide).
+    private var gestureNotBefore: Date?
+    private var waveNotBefore: Date?
     /// Placement target (default corner or saved anchor) without any shift.
     private var placedHomeFrame: CGRect?
 
     private struct DragSession {
+        /// When the press began (a click is a short press without a move).
+        let pressedAt: Date
         let startPointer: CGPoint
         let startFrame: CGRect
         /// Displays read once at the start; a display change cancels.
@@ -377,6 +454,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         didSet {
             let dragging = drag != nil
             if content.isDragging != dragging { content.isDragging = dragging }
+            let carried = drag?.moved == true
+            if content.isCarried != carried { content.isCarried = carried }
             // A drag that ends without a release (cancelled) drops its motion.
             if drag == nil, dragMotion?.releasedAt == nil { cancelDragMotion() }
         }
@@ -467,6 +546,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
             // Back home also from an Actions run shift (ends a preview).
             endManualAction(reason: .settingChanged)
             manualShift = 0
+            manualShiftY = 0
         }
         update()
     }
@@ -481,6 +561,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         cancelDragMotion()
         endManualAction(reason: .placementChanged)
         manualShift = 0
+        manualShiftY = 0
         update()
     }
 
@@ -497,6 +578,14 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         guard !isShutDown, isEnabled, surface != nil, drag == nil,
               let frame = surfaceFrame, let visible = homeVisibleFrame,
               pointer.x.isFinite, pointer.y.isFinite else { return false }
+        // The capture is a probe-time latch (polled): a press delivered while
+        // it is still set but landing on transparent pixels of the row shown
+        // *now* is not a press on the sprite — no drag, no click. The capture
+        // is dropped at once so the next press passes through again.
+        guard hitsSprite(pointer, in: frame) else {
+            setCapturesPointer(false)
+            return false
+        }
         let displays = screens.displays()
         let current = displays.first { $0.id == retainedDisplayID && FloatingPetPlacement.fits(frame.size, in: $0.visibleFrame) }
             ?? FloatingPetDisplay(id: retainedDisplayID, frame: visible, visibleFrame: visible)
@@ -505,7 +594,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         endManualAction(reason: .pointer)
         cancelDragMotion()
         drag = DragSession(
-            startPointer: pointer, startFrame: frame, displays: displays,
+            pressedAt: now(), startPointer: pointer, startFrame: frame, displays: displays,
             display: current, frame: frame, moved: false
         )
         setCapturesPointer(true)
@@ -520,6 +609,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
             let dx = pointer.x - session.startPointer.x, dy = pointer.y - session.startPointer.y
             guard dx.isFinite, dy.isFinite, (dx * dx + dy * dy).squareRoot() >= Self.dragThreshold else { return }
             session.moved = true
+            // A drag is never a click: the click sequence starts over.
+            clickCounter.resetSequence()
             // An actual pickup (past the threshold): purely visual squash.
             startDragMotion(session, at: date)
         }
@@ -539,7 +630,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     }
 
     func floatingPetDragEnded(at pointer: CGPoint) {
-        finishDrag(at: pointer)
+        finishDrag(at: pointer, released: true)
     }
 
     // MARK: - Internals
@@ -603,6 +694,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
             // New home (display, size or anchor): roaming restarts from it.
             resetRoam(reason: .placementChanged)
             manualShift = 0
+            manualShiftY = 0
         }
         placedHomeFrame = target.frame
         homeVisibleFrame = target.visibleFrame
@@ -638,11 +730,11 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         return target
     }
 
-    /// Home shifted by the transient roaming offset, kept inside the area.
+    /// Home shifted by the transient 2D roaming offset, kept inside the area.
     private func displayedFrame() -> CGRect? {
         guard let home = homeFrame else { return nil }
-        guard roam.offset != 0, let visible = homeVisibleFrame else { return home }
-        return FloatingPetPlacement.clamp(home.offsetBy(dx: roam.offset, dy: 0), into: visible) ?? home
+        guard roam.offset != 0 || roam.verticalOffset != 0, let visible = homeVisibleFrame else { return home }
+        return FloatingPetPlacement.clamp(home.offsetBy(dx: roam.offset, dy: roam.verticalOffset), into: visible) ?? home
     }
 
     private func applyFrame(_ frame: CGRect?) {
@@ -657,24 +749,34 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         pruneDragMotion(at: date)
         statusState = activity.presentation(date).state
         checkManualAction(now: date, allowed: allowAcknowledgment)
-        // A running Actions preview outranks automatic cues: events are consumed, never replayed.
+        checkInteractionCue(now: date, allowed: allowAcknowledgment)
+        checkModelCue(now: date, allowed: allowAcknowledgment)
+        // A running Actions preview or Oops outranks automatic cues: events
+        // are consumed, never replayed.
         let canAnimate = allowAcknowledgment && surface != nil && !content.isOccluded
             && drag == nil && !capturesPointer && !pets.isBusy && !motion.reduceMotion()
-            && manualAction == nil
+            && manualAction == nil && interactionCue == nil
         rhythm.observe(
             activity.rhythmSnapshot(), factualState: statusState,
             completionReactions: activity.completionReactions(),
             canAnimate: canAnimate,
             now: date, reactionCooldown: activity.reactionCooldown()
         )
-        // Ambient runs on these same refreshes; never during an actual roaming step.
-        // Companion life starts its Idle lives only from roaming opportunities.
-        rhythm.observeAmbient(
+        // A fresh event cue outranks a local-model pose.
+        yieldModelCueToEvent(now: date)
+        // Ambient runs on these same refreshes; never during an actual
+        // roaming step or a local-model pose. Companion life starts its Idle
+        // lives only from roaming opportunities.
+        // A due spontaneous wave or hop replaces an interval Idle life (same
+        // clock; companion life has no interval starts and uses walk ends).
+        let gesture = surface != nil && !companionLife ? dueGesture(at: date, allowsJump: true) : nil
+        let gestured = rhythm.observeAmbient(
             interval: activity.ambientInterval(), factualState: statusState,
-            canAnimate: canAnimate && roam.locomotion == nil, now: date,
-            startsOnInterval: !companionLife,
+            canAnimate: canAnimate && roam.locomotion == nil && modelCue == nil, now: date,
+            startsOnInterval: !companionLife, gesture: gesture,
             random: { self.motion.random($0) }
         )
+        if gestured, let gesture { noteGestureStarted(gesture, at: date) }
         recordRhythmReports()
         publishCue()
         applyDisplayedState()
@@ -685,7 +787,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     /// held event's 3 s handoff, the event end and the return to rest do not
     /// wait for the 5 s tick (the resumed ambient itself needs no check).
     private func scheduleCueCheck(now date: Date) {
-        let deadline = surface == nil || isShutDown ? nil : rhythm.nextDeadline(after: date)
+        let deadline = surface == nil || isShutDown ? nil : nextCueDeadline(after: date)
         guard deadline != cueCheckDeadline else { return }
         cancelCueCheck()
         guard let deadline else { return }
@@ -707,18 +809,55 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         check?.cancel()
     }
 
+    /// Priority: Actions preview > Oops (clicks) > event cue > local-model
+    /// pose > ambient life/gesture (health rows are applied by the renderer
+    /// and every check before this).
     private func publishCue() {
-        let cue = manualAction?.cue ?? rhythm.displayedCue
+        let date = now()
+        var cue: PetVisualAcknowledgment?
+        var mark: PetCueMark?
+        var resuming: PetVisualAcknowledgment?
+        var resumingMark: PetCueMark?
+        if let manual = manualAction {
+            cue = manual.cue
+            mark = PetCueMark.forPreview(manual.row)
+        } else if let oops = interactionCue {
+            cue = oops
+            mark = .oops
+        } else if let model = modelCue {
+            if let event = rhythm.acknowledgment, event.state(at: date) != nil {
+                // Held: switches exactly at the event end, without a check.
+                cue = event
+                mark = PetCueMark.forReaction(event.row)
+                resuming = model.cue
+                resumingMark = PetCueMark.forReaction(model.cue.row)
+            } else {
+                cue = model.cue
+                mark = PetCueMark.forReaction(model.cue.row)
+            }
+        } else {
+            cue = rhythm.displayedCue
+            // An event cue has its reaction drawing; an ambient gesture its
+            // gesture drawing (stars, greeting); an Idle life none.
+            if let event = rhythm.acknowledgment {
+                mark = PetCueMark.forReaction(event.row)
+            } else {
+                mark = rhythm.ambient.flatMap { PetCueMark.forGesture($0.row) }
+            }
+            resuming = rhythm.resumingCue
+            resumingMark = rhythm.resumingCue.flatMap { PetCueMark.forGesture($0.row) }
+        }
         if content.acknowledgment != cue {
             content.acknowledgment = cue
             // A cue row shown during a landing stays inside the panel too.
             if let cue { includeDragBounds(for: cue.row) }
         }
-        let resuming = manualAction == nil ? rhythm.resumingCue : nil
+        if content.cueMark != mark { content.cueMark = mark }
         if content.resumingCue != resuming {
             content.resumingCue = resuming
             if let resuming { includeDragBounds(for: resuming.row) }
         }
+        if content.resumingMark != resumingMark { content.resumingMark = resumingMark }
     }
 
     private func activityChanged() {
@@ -760,6 +899,12 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     private func hide() {
         endManualAction(reason: .hidden)
         manualShift = 0
+        manualShiftY = 0
+        stopInteractionCue(reason: .hidden)
+        clickCounter.resetSequence()
+        dropModelCue(reason: .hidden)
+        gestureNotBefore = nil
+        waveNotBefore = nil
         placedHomeFrame = nil
         let date = activityLog == nil ? nil : now()
         rhythm.suspend(at: date, reason: .hidden)
@@ -768,6 +913,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         cancelCueCheck()
         content.acknowledgment = nil
         content.resumingCue = nil
+        content.cueMark = nil
+        content.resumingMark = nil
         drag = nil
         cancelDragMotion()
         stopPointerProbe()
@@ -793,8 +940,10 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     // MARK: Drag
 
     /// Applies the final pointer, then saves the position once (only after
-    /// a real move) and re-derives home from it.
-    private func finishDrag(at pointer: CGPoint) {
+    /// a real move) and re-derives home from it. `released`: the panel's own
+    /// mouse-up (only then can a press without a move count as a click; a
+    /// release the probe noticed later never does).
+    private func finishDrag(at pointer: CGPoint, released: Bool = false) {
         guard drag != nil else { return }
         floatingPetDragMoved(to: pointer)
         guard let session = drag else { return }
@@ -818,8 +967,10 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
             // rest, so it never walks or catches up right after release.
             resetRoam(reason: .placementChanged)
             manualShift = 0
+            manualShiftY = 0
         }
         update()
+        if released, !session.moved { registerClick(pressedAt: session.pressedAt) }
     }
 
     // MARK: Drag motion (purely visual)
@@ -902,6 +1053,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         guard !content.isOccluded else { return .hidden }
         guard !pets.isBusy else { return .busy }
         guard rhythm.acknowledgment?.state(at: now()) == nil else { return .reactionPlaying }
+        guard interactionCue == nil else { return .interactionPlaying }
+        guard modelCue == nil else { return .reactionPlaying }
         guard let home = homeFrame, let visible = homeVisibleFrame,
               FloatingPetPlacement.fits(home.size, in: visible) else { return .placementChanged }
         return motion.reduceMotion() ? .reduceMotion : nil
@@ -1005,17 +1158,21 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         let range = FloatingPetRoamState.offsetRange(
             home: home, visibleFrame: visible, halfRange: motion.roaming.halfRange
         )
+        let verticalRange = FloatingPetRoamState.verticalOffsetRange(
+            home: home, visibleFrame: visible, halfRange: motion.roaming.verticalHalfRange
+        )
         let walkedBefore = isWalking
-        let settledBefore = range.contains(roam.offset)
+        let settledBefore = roam.isInside(range, vertical: verticalRange)
         let choice = roam.step(
-            now: date, range: range, configuration: motion.roaming, companion: companion,
-            random: { self.motion.random($0) }
+            now: date, range: range, verticalRange: verticalRange, configuration: motion.roaming,
+            companion: companion, random: { self.motion.random($0) }
         )
         if !walkedBefore, isWalking {
             audit(.walkStarted)
         } else if walkedBefore, !isWalking {
             // Arrival is the only way a step ends a walk from inside its range.
             audit(settledBefore ? .walkFinished : .walkStopped(.placementChanged))
+            if settledBefore { maybeStartGesture(at: date) }
         }
         if choice == .idle {
             if rhythm.startAmbientLife(now: date, random: { self.motion.random($0) }) {
@@ -1100,6 +1257,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         objectWillChange.send()
         capturesPointer = captures
         surface?.setCapturesPointer(captures)
+        // Leaving the sprite ends a click sequence (clicks must be consecutive on it).
+        if !captures { clickCounter.resetSequence() }
         refreshActivity()
         updateRoaming()
     }
@@ -1163,6 +1322,10 @@ extension FloatingPetCoordinator {
         if rhythm.acknowledgment?.state(at: current) != nil {
             return .unavailable("The pet is reacting to Copilot activity. Try again in a moment.")
         }
+        // The Oops for your clicks is not interrupted either.
+        if interactionCue?.state(at: current) != nil {
+            return .unavailable("The pet is reacting to your clicks. Try again in a moment.")
+        }
         return .available
     }
 
@@ -1192,6 +1355,7 @@ extension FloatingPetCoordinator {
             // restarts from there after its initial rest.
             let current = (surfaceFrame ?? placed).minX - placed.minX
             manualShift = current.isFinite ? min(max(current, range.lowerBound), range.upperBound) : 0
+            manualShiftY = currentVerticalShift(placed: placed, visible: visible)
             resetRoam(reason: .actionPlaying)
             homeFrame = shiftedHomeFrame()
         }
@@ -1256,6 +1420,7 @@ extension FloatingPetCoordinator {
         let health = activity.presentation(date).state
         if health == .waiting || health == .failed { return .statusRow }
         if rhythm.acknowledgment?.state(at: date) != nil { return .reactionPlaying }
+        if interactionCue?.state(at: date) != nil { return .interactionPlaying }
         return supportsAction(row) ? .unknown : .unsupported
     }
 
@@ -1318,8 +1483,18 @@ extension FloatingPetCoordinator {
               let range = FloatingPetManualAction.shiftRange(home: placed, visibleFrame: visible) else { return }
         let current = (surfaceFrame ?? placed).minX - placed.minX
         manualShift = current.isFinite ? min(max(current, range.lowerBound), range.upperBound) : 0
+        manualShiftY = currentVerticalShift(placed: placed, visible: visible)
         resetRoam(reason: .actionPlaying)
         homeFrame = shiftedHomeFrame()
+    }
+
+    /// Where the pet stands vertically relative to its placement (a 2D
+    /// wandering offset), clamped to the display: kept so a preview never
+    /// makes it jump back down/up.
+    private func currentVerticalShift(placed: CGRect, visible: CGRect) -> CGFloat {
+        guard let range = FloatingPetManualAction.verticalShiftRange(home: placed, visibleFrame: visible) else { return 0 }
+        let current = (surfaceFrame ?? placed).minY - placed.minY
+        return current.isFinite ? min(max(current, range.lowerBound), range.upperBound) : 0
     }
 
     /// One Run step on the movement tick (only while a Run preview plays).
@@ -1354,10 +1529,255 @@ extension FloatingPetCoordinator {
         }
     }
 
-    /// The placement target moved by the transient run shift, inside the display.
+    /// The placement target moved by the transient shift, inside the display.
     private func shiftedHomeFrame() -> CGRect? {
         guard let placed = placedHomeFrame else { return nil }
-        guard manualShift != 0, let visible = homeVisibleFrame else { return placed }
-        return FloatingPetPlacement.clamp(placed.offsetBy(dx: manualShift, dy: 0), into: visible) ?? placed
+        guard manualShift != 0 || manualShiftY != 0, let visible = homeVisibleFrame else { return placed }
+        return FloatingPetPlacement.clamp(placed.offsetBy(dx: manualShift, dy: manualShiftY), into: visible) ?? placed
+    }
+}
+
+// MARK: - Clicks (Oops), local-model poses and spontaneous gestures
+
+extension FloatingPetCoordinator {
+    /// The next time a one-shot check is useful: the rhythm's deadline, the
+    /// Oops end, a held model pose's start (to log it) or a model pose's end.
+    fileprivate func nextCueDeadline(after date: Date) -> Date? {
+        var deadlines = [rhythm.nextDeadline(after: date)].compactMap { $0 }
+        if let oops = interactionCue {
+            let end = oops.startedAt.addingTimeInterval(oops.duration)
+            if end > date { deadlines.append(end) }
+        }
+        if let model = modelCue {
+            if !model.announced, model.cue.startedAt > date { deadlines.append(model.cue.startedAt) }
+            let end = model.cue.startedAt.addingTimeInterval(model.cue.duration)
+            if end > date { deadlines.append(end) }
+        }
+        return deadlines.min()
+    }
+
+    // MARK: Oops
+
+    /// One click (a short press released on the sprite without moving).
+    fileprivate func registerClick(pressedAt: Date) {
+        guard !isShutDown, surface != nil else { return }
+        let date = now()
+        guard clickCounter.click(at: date, pressedAt: pressedAt) == .reached else { return }
+        startOops(at: date)
+    }
+
+    /// Why an Oops may not play now (nil: it may).
+    private func oopsBlocker(at date: Date) -> PetActivityLogReason? {
+        guard !isShutDown, isEnabled, surface != nil, !content.isOccluded else { return .hidden }
+        if motion.reduceMotion() { return .reduceMotion }
+        if pets.isBusy { return .busy }
+        if statusState == .waiting || statusState == .failed { return .statusRow }
+        if manualAction != nil { return .actionPlaying }
+        if drag?.moved == true { return .pointer }
+        return supportsAction(.failed) ? nil : .unsupported
+    }
+
+    private func startOops(at date: Date) {
+        statusState = activity.presentation(date).state
+        if let reason = oopsBlocker(at: date) {
+            audit(.oopsNotStarted(reason))
+            return
+        }
+        interactionCue = PetVisualAcknowledgment(
+            row: .failed, startedAt: date, duration: FloatingPetClickCounter.oopsDuration
+        )
+        audit(.oopsStarted)
+        // Outranks event cues and model poses; ambient and wandering wait.
+        dropModelCue(reason: .interactionPlaying)
+        refreshActivity()
+        updateRoaming()
+    }
+
+    /// Ends a finished Oops (silently) or one that may no longer play.
+    fileprivate func checkInteractionCue(now date: Date, allowed: Bool) {
+        guard let cue = interactionCue else { return }
+        if cue.state(at: date) == nil, date >= cue.startedAt {
+            interactionCue = nil
+            return
+        }
+        if !allowed {
+            stopInteractionCue(reason: .petChanged)
+        } else if let reason = oopsBlocker(at: date) {
+            stopInteractionCue(reason: reason)
+        }
+    }
+
+    /// Cuts the Oops for good (never resumed).
+    fileprivate func stopInteractionCue(reason: PetActivityLogReason) {
+        guard let cue = interactionCue else { return }
+        interactionCue = nil
+        if cue.state(at: now()) != nil { audit(.oopsStopped(reason)) }
+    }
+
+    // MARK: Local-model poses (PetModelAnimationSink)
+
+    /// Plays a validated, fresh model animation after any event cue that is
+    /// showing, or drops it (logged on the desktop surface). Never over an
+    /// Actions preview, an Oops, hover/drag, a health row, Reduce Motion,
+    /// occlusion or a busy import; never when it would start later than the
+    /// request's freshness.
+    @discardableResult
+    func playModelAnimation(_ request: PetModelAnimationRequest) -> Bool {
+        let animation = request.animation
+        guard let row = animation.row else { return false }
+        let date = now()
+        guard !isShutDown, isEnabled, surface != nil else {
+            if activityLog != nil { audit(.modelAnimationSkipped(animation, .hidden), tokens: request.liveTokens) }
+            return false
+        }
+        statusState = activity.presentation(date).state
+        if let reason = modelCueBlocker(row: row) {
+            audit(.modelAnimationSkipped(animation, reason), tokens: request.liveTokens)
+            return false
+        }
+        var start = date
+        if let event = rhythm.acknowledgment, event.state(at: date) != nil {
+            start = event.startedAt.addingTimeInterval(event.duration)
+        }
+        let age = start.timeIntervalSince(request.detectedAt)
+        guard age >= 0, age <= request.freshness else {
+            audit(.modelAnimationSkipped(animation, .reactionPlaying), tokens: request.liveTokens)
+            return false
+        }
+        dropModelCue(reason: .replaced)
+        let held = start > date
+        modelCue = ModelCue(
+            animation: animation,
+            cue: PetVisualAcknowledgment(row: row, startedAt: start, duration: PetVisualRhythm.eventDuration),
+            liveTokens: request.liveTokens, announced: !held
+        )
+        audit(held ? .modelAnimationHeld(animation) : .modelAnimationStarted(animation), tokens: request.liveTokens)
+        // Ambient (running or paused) yields to the pose; wandering waits.
+        rhythm.resetAmbient(at: date, reason: .reactionPlaying)
+        recordRhythmReports()
+        refreshActivity()
+        updateRoaming()
+        return modelCue != nil
+    }
+
+    func cancelModelAnimation(reason: PetActivityLogReason) {
+        guard modelCue != nil else { return }
+        dropModelCue(reason: reason)
+        guard surface != nil else { return }
+        refreshActivity()
+        updateRoaming()
+    }
+
+    private func modelCueBlocker(row: PetAnimationState) -> PetActivityLogReason? {
+        guard !isShutDown, isEnabled, surface != nil, !content.isOccluded else { return .hidden }
+        if motion.reduceMotion() { return .reduceMotion }
+        if pets.isBusy { return .busy }
+        if drag != nil || capturesPointer { return .pointer }
+        if statusState == .waiting || statusState == .failed { return .statusRow }
+        if manualAction != nil { return .actionPlaying }
+        if interactionCue != nil { return .interactionPlaying }
+        return supportsAction(row) ? nil : .unsupported
+    }
+
+    /// Ends a finished pose (silently), logs a held one when it starts, and
+    /// drops one that may no longer play.
+    fileprivate func checkModelCue(now date: Date, allowed: Bool) {
+        guard var model = modelCue else { return }
+        if date >= model.cue.startedAt.addingTimeInterval(model.cue.duration) {
+            modelCue = nil
+            return
+        }
+        if !allowed {
+            dropModelCue(reason: .petChanged)
+            return
+        }
+        if let reason = modelCueBlocker(row: model.cue.row) {
+            dropModelCue(reason: reason)
+            return
+        }
+        if !model.announced, date >= model.cue.startedAt {
+            model.announced = true
+            modelCue = model
+            audit(.modelAnimationStarted(model.animation), tokens: model.liveTokens)
+        }
+    }
+
+    /// A fresh event cue that overlaps the pose (any but the one it was held
+    /// behind, which ends exactly at its start) takes precedence.
+    fileprivate func yieldModelCueToEvent(now date: Date) {
+        guard let model = modelCue, let event = rhythm.acknowledgment, event.state(at: date) != nil,
+              event.startedAt.addingTimeInterval(event.duration) > model.cue.startedAt else { return }
+        dropModelCue(reason: .reactionPlaying)
+    }
+
+    /// Drops the pose (held or playing) for good; logged only if it had not
+    /// run its course.
+    fileprivate func dropModelCue(reason: PetActivityLogReason) {
+        guard let model = modelCue else { return }
+        modelCue = nil
+        let date = now()
+        guard date < model.cue.startedAt.addingTimeInterval(model.cue.duration) else { return }
+        audit(.modelAnimationSkipped(model.animation, reason), tokens: model.liveTokens)
+    }
+
+    // MARK: Spontaneous gesture
+
+    /// The spontaneous gesture due now (nil: none). The gaps start when the
+    /// pet is first refreshed while shown (at their lower bounds, without a
+    /// random draw) and restart after each gesture (`noteGestureStarted`).
+    /// When both are due, the one due longest goes first (the hop on a tie),
+    /// so neither starves the other.
+    fileprivate func dueGesture(at date: Date, allowsJump: Bool) -> PetAnimationState? {
+        let roaming = motion.roaming
+        if gestureNotBefore == nil { gestureNotBefore = date.addingTimeInterval(roaming.gestureGap.lowerBound) }
+        if waveNotBefore == nil { waveNotBefore = date.addingTimeInterval(roaming.waveGap.lowerBound) }
+        guard interactionCue == nil, modelCue == nil, manualAction == nil else { return nil }
+        let jumpAt = allowsJump && supportsAction(.jumping) ? gestureNotBefore.flatMap { date >= $0 ? $0 : nil } : nil
+        let waveAt = supportsAction(.waving) ? waveNotBefore.flatMap { date >= $0 ? $0 : nil } : nil
+        switch (jumpAt, waveAt) {
+        case let (jump?, wave?): return jump <= wave ? .jumping : .waving
+        case (_?, nil): return .jumping
+        case (nil, _?): return .waving
+        case (nil, nil): return nil
+        }
+    }
+
+    /// A gesture started: its own gap is sampled again and the other one is
+    /// kept at least `gestureSpacing` away. Nothing is caught up.
+    fileprivate func noteGestureStarted(_ gesture: PetAnimationState, at date: Date) {
+        let roaming = motion.roaming
+        func sample(_ gap: ClosedRange<Double>) -> Date {
+            let value = motion.random(gap)
+            let seconds = value.isFinite ? min(max(value, gap.lowerBound), gap.upperBound) : gap.upperBound
+            return date.addingTimeInterval(seconds)
+        }
+        let spaced = date.addingTimeInterval(max(roaming.gestureSpacing, 0))
+        if gesture == .jumping {
+            gestureNotBefore = sample(roaming.gestureGap)
+            waveNotBefore = max(waveNotBefore ?? spaced, spaced)
+        } else {
+            waveNotBefore = sample(roaming.waveGap)
+            gestureNotBefore = max(gestureNotBefore ?? spaced, spaced)
+        }
+    }
+
+    /// After a finished walk: one short spontaneous gesture when one is due
+    /// and the rhythm's ambient rules allow it (resting life on, nothing
+    /// shown or pending). Meaningless: never a completion, never a request
+    /// for attention; nothing is caught up or replayed.
+    fileprivate func maybeStartGesture(at date: Date) {
+        guard dueGesture(at: date, allowsJump: true) != nil else { return }
+        // The pet has arrived: stand, then let the rhythm's ambient check see
+        // it at rest (a check during the walk cleared ambient eligibility).
+        // That check may itself start a due wave (then nothing more here).
+        roam.stand()
+        refreshActivity()
+        let start = now()
+        guard roamTick != nil, mayRoam, let gesture = dueGesture(at: start, allowsJump: true),
+              rhythm.startAmbientLife(now: start, gesture: gesture, random: { self.motion.random($0) }) else { return }
+        noteGestureStarted(gesture, at: start)
+        recordRhythmReports()
+        publishCue()
+        scheduleCueCheck(now: start)
     }
 }

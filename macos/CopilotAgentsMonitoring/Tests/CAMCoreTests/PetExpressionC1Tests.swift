@@ -144,10 +144,16 @@ final class PetExpressionC1Tests: XCTestCase {
                 let lines = prompt.components(separatedBy: "\n")
                 XCTAssertEqual(lines.first { $0.hasPrefix("Event: ") }, "Event: \(event.rawValue)")
                 XCTAssertEqual(lines.first { $0.hasPrefix("Status: ") }, "Status: \(status.rawValue)")
-                XCTAssertEqual(lines.first { $0.hasPrefix("Allowed: ") },
-                               "Allowed: \(event.allowedExpressions.map(\.rawValue).joined(separator: ", "))")
-                let history = try XCTUnwrap(lines.first { $0.hasPrefix("Recent order") })
-                XCTAssertEqual(history.components(separatedBy: " > ").count, PetExpressionTimeline.capacity)
+                XCTAssertEqual(lines.first { $0.hasPrefix("Expressions: ") },
+                               "Expressions: \(event.allowedExpressions.map { "\($0.rawValue)=\($0.meaning)" }.joined(separator: "; "))")
+                let query = PetExpressionQuery(event: event)
+                XCTAssertEqual(lines.first { $0.hasPrefix("Animations: ") },
+                               "Animations: \(query.allowedAnimations.map { "\($0.rawValue)=\($0.meaning)" }.joined(separator: "; "))")
+                let history = try XCTUnwrap(lines.first { $0.hasPrefix("Recent (") })
+                // The longer shared prompt may shorten the order to fit 1 KiB.
+                XCTAssertTrue([1, 4, PetExpressionTimeline.capacity].contains(
+                    history.components(separatedBy: " > ").count
+                ))
                 XCTAssertFalse(prompt.contains(syntheticTimestamp))
                 XCTAssertFalse(prompt.contains("SYNTHETIC_CONTENT"))
                 XCTAssertFalse(prompt.contains("agentId"))
@@ -181,6 +187,134 @@ final class PetExpressionC1Tests: XCTestCase {
         }
     }
 
+    func testAnonymousRolesAndClosedAnimationListsMatchExactStructuredTypesOnly() throws {
+        let cases: [(Any?, PetAgentRole)] = [
+            ("reviewer", .review), ("test-reviewer", .review),
+            ("tester", .planTest), ("planner", .planTest),
+            ("Reviewer", .other), (" tester", .other), ("test-reviewer-extra", .other),
+            ("code-review", .other), ("senior-coder", .other), (nil, .other),
+            (NSNull(), .other), (123, .other), (["name": "reviewer"], .other)
+        ]
+        XCTAssertEqual(Set(PetAgentRole.exactNames.keys), ["reviewer", "test-reviewer", "tester", "planner"])
+        for (raw, expected) in cases { XCTAssertEqual(PetAgentRole.classify(agentName: raw), expected) }
+        let allowed: [(PetExpressionQuery, [PetModelAnimation])] = [
+            (.init(event: .sessionOpened, agentRole: .review), [.none]),
+            (.init(event: .workStarted), [.none, .work]),
+            (.init(event: .workAdded), [.none, .work]),
+            (.init(event: .subagentCompleted), [.none, .jump]),
+            (.init(event: .subagentActive, agentRole: .review), [.none, .review, .work]),
+            (.init(event: .subagentActive, agentRole: .planTest), [.none, .wait, .work]),
+            (.init(event: .subagentActive), [.none, .work])
+        ]
+        for (query, animations) in allowed {
+            XCTAssertEqual(query.allowedAnimations, animations)
+            let prompt = try XCTUnwrap(PetExpressionPrompt.make(
+                query: query, status: .working,
+                sequence: [.workStarted, .subagentActive], recent: [(.subagentActive, "1")]
+            ))
+            XCTAssertLessThanOrEqual(prompt.utf8.count, 1_024)
+            XCTAssertTrue(prompt.contains("wait is a posture only"))
+            XCTAssertTrue(prompt.contains(#"{"expression":"<expression>","animation":"<animation>"}"#))
+            for forbidden in ["reviewer", "test-reviewer", "tester", "planner", "agentId", "toolCallId", "agentDescription"] {
+                XCTAssertFalse(prompt.contains(forbidden), forbidden)
+            }
+            for expression in PetExpression.allCases {
+                for animation in PetModelAnimation.allCases {
+                    let text = #"{"expression":"\#(expression.rawValue)","animation":"\#(animation.rawValue)"}"#
+                    let expected = query.allowedExpressions.contains(expression) && animations.contains(animation)
+                        ? PetExpressionChoice(expression: expression, animation: animation) : nil
+                    XCTAssertEqual(PetExpressionResponse.choice(fromModelText: text, query: query), expected)
+                    XCTAssertEqual(PetExpressionResponse.choice(from: try reply(text), query: query), expected)
+                }
+                let legacy = #"{"expression":"\#(expression.rawValue)"}"#
+                XCTAssertEqual(PetExpressionResponse.choice(fromModelText: legacy, query: query),
+                               query.allowedExpressions.contains(expression) ? .init(expression: expression) : nil)
+            }
+        }
+        XCTAssertEqual(PetModelAnimation.allCases.map(\.row), [nil, .running, .review, .waiting, .jumping])
+    }
+
+    func testNewAndLegacyJSONRejectMalformedFieldsDuplicatesAndNonAllowedAnimations() throws {
+        let query = PetExpressionQuery(event: .subagentActive, agentRole: .review)
+        let invalid = [
+            #"{"expression":"focus","animation":"wait"}"#,
+            #"{"expression":"focus","animation":"wave"}"#,
+            #"{"expression":"focus","animation":"oops"}"#,
+            #"{"expression":"focus","animation":null}"#,
+            #"{"expression":true,"animation":"review"}"#,
+            #"{"expression":"focus","animation":"review","reason":"SYNTHETIC_PRIVATE"}"#,
+            #"{"animation":"review"}"#,
+            #"{"expression":"focus","animation":"REVIEW"}"#,
+            #"{"expression":"nod","expression":"focus"}"#,
+            #"{"expression":"focus","animation":"work","animation":"review"}"#,
+            #"{"expression":"focus"} {"expression":"nod"}"#,
+            "```json\n{\"expression\":\"focus\",\"animation\":\"review\"}\n```",
+            String(repeating: " ", count: 257) + #"{"expression":"focus"}"#
+        ]
+        for text in invalid {
+            XCTAssertNil(PetExpressionResponse.choice(fromModelText: text, query: query), text)
+            XCTAssertNil(PetExpressionResponse.choice(from: try reply(text), query: query), text)
+        }
+        XCTAssertNil(PetExpressionResponse.expression(
+            fromModelText: #"{"expression":"nod","expression":"focus"}"#, event: .workStarted
+        ), "Strict legacy JSON must not silently collapse duplicate keys")
+        let invalidDone: [Any] = [false, 1, "true", NSNull()]
+        for done in invalidDone {
+            XCTAssertNil(PetExpressionResponse.choice(
+                from: try reply(#"{"expression":"focus","animation":"review"}"#, done: done), query: query
+            ))
+        }
+    }
+
+    func testKnownRolePriorityIsStableAndCompletionStillWins() {
+        let work = PetLiveEvent(kind: .workStarted, at: now, token: 1)
+        let review = PetLiveEvent(kind: .subagentActive, at: now, token: 2, agentRole: .review)
+        let plan = PetLiveEvent(kind: .subagentActive, at: now, token: 3, agentRole: .planTest)
+        let completed = PetLiveEvent(kind: .subagentCompleted, at: now, token: 4)
+        XCTAssertEqual(PetTransitionDetector.mostSignificantEvent([work, review, plan]), review)
+        XCTAssertEqual(PetTransitionDetector.mostSignificantEvent([plan, review, work]), plan)
+        XCTAssertEqual(PetTransitionDetector.mostSignificantEvent([work, review, completed, plan]), completed)
+    }
+
+    func testDuplicateKeysRejectNestedAndEscapedSpellingsWithoutRejectingValidScopesOrValues() throws {
+        let query = PetExpressionQuery(event: .subagentActive, agentRole: .review)
+        let modelDuplicates = [
+            #"{"expression":"nod","\u0065xpression":"focus"}"#,
+            #"{"expression":"focus","animation":"work","\u0061nimation":"review"}"#,
+            #"{"expression":"focus","extra":[{"k":0,"\u006B":1}]}"#
+        ]
+        for text in modelDuplicates {
+            XCTAssertTrue(StrictJSON.hasDuplicateKeys(Data(text.utf8)), text)
+            XCTAssertNil(PetExpressionResponse.expression(fromModelText: text, event: .subagentActive), text)
+            XCTAssertNil(PetExpressionResponse.choice(fromModelText: text, query: query), text)
+            XCTAssertNil(PetExpressionResponse.expression(from: try reply(text), event: .subagentActive), text)
+            XCTAssertNil(PetExpressionResponse.choice(from: try reply(text), query: query), text)
+        }
+        let envelopeDuplicates = [
+            #"{"done":true,"\u0064one":true,"response":"{\"expression\":\"focus\"}"}"#,
+            #"{"done":true,"response":"{\"expression\":\"focus\"}","\u0072esponse":"{\"expression\":\"nod\"}"}"#,
+            #"{"done":true,"response":"{\"expression\":\"focus\"}","extra":{"nested":[{"k":0,"\u006b":1}]}}"#,
+            #"{"done":true,"response":"{\"expression\":\"focus\"}","extra":{"😀":0,"\uD83D\uDE00":1}}"#,
+            #"{"done":true,"response":"{\"expression\":\"focus\"}","extra":{"a/b":0,"a\/b":1}}"#
+        ]
+        for text in envelopeDuplicates {
+            let body = Data(text.utf8)
+            XCTAssertTrue(StrictJSON.hasDuplicateKeys(body), text)
+            XCTAssertNil(PetExpressionResponse.expression(from: body, event: .subagentActive), text)
+            XCTAssertNil(PetExpressionResponse.choice(from: body, query: query), text)
+        }
+        // Identical keys in independent objects are legal; JSON-like contents
+        // inside a string are not object keys at that level.
+        let validEnvelope = Data(#"{"done":true,"response":"{\"expression\":\"focus\",\"animation\":\"review\"}","extra":{"items":[{"k":0},{"k":1}],"literal":"{\"k\":0,\"k\":1}"}}"#.utf8)
+        XCTAssertFalse(StrictJSON.hasDuplicateKeys(validEnvelope))
+        XCTAssertEqual(PetExpressionResponse.choice(from: validEnvelope, query: query),
+                       .init(expression: .focus, animation: .review))
+        let escapedLegacy = #"{"\u0065xpression":"\u006eod"}"#
+        XCTAssertFalse(StrictJSON.hasDuplicateKeys(Data(escapedLegacy.utf8)))
+        XCTAssertEqual(PetExpressionResponse.expression(fromModelText: escapedLegacy, event: .subagentActive), .nod)
+        XCTAssertEqual(PetExpressionResponse.choice(from: try reply(escapedLegacy), query: query), .init(expression: .nod))
+    }
+
     func testLiveObserverUsesOnlyAllowlistedFreshShapesAndOverflowFailsClosed() {
         func object(_ type: String, agent: Any? = nil, age: TimeInterval = 0) -> [String: Any] {
             var result = event(type, ["text": "SYNTHETIC_IGNORED"], timestamp:
@@ -196,7 +330,7 @@ final class PetExpressionC1Tests: XCTestCase {
             object("tool.execution_start", agent: NSNull()), object("tool.execution_start", age: 91),
             object("tool.execution_start", age: -121), object("unverified.work")
         ].forEach { observer.observe($0, now: now) }
-        XCTAssertEqual(observer.signals, [.opening, .work(child: false), .work(child: true)])
+        XCTAssertEqual(observer.signals, [.opening, .work(child: false), .work(child: true, role: .other)])
         var log = PetLiveEventLog()
         log.apply(observer, sessionKey: "synthetic-session", now: now)
         XCTAssertEqual(log.events.map(\.kind), [.sessionOpened, .workStarted, .subagentActive])

@@ -96,6 +96,21 @@ final class PetLocalModelCenter: ObservableObject {
         !isShutDown && qwenPhase == .installed && qwenActivated && !qwenLoadFailed && runtime == .ready
     }
 
+    /// The choice requester (accent and optional animation) for `provider`,
+    /// or nil when it may not run now. Same gate as `requester(for:)`.
+    func choiceRequester(for provider: PetExpressionProvider) -> PetExpressionChoiceRequester? {
+        guard requester(for: provider) != nil else { return nil }
+        switch provider {
+        case .off, .legacyOllama:
+            return nil
+        case .appleIntelligence:
+            return { query, prompt in await AppleIntelligenceExpressionEngine.choice(for: query, prompt: prompt) }
+        case .integratedQwen:
+            let engine = self.engine
+            return { query, prompt in await engine.choice(for: query, prompt: prompt) }
+        }
+    }
+
     /// The requester for `provider`, or nil when it may not run now.
     func requester(for provider: PetExpressionProvider) -> PetExpressionRequester? {
         guard !isShutDown else { return nil }

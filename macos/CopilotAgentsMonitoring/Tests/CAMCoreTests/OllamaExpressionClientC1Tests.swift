@@ -64,6 +64,34 @@ final class OllamaExpressionClientC1Tests: XCTestCase {
         XCTAssertFalse(OllamaExpressionClient.isLocalEndpoint(nil))
     }
 
+    func testChoiceTransportUsesSameBoundedRolePromptAndAcceptsLegacyAndNewJSONOnly() async throws {
+        let query = PetExpressionQuery(event: .subagentActive, agentRole: .planTest)
+        let prompt = try XCTUnwrap(PetExpressionPrompt.make(
+            query: query, status: .working, sequence: [.subagentActive], recent: [(.subagentActive, "1")]
+        ))
+        for (text, expected) in [
+            (#"{"expression":"focus"}"#, PetExpressionChoice(expression: .focus)),
+            (#"{"expression":"none","animation":"wait"}"#, .init(expression: .none, animation: .wait))
+        ] {
+            let body = try JSONSerialization.data(withJSONObject: ["done": true, "response": text])
+            let recording = ExpressionTransportRecording()
+            let client = OllamaExpressionClient(transport: .init { request, bound in
+                recording.record(request, bound: bound)
+                return body
+            })
+            let result = await client.choice(for: query, prompt: prompt)
+            XCTAssertEqual(result, expected)
+            let (request, bound) = try XCTUnwrap(recording.requests.first)
+            XCTAssertEqual(bound, 4096)
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(request.httpBody)) as? [String: Any])
+            XCTAssertEqual(payload["prompt"] as? String, prompt)
+            XCTAssertTrue(prompt.contains("Agent type: plan_test"))
+            XCTAssertFalse(prompt.contains("tester"))
+            XCTAssertEqual(PetExpressionLocalPrompt.qwenChatML(prompt),
+                           "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n\(prompt)<|im_end|>\n<|im_start|>assistant\n")
+        }
+    }
+
     func testUTF8PromptBoundRejectsBeforeTransportAndAcceptsExactlyOneKiB() async throws {
         let recording = ExpressionTransportRecording()
         let body = try reply("nod")

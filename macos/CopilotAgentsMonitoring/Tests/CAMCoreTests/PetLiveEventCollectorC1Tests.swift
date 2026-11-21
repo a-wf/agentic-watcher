@@ -20,6 +20,145 @@ final class PetLiveEventCollectorC1Tests: XCTestCase {
 
     private func live(_ result: PassResult) -> [PetLiveEvent] { result.snapshot.petActivity.liveEvents }
 
+    func testLiveRoleJoinsWithinQuietGapAreDistinctPerSessionAndResetOnlyAfterExpiryOrClear() {
+        var log = PetLiveEventLog()
+        func start(_ name: String, session: String, at seconds: TimeInterval) {
+            let date = now.addingTimeInterval(seconds)
+            var object = record("subagent.started", at: seconds, child: "synthetic-child")
+            object["data"] = ["toolCallId": "synthetic-call", "agentName": name]
+            var observer = PetLiveActivityObserver()
+            observer.observe(object, now: date)
+            log.apply(observer, sessionKey: session, now: date)
+        }
+        start("coder", session: "a", at: 0)
+        start("reviewer", session: "a", at: 1)
+        XCTAssertEqual(log.events.map(\.kind), [.workStarted, .subagentActive, .subagentActive])
+        XCTAssertEqual(log.events.compactMap(\.agentRole), [.other, .review],
+                       "A reviewer joining recent unknown work is a new role signal")
+        let firstJoin = log.events
+        start("test-reviewer", session: "a", at: 2)
+        XCTAssertEqual(log.events, firstJoin, "Same role, even with a different exact name, is suppressed")
+        start("planner", session: "a", at: 3)
+        XCTAssertEqual(log.events.last?.agentRole, .planTest)
+        let knownJoins = log.events
+        start("senior-coder", session: "a", at: 4)
+        XCTAssertEqual(log.events, knownJoins, "Unknown roles add nothing during recent child activity")
+
+        start("reviewer", session: "b", at: 5)
+        XCTAssertEqual(Array(log.events.suffix(2)).map(\.kind), [.workAdded, .subagentActive])
+        XCTAssertEqual(log.events.last?.agentRole, .review, "Session a cannot suppress session b's role")
+        let independent = log.events
+        start("reviewer", session: "b", at: 6)
+        XCTAssertEqual(log.events, independent)
+
+        // A repeat updates that role's quiet-gap anchor. At exactly 60 s
+        // from the last repeat the role is still suppressed, despite other
+        // roles keeping the session active; it re-emits just beyond it.
+        start("planner", session: "a", at: 61)
+        let beforeBoundary = log.events.filter { $0.agentRole == .review && $0.at >= now.addingTimeInterval(61) }
+        start("reviewer", session: "a", at: 62)
+        XCTAssertEqual(log.events.filter { $0.agentRole == .review && $0.at >= now.addingTimeInterval(61) },
+                       beforeBoundary)
+        start("planner", session: "a", at: 122)
+        start("reviewer", session: "a", at: 122.001)
+        XCTAssertEqual(log.events.last?.agentRole, .review)
+        XCTAssertEqual(log.events.last?.at, now.addingTimeInterval(122.001))
+        let nextToken = (log.events.last?.token ?? 0) + 1
+        log.prune(now: now.addingTimeInterval(183))
+        XCTAssertTrue(log.events.isEmpty)
+        start("reviewer", session: "a", at: 183)
+        XCTAssertEqual(log.events.map(\.kind), [.workStarted, .subagentActive])
+        XCTAssertEqual(log.events.last?.agentRole, .review, "Prune also releases role/session suppression")
+        XCTAssertEqual(log.events.first?.token, nextToken)
+        let lastToken = log.events.last?.token ?? 0
+        log.removeAll()
+        start("planner", session: "a", at: 184)
+        XCTAssertEqual(log.events.map(\.kind), [.workStarted, .subagentActive])
+        XCTAssertEqual(log.events.last?.agentRole, .planTest)
+        XCTAssertEqual(log.events.first?.token, lastToken + 1, "Clear removes suppression, never reuses anonymous tokens")
+    }
+
+    func testLiveLinkedStructuredAgentTypesAreAnonymousAndNonStartsCannotInferThem() throws {
+        let cases: [(Any?, PetAgentRole)] = [
+            ("reviewer", .review), ("test-reviewer", .review),
+            ("tester", .planTest), ("planner", .planTest),
+            ("Reviewer", .other), ("code-review", .other), ("senior-coder", .other),
+            (nil, .other), (NSNull(), .other), (["agent_type": "reviewer"], .other)
+        ]
+        for (name, role) in cases {
+            let home = try SyntheticHome()
+            let source = try home.events("session-a", [record("session.start", at: -1)])
+            let collector = home.collector()
+            XCTAssertTrue(live(collector.runPass(now: now)).isEmpty)
+            var data: [String: Any] = [
+                "toolCallId": "SYNTHETIC_PRIVATE_CALL",
+                "agentDisplayName": "reviewer", "agentDescription": "tester",
+                "prompt": "SYNTHETIC_PRIVATE_PROMPT", "agent_type": "reviewer"
+            ]
+            if let name { data["agentName"] = name }
+            var start = event("subagent.started", data,
+                              timestamp: ISO8601DateFormatter().string(from: now.addingTimeInterval(1)))
+            start["agentId"] = "SYNTHETIC_PRIVATE_AGENT"
+            try home.append(source, jsonLines([start, start]))
+            let observed = live(collector.runPass(now: now.addingTimeInterval(1)))
+            XCTAssertEqual(observed.map(\.kind), [.workStarted, .subagentActive])
+            XCTAssertEqual(observed.filter { $0.kind == .subagentActive }.map(\.agentRole), [role])
+            var log = PetActivityLog()
+            log.observeLiveEvents(observed)
+            XCTAssertEqual(log.entries.last?.event, .observedSubagent(role))
+            let text = log.entries.map { "\($0.event.title) \($0.event.detail)" }.joined()
+            for forbidden in ["SYNTHETIC_PRIVATE", "reviewer", "test-reviewer", "tester", "planner"] {
+                XCTAssertFalse(text.contains(forbidden), text)
+            }
+            let repeatPass = collector.runPass(now: now.addingTimeInterval(2))
+            XCTAssertEqual(live(repeatPass), observed, "An unchanged log cannot replay a role")
+
+            // A tool event may carry the same instance/call/name, but is not
+            // a subagent.started type and must not promote unknown to review.
+            start["type"] = "tool.execution_start"
+            start["timestamp"] = ISO8601DateFormatter().string(from: now.addingTimeInterval(63))
+            try home.append(source, jsonLines([start]))
+            let tool = live(collector.runPass(now: now.addingTimeInterval(63)))
+            XCTAssertEqual(tool.last?.agentRole, .other)
+        }
+    }
+
+    func testIncompleteUnlinkedAndHistoricalAgentTypesFailClosed() throws {
+        let invalidLinks: [Any?] = [nil, NSNull(), 123, "", ["id": "synthetic"]]
+        for link in invalidLinks {
+            var data: [String: Any] = ["agentName": "reviewer", "agentDescription": "SYNTHETIC_PRIVATE"]
+            if let link { data["toolCallId"] = link }
+            var object = event("subagent.started", data)
+            object["agentId"] = "synthetic-child"
+            var observer = PetLiveActivityObserver()
+            observer.observe(object, now: now)
+            XCTAssertEqual(observer.signals, [.work(child: true, role: .other)])
+        }
+        for attribution in [NSNull(), 123, "", ["id": "synthetic"]] as [Any] {
+            var object = event("subagent.started", ["toolCallId": "synthetic-call", "agentName": "reviewer"])
+            object["agentId"] = attribution
+            var observer = PetLiveActivityObserver()
+            observer.observe(object, now: now)
+            XCTAssertTrue(observer.signals.isEmpty, "Malformed instance identity cannot be correlated")
+        }
+        var missingInstance = PetLiveActivityObserver()
+        missingInstance.observe(event("subagent.started", ["toolCallId": "synthetic-call", "agentName": "reviewer"]), now: now)
+        XCTAssertEqual(missingInstance.signals, [.work(child: false)], "No instance identity: never a classified helper")
+
+        let home = try SyntheticHome()
+        var historical = record("subagent.started", child: "synthetic-child")
+        historical["data"] = ["toolCallId": "synthetic-call", "agentName": "reviewer"]
+        let source = try home.events("session-a", [historical])
+        let collector = home.collector()
+        XCTAssertTrue(live(collector.runPass(now: now)).isEmpty)
+        // A later live tool event cannot turn a historical start's name
+        // into live review evidence, even for the same call and agent.
+        historical["type"] = "tool.execution_start"
+        historical["timestamp"] = ISO8601DateFormatter().string(from: now.addingTimeInterval(63))
+        try home.append(source, jsonLines([historical]))
+        XCTAssertEqual(live(collector.runPass(now: now.addingTimeInterval(63))).last?.agentRole, .other)
+    }
+
     func testFreshFirstReadIncludingANewLogNeverEmitsButCommittedAppendDoes() throws {
         let home = try SyntheticHome()
         let a = try home.events("session-a", [record("session.start")])
@@ -63,7 +202,7 @@ final class PetLiveEventCollectorC1Tests: XCTestCase {
         XCTAssertTrue(live(first).allSatisfy { $0.at == now.addingTimeInterval(1) })
         XCTAssertEqual(first.snapshot.petActivity.summary(now: now.addingTimeInterval(1)).count(.working), 1)
         XCTAssertEqual(Set(Mirror(reflecting: try XCTUnwrap(live(first).first)).children.compactMap(\.label)),
-                       ["kind", "at", "token"])
+                       ["kind", "at", "token", "agentRole"])
 
         try home.append(source, jsonLines([
             record("tool.execution_start", at: 2), record("tool.execution_start", at: 2, child: "working-child")

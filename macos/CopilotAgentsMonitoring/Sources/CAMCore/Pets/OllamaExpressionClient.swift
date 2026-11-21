@@ -57,7 +57,21 @@ public struct OllamaExpressionClient: Sendable {
 
     /// The validated expression for `event`, or nil (never throws). Runs off
     /// the caller's actor; cancelling the calling task cancels the request.
+    /// Legacy form (strict single-key answer).
     public func expression(for event: PetExpressionEvent, prompt: String) async -> PetExpression? {
+        guard let body = await body(prompt: prompt) else { return nil }
+        return PetExpressionResponse.expression(from: body, event: event)
+    }
+
+    /// The validated choice (accent and optional animation from the query's
+    /// closed lists; the earlier single-key answer is also accepted), or nil.
+    public func choice(for query: PetExpressionQuery, prompt: String) async -> PetExpressionChoice? {
+        guard let body = await body(prompt: prompt) else { return nil }
+        return PetExpressionResponse.choice(from: body, query: query)
+    }
+
+    /// One bounded exchange; nil on any failure or cancellation.
+    private func body(prompt: String) async -> Data? {
         guard let request = Self.request(prompt: prompt) else { return nil }
         let transport = self.transport
         let deadline = self.deadline
@@ -72,7 +86,7 @@ public struct OllamaExpressionClient: Sendable {
             return first
         }
         guard let body, !Task.isCancelled else { return nil }
-        return PetExpressionResponse.expression(from: body, event: event)
+        return body
     }
 
     /// The fixed request; nil if the prompt exceeds the bound.

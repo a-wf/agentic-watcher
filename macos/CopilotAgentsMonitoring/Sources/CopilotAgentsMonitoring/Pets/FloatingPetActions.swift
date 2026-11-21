@@ -88,6 +88,18 @@ struct FloatingPetManualAction: Equatable {
         return lower...upper
     }
 
+    /// Vertical shifts that keep `home` inside `visibleFrame` (a 2D
+    /// wandering offset kept while a preview plays); nil when unusable.
+    static func verticalShiftRange(home: CGRect, visibleFrame: CGRect) -> ClosedRange<CGFloat>? {
+        guard FloatingPetPlacement.isUsable(home), FloatingPetPlacement.fits(home.size, in: visibleFrame) else {
+            return nil
+        }
+        let lower = visibleFrame.minY - home.minY
+        let upper = visibleFrame.maxY - home.maxY
+        guard lower.isFinite, upper.isFinite, lower <= upper else { return nil }
+        return lower...upper
+    }
+
     /// One movement step at `now` from `shift` within `range`. Moves only in
     /// the requested direction, by at most `speed * maximumStep`, never past
     /// `endsAt`; at an edge it stays put (no reversal, no jump). In-place rows
@@ -105,6 +117,66 @@ struct FloatingPetManualAction: Equatable {
         case .right:
             return max(shift, min(shift + stride, range.upperBound))
         }
+    }
+}
+
+/// Rapid clicks on the desktop pet (pure rules; the coordinator feeds it
+/// only real clicks: a press on the sprite's opaque pixels released by the
+/// panel's own mouse-up within `maximumPress`, without moving the drag
+/// threshold). `requiredClicks` within `window` reach an Oops; then every
+/// click during `cooldown` is ignored and starts nothing (no backlog). The
+/// sequence resets on a drag, a hold, the pointer leaving the sprite,
+/// hiding, a clock moving backwards and after each Oops.
+struct FloatingPetClickCounter: Equatable {
+    static let requiredClicks = 4
+    /// All `requiredClicks` releases fall within this many seconds.
+    static let window: TimeInterval = 2
+    /// No new Oops (and no counting) this long after the last one was reached.
+    static let cooldown: TimeInterval = 10
+    /// A longer press is a hold, not a click.
+    static let maximumPress: TimeInterval = 0.5
+    /// The Oops plays two cycles of the Failed row (2.44 s).
+    static let oopsDuration: TimeInterval = Double(PetAnimationState.failed.loopMilliseconds) / 1_000 * 2
+
+    enum Outcome: Equatable {
+        /// Not a click (held too long, or the clock moved backwards): reset.
+        case ignored
+        /// Counted; `count` clicks in the current window.
+        case counted(Int)
+        /// Within the cooldown: not counted.
+        case coolingDown
+        /// `requiredClicks` reached: play an Oops (the cooldown starts now).
+        case reached
+    }
+
+    private(set) var clicks: [Date] = []
+    private(set) var lastReachedAt: Date?
+
+    mutating func click(at date: Date, pressedAt: Date) -> Outcome {
+        let press = date.timeIntervalSince(pressedAt)
+        guard press.isFinite, press >= 0, press <= Self.maximumPress,
+              clicks.last.map({ date >= $0 }) ?? true else {
+            resetSequence()
+            return .ignored
+        }
+        if let last = lastReachedAt {
+            let since = date.timeIntervalSince(last)
+            if since >= 0, since < Self.cooldown {
+                resetSequence()
+                return .coolingDown
+            }
+        }
+        clicks.removeAll { date.timeIntervalSince($0) > Self.window }
+        clicks.append(date)
+        guard clicks.count >= Self.requiredClicks else { return .counted(clicks.count) }
+        resetSequence()
+        lastReachedAt = date
+        return .reached
+    }
+
+    /// Forgets the current sequence (the cooldown is kept).
+    mutating func resetSequence() {
+        clicks.removeAll()
     }
 }
 
@@ -190,7 +262,7 @@ struct PetActionsSection: View {
                 .font(.system(size: 10.5))
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("Plays a move on the desktop pet for 3 seconds. Run left and Run right walk it along the current screen (not saved); the others play in place. Only a preview: status, activity reactions and local-model touches are unchanged.")
+            Text("Plays a move on the desktop pet for 3 seconds. Run left and Run right walk it along the current screen (not saved); the others play in place, with the small drawing that move uses, if any (Wave shows greeting strokes: it is only a friendly gesture, never an alert). Only a preview: status, activity reactions and local-model touches are unchanged.")
                 .font(.system(size: 10.5))
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -211,12 +283,18 @@ struct PetActionsSection: View {
         .controlSize(.small)
         .font(.system(size: 11))
         .disabled(!enabled)
-        .help(enabled ? "Play \(row.actionTitle) on the desktop pet for 3 seconds." : status(availability))
+        .help(enabled ? helpText(row) : status(availability))
         .accessibilityLabel(row.actionAccessibilityLabel)
         .accessibilityValue(playing ? "Playing" : "")
         .accessibilityHint(enabled
             ? "Plays this move on the desktop pet for 3 seconds. A preview only; it does not change status."
             : status(availability))
+    }
+
+    private func helpText(_ row: PetAnimationState) -> String {
+        let base = "Play \(row.actionTitle) on the desktop pet for 3 seconds."
+        guard let mark = PetCueMark.forPreview(row) else { return base }
+        return base + " Shows \(mark.accessibilityDescription)."
     }
 
     private func status(_ availability: FloatingPetActionAvailability) -> String {
