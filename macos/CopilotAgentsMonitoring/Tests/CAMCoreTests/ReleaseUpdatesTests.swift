@@ -150,6 +150,99 @@ final class ReleaseUpdatesTests: XCTestCase {
         }
     }
 
+    func testZeroTwoPreparedIdentityAndReleaseSelectionUpgradeZeroOneWithoutNetwork() throws {
+        for (label, core) in [
+            ("0.1.0-beta.1", "0.1.0"), ("0.1.0", "0.1.0"),
+            ("0.2.0-beta.1", "0.2.0"), ("0.2.0", "0.2.0")
+        ] {
+            let installed = InstalledRelease(releaseLabel: label, shortVersion: core, build: "1")
+            XCTAssertEqual(installed.version?.label, label)
+            XCTAssertEqual(installed.bundleDescription, "Bundle \(core) (build 1)")
+        }
+        let old = InstalledRelease(releaseLabel: "0.1.0", shortVersion: "0.1.0", build: "1")
+        let beta = try ReleaseUpdates.select(from: json([
+            release("0.1.0"), release("0.2.0-beta.1"),
+            release("0.2.0", assets: [asset("0.1.0")])
+        ]))
+        XCTAssertEqual(beta.version.label, "0.2.0-beta.1", "A mismatched old ZIP cannot make the stable release eligible")
+        XCTAssertTrue(beta.isPrerelease)
+        XCTAssertTrue(beta.comparison(to: old.version) == .newerAvailable)
+        XCTAssertEqual(beta.pageURL.absoluteString,
+                       "https://github.com/a-wf/agentic-watcher/releases/tag/v0.2.0-beta.1")
+        let stable = try ReleaseUpdates.select(from: json([
+            release("0.2.0-beta.1"), release("0.1.0"), release("0.2.0")
+        ]))
+        XCTAssertEqual(stable.version.label, "0.2.0")
+        XCTAssertFalse(stable.isPrerelease)
+        XCTAssertTrue(stable.comparison(to: beta.version) == .newerAvailable)
+        XCTAssertTrue(stable.comparison(to: ReleaseVersion("0.2.0")) == .current)
+        XCTAssertNil(InstalledRelease(releaseLabel: nil, shortVersion: "0.2.0", build: "1").version,
+                     "The numeric bundle version is still not an exact release identity")
+    }
+
+    func testReleasePreparationParsersSupportBothCoresKeepDefaultsAndRejectUnsafeLabels() throws {
+        let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let home = try SyntheticHome(createRoots: false)
+        // Run only the actual argument-validation preambles in a disposable
+        // layout. Fail closed if their boundaries change: never build, bundle,
+        // install, fetch a runtime, or inspect an existing app/release output.
+        let scripts = [
+            ("install-app.sh", "\ncd \"$package_dir\"\n"),
+            ("package-release.sh", "\n[[ \"$(uname -s)\"")
+        ]
+        for (name, boundary) in scripts {
+            let source = try String(contentsOf: package.appendingPathComponent("scripts/\(name)"), encoding: .utf8)
+            let end = try XCTUnwrap(source.range(of: boundary), "Missing safe preamble boundary for \(name)")
+            let diagnostic = name == "install-app.sh"
+                ? "\nprintf '%s|%s\\n' \"$release_version\" \"$short_version\"\n"
+                : "\nprintf '%s|%s\\n' \"$version\" \"$short_version\"\n"
+            let script = try home.write("scripts/\(name)", String(source[..<end.lowerBound]) + diagnostic)
+            func run(_ arguments: [String]) throws -> (Int32, String) {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/bin/bash")
+                process.arguments = [script.path] + arguments
+                process.currentDirectoryURL = home.url
+                process.environment = ["PATH": "/usr/bin:/bin", "HOME": home.url.path, "LC_ALL": "C"]
+                let output = Pipe()
+                process.standardOutput = output
+                process.standardError = output
+                try process.run()
+                let data = output.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+            }
+            func arguments(_ label: String) -> [String] {
+                name == "install-app.sh" ? ["--no-install", "--release-version", label] : [label]
+            }
+            let defaults = try run([])
+            XCTAssertEqual(defaults.0, 0, defaults.1)
+            XCTAssertEqual(defaults.1, name == "install-app.sh" ? "|0.1.0\n" : "0.1.0-beta.1|0.1.0\n")
+            for label in [
+                "0.1.0", "0.1.0-beta.1", "0.2.0", "0.2.0-beta.1",
+                "0.2.0-0", "0.2.0-beta.01a", "0.2.0-" + String(repeating: "a", count: 122)
+            ] {
+                let result = try run(arguments(label))
+                let core = String(label.prefix(5))
+                XCTAssertEqual(result.0, 0, "\(name): \(label): \(result.1)")
+                XCTAssertEqual(result.1, "\(label)|\(core)\n", name)
+                XCTAssertNotNil(ReleaseVersion(label), "The script's accepted identity must be accepted by Swift")
+            }
+            for label in [
+                "0.3.0", "0.2.1", "v0.2.0", "0.2.0+build.1", "0.2.0-beta.01",
+                "0.1.0-beta.01", "0.2.0-β", "0.2.0-beta..1", "0.2.0\n",
+                "0.2.0-" + String(repeating: "a", count: 123)
+            ] {
+                let result = try run(arguments(label))
+                XCTAssertEqual(result.0, 1, "\(name) must reject \(label): \(result.1)")
+                XCTAssertTrue(result.1.contains("Error:"), result.1)
+            }
+            let malformed = try run(name == "install-app.sh" ? ["--release-version"] : ["0.2.0", "extra"])
+            XCTAssertEqual(malformed.0, 1, malformed.1)
+            XCTAssertTrue(malformed.1.contains("Error:") || malformed.1.contains("Usage:"), malformed.1)
+        }
+    }
+
     func testComparisonDistinguishesNewerCurrentRunningNewerAndUnknown() throws {
         let beta = try ReleaseUpdates.select(from: json([release("0.1.0-beta.10")]))
         XCTAssertTrue(beta.comparison(to: nil) == .installedUnknown)

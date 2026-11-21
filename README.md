@@ -50,6 +50,8 @@ To prepare the beta ZIP locally without installing or publishing:
 ./scripts/package-release.sh
 ```
 
+The no-argument default remains `0.1.0-beta.1`. For the authorized stable `0.2.0` release, pass `./scripts/package-release.sh 0.2.0`; it creates `macos/CopilotAgentsMonitoring/build/releases/v0.2.0/Agentic-Watcher-v0.2.0-macos-arm64.zip` and `SHA256SUMS`, with numeric bundle version `0.2.0`, build `1`, and exact release identity `0.2.0`. Only `0.1.0` and `0.2.0` cores with optional validated SemVer prereleases are supported; build metadata is rejected. Stable packaging uses the same pinned runtime and ad-hoc signing checks, not Developer ID signing or notarization, and does not imply publication.
+
 Output goes under the ignored `macos/CopilotAgentsMonitoring/build/releases/` directory. Packaging checks the bundle, arm64 executable, macOS 13 deployment minimum, license notices, and signature. It is not a GUI or privacy-publication approval, nor a promise of byte-identical builds across toolchains.
 
 ## Privacy and local data

@@ -34,6 +34,14 @@ import Foundation
 /// startup/stale/paused health, an interval change, a check gap, or an
 /// event cue cut by existing eligibility (paused ingestion, backfill,
 /// completion reactions turned off for a jump) clears ambient as well.
+///
+/// Activity log (opt-in, `reportsTransitions`): every actual decision above
+/// (an event not used and why, the chosen event, a held, started, skipped or
+/// cut event cue, an ambient start, pause or clearing) is appended to
+/// `reports` at the moment it is taken, for the caller to move into the
+/// `PetActivityLog` right after the call (`takeReports`). Reporting never
+/// changes a decision, adds a check or samples randomness; natural ends
+/// (a cue or life running out) and unchanged checks report nothing.
 public struct PetVisualRhythm: Sendable {
     public static let cooldown: TimeInterval = 15
     /// The event cooldown is never shorter than this (the Frequent level).
@@ -68,8 +76,37 @@ public struct PetVisualRhythm: Sendable {
     private var ambientAnchor: Date?
     private var ambientCheckedAt: Date?
     private var ambientInterval: TimeInterval?
+    /// Live tokens behind the current event cue (activity log links only).
+    private var acknowledgmentTokens: [UInt64] = []
 
-    public init() {}
+    /// Whether actual decisions are appended to `reports` (off by default).
+    public let reportsTransitions: Bool
+    /// Decisions since the last `takeReports` (at most `maxReports`, newest kept).
+    public private(set) var reports: [PetVisualRhythmReport] = []
+    public static let maxReports = 64
+
+    public init(reportsTransitions: Bool = false) {
+        self.reportsTransitions = reportsTransitions
+    }
+
+    /// Returns and clears the pending reports.
+    public mutating func takeReports() -> [PetVisualRhythmReport] {
+        let taken = reports
+        reports = []
+        return taken
+    }
+
+    private mutating func report(_ event: PetActivityLogEvent, at date: Date, tokens: [UInt64] = []) {
+        guard reportsTransitions else { return }
+        reports.append(PetVisualRhythmReport(event: event, at: date, liveTokens: tokens))
+        if reports.count > Self.maxReports { reports.removeFirst(reports.count - Self.maxReports) }
+    }
+
+    /// An ambient life still running, or paused behind an event cue, at `date`.
+    private static func isLive(_ cue: PetVisualAcknowledgment?, at date: Date) -> Bool {
+        guard let cue else { return false }
+        return date.timeIntervalSince(cue.startedAt) < cue.duration
+    }
 
     /// The cue to render first: an event cue always wins over ambient.
     public var displayedCue: PetVisualAcknowledgment? { acknowledgment ?? ambient }
@@ -118,7 +155,18 @@ public struct PetVisualRhythm: Sendable {
 
     /// Cuts the event cue and drops any pending event (never replayed). An
     /// ambient cue paused behind a cut event is dropped too (no resume).
-    public mutating func suspend() {
+    /// `now` and `reason` only describe the cut for the activity log (without
+    /// `now` nothing is reported, as nothing could be proven active).
+    public mutating func suspend(at now: Date? = nil, reason: PetActivityLogReason = .unknown) {
+        if let now, reportsTransitions {
+            if let acknowledgment, acknowledgment.state(at: now) != nil {
+                report(.reactionStopped(reason), at: now, tokens: acknowledgmentTokens)
+            }
+            if acknowledgment != nil, Self.isLive(ambient, at: now) {
+                report(.restingStopped(reason), at: now)
+            }
+            if let pending { report(.reactionSkipped(reason), at: now, tokens: pending.liveTokens) }
+        }
         if acknowledgment != nil { ambient = nil }
         acknowledgment = nil
         pending = nil
@@ -126,7 +174,9 @@ public struct PetVisualRhythm: Sendable {
 
     /// Clears any ambient cue (running or paused) and forgets the wait: the
     /// next ambient can come only a full interval after eligibility returns.
-    public mutating func resetAmbient() {
+    /// `now` and `reason` only describe the clearing for the activity log.
+    public mutating func resetAmbient(at now: Date? = nil, reason: PetActivityLogReason = .unknown) {
+        if let now, Self.isLive(ambient, at: now) { report(.restingStopped(reason), at: now) }
         ambient = nil
         ambientAnchor = nil
         ambientCheckedAt = nil
@@ -143,27 +193,41 @@ public struct PetVisualRhythm: Sendable {
         completionReactions: Bool, canAnimate: Bool, now: Date,
         reactionCooldown: TimeInterval = Self.cooldown
     ) {
-        let events = snapshot.map {
-            detector.observe($0, completionReactions: completionReactions)
-        } ?? []
+        let batch = snapshot.map {
+            detector.observeBatch($0, completionReactions: completionReactions)
+        } ?? PetTransitionBatch()
+        let events = batch.accepted.map(\.kind)
+        let tokens = batch.accepted.map(\.token)
+        if reportsTransitions {
+            for reason in PetActivityLogReason.allCases {
+                let ignored = batch.ignored.filter { $0.reason == reason }.map(\.event.token)
+                if !ignored.isEmpty { report(.reactionNotUsed(reason), at: now, tokens: ignored) }
+            }
+        }
         // An ended reaction is retired first: a resumed ambient then belongs
         // to no reaction and only ambient rules can clear it.
         if let acknowledgment, acknowledgment.state(at: now) == nil { self.acknowledgment = nil }
         guard canAnimate, factualState != .waiting, factualState != .failed else {
-            suspend()
-            resetAmbient()
+            let reason: PetActivityLogReason = canAnimate ? .statusRow : .cannotAnimate
+            suspend(at: now, reason: reason)
+            resetAmbient(at: now, reason: reason)
+            if !events.isEmpty { report(.reactionSkipped(reason), at: now, tokens: tokens) }
             return
         }
         // Existing eligibility: no data, paused ingestion or a pending
         // backfill end event cues at once (ambient never depends on events).
         guard let snapshot, !snapshot.frame.ingestionPaused, !snapshot.backfillInProgress else {
-            suspend()
+            suspend(at: now, reason: .watcherNotCaughtUp)
             return
         }
         if !completionReactions, acknowledgment?.row == .jumping {
-            suspend() // settings invalidation: no resume of a paused ambient
+            // settings invalidation: no resume of a paused ambient
+            suspend(at: now, reason: .completionReactionsOff)
         }
-        if !completionReactions, pending?.row == .jumping { pending = nil }
+        if !completionReactions, let held = pending, held.row == .jumping {
+            report(.reactionSkipped(.completionReactionsOff), at: now, tokens: held.liveTokens)
+            pending = nil
+        }
         // Invalid inputs retain the original cadence; no input goes below 6 s.
         let interval = reactionCooldown.isFinite
             ? min(Self.cooldown, max(Self.minimumCooldown, reactionCooldown)) : Self.cooldown
@@ -172,10 +236,15 @@ public struct PetVisualRhythm: Sendable {
         let age = now.timeIntervalSince(snapshot.generatedAt)
         if age >= 0, age <= PetTransitionDetector.freshness,
            let event = PetTransitionDetector.mostSignificant(events) {
+            report(.reactionChosen(event, considered: events.count), at: now, tokens: tokens)
             offer(
-                PetVisualPendingCue(event: event, observedAt: now, passAt: snapshot.generatedAt, notBefore: now),
+                PetVisualPendingCue(
+                    event: event, observedAt: now, passAt: snapshot.generatedAt, notBefore: now, liveTokens: tokens
+                ),
                 now: now, interval: interval
             )
+        } else if !events.isEmpty {
+            report(.reactionSkipped(.stale), at: now, tokens: tokens)
         }
         promote(now: now, interval: interval)
     }
@@ -185,12 +254,19 @@ public struct PetVisualRhythm: Sendable {
     /// will allow it when protection ends. No chaining, retries or replay.
     private mutating func offer(_ candidate: PetVisualPendingCue, now: Date, interval: TimeInterval) {
         guard let hold = holdEnd(now: now) else {
+            if let replaced = pending { report(.reactionSkipped(.replaced), at: now, tokens: replaced.liveTokens) }
             pending = candidate
             return
         }
         guard hold.timeIntervalSince(now) <= Self.pendingMaximumAge,
-              cooldownAllows(at: hold, interval: interval) else { return }
+              cooldownAllows(at: hold, interval: interval) else {
+            let reason: PetActivityLogReason = cooldownAllows(at: hold, interval: interval) ? .expired : .cooldown
+            report(.reactionSkipped(reason), at: now, tokens: candidate.liveTokens)
+            return
+        }
+        if let replaced = pending { report(.reactionSkipped(.replaced), at: now, tokens: replaced.liveTokens) }
         pending = candidate.waiting(until: hold)
+        report(.reactionHeld, at: now, tokens: candidate.liveTokens)
     }
 
     private mutating func promote(now: Date, interval: TimeInterval) {
@@ -199,16 +275,26 @@ public struct PetVisualRhythm: Sendable {
         let passAge = now.timeIntervalSince(cue.passAt)
         guard age >= 0, age <= Self.pendingMaximumAge,
               passAge >= 0, passAge <= PetTransitionDetector.freshness else {
+            report(.reactionSkipped(.expired), at: now, tokens: cue.liveTokens)
             pending = nil
             return
         }
         if let hold = holdEnd(now: now) {
-            pending = hold.timeIntervalSince(cue.observedAt) > Self.pendingMaximumAge ? nil : cue.waiting(until: hold)
+            if hold.timeIntervalSince(cue.observedAt) > Self.pendingMaximumAge {
+                report(.reactionSkipped(.expired), at: now, tokens: cue.liveTokens)
+                pending = nil
+            } else {
+                pending = cue.waiting(until: hold)
+            }
             return
         }
         pending = nil
-        guard cooldownAllows(at: now, interval: interval) else { return }
+        guard cooldownAllows(at: now, interval: interval) else {
+            report(.reactionSkipped(.cooldown), at: now, tokens: cue.liveTokens)
+            return
+        }
         let event = PetVisualAcknowledgment(row: cue.row, startedAt: now, duration: Self.eventDuration)
+        report(.reactionStarted(cue.row), at: now, tokens: cue.liveTokens)
         if let running = ambient, running.state(at: now) != nil {
             // Pause at the exact active elapsed time; resume at the event end.
             let elapsed = now.timeIntervalSince(running.startedAt)
@@ -217,10 +303,12 @@ public struct PetVisualRhythm: Sendable {
                 startedAt: now.addingTimeInterval(Self.eventDuration - elapsed),
                 duration: running.duration
             )
+            report(.restingPaused, at: now)
         } else {
             ambient = nil
         }
         acknowledgment = event
+        acknowledgmentTokens = cue.liveTokens
         lastAcknowledgedAt = now
         // The ambient wait restarts from the real cue.
         if ambientAnchor != nil { ambientAnchor = now }
@@ -275,7 +363,13 @@ public struct PetVisualRhythm: Sendable {
         if let acknowledgment, acknowledgment.state(at: now) == nil { self.acknowledgment = nil }
         guard let interval, interval.isFinite, interval > 0, canAnimate,
               Self.restState(for: factualState) == .idle else {
-            resetAmbient()
+            let reason: PetActivityLogReason
+            if let interval, interval.isFinite, interval > 0 {
+                reason = canAnimate ? .statusRow : .cannotAnimate
+            } else {
+                reason = .settingChanged
+            }
+            resetAmbient(at: now, reason: reason)
             return
         }
         let gap = max(Self.ambientMinimumInterval, interval)
@@ -284,6 +378,10 @@ public struct PetVisualRhythm: Sendable {
         } ?? false
         ambientCheckedAt = now
         guard continuous, ambientInterval == gap, let anchor = ambientAnchor, now >= anchor else {
+            if Self.isLive(ambient, at: now) {
+                let changed = ambientInterval != nil && ambientInterval != gap
+                report(.restingStopped(changed ? .settingChanged : .discontinuity), at: now)
+            }
             ambient = nil
             ambientInterval = gap
             ambientAnchor = now
@@ -294,8 +392,10 @@ public struct PetVisualRhythm: Sendable {
         if let ambient, now.timeIntervalSince(ambient.startedAt) < ambient.duration { return }
         ambient = nil
         guard startsOnInterval, pending == nil, now.timeIntervalSince(anchor) >= gap else { return }
-        ambient = PetVisualAcknowledgment(row: .idle, startedAt: now, duration: Self.ambientDuration(random))
+        let life = PetVisualAcknowledgment(row: .idle, startedAt: now, duration: Self.ambientDuration(random))
+        ambient = life
         ambientAnchor = now
+        report(.restingStarted(seconds: Int(life.duration.rounded())), at: now)
     }
 
     /// Starts one ambient Idle life now, on a caller's own opportunity
@@ -315,10 +415,21 @@ public struct PetVisualRhythm: Sendable {
               now >= checked, now.timeIntervalSince(checked) <= Self.ambientMaximumCheckGap,
               acknowledgment == nil, pending == nil else { return false }
         if let ambient, now.timeIntervalSince(ambient.startedAt) < ambient.duration { return false }
-        ambient = PetVisualAcknowledgment(row: .idle, startedAt: now, duration: Self.ambientDuration(random))
+        let life = PetVisualAcknowledgment(row: .idle, startedAt: now, duration: Self.ambientDuration(random))
+        ambient = life
         ambientAnchor = now
+        report(.restingStarted(seconds: Int(life.duration.rounded())), at: now)
         return true
     }
+}
+
+/// One actual rhythm decision for the activity log (see `PetVisualRhythm`).
+public struct PetVisualRhythmReport: Sendable, Equatable {
+    public let event: PetActivityLogEvent
+    /// The `now` of the call that took the decision.
+    public let at: Date
+    /// Anonymous tokens of the live events it concerns (empty for ambient).
+    public let liveTokens: [UInt64]
 }
 
 /// A fresh event held during ambient protection (never displayed).
@@ -330,12 +441,15 @@ public struct PetVisualPendingCue: Sendable, Equatable {
     public let passAt: Date
     /// Earliest start (the protection end).
     public let notBefore: Date
+    /// Anonymous tokens of the batch it stands for (activity log links only).
+    public let liveTokens: [UInt64]
 
-    public init(event: PetExpressionEvent, observedAt: Date, passAt: Date, notBefore: Date) {
+    public init(event: PetExpressionEvent, observedAt: Date, passAt: Date, notBefore: Date, liveTokens: [UInt64] = []) {
         self.event = event
         self.observedAt = observedAt
         self.passAt = passAt
         self.notBefore = notBefore
+        self.liveTokens = liveTokens
     }
 
     public var row: PetAnimationState {
@@ -347,7 +461,7 @@ public struct PetVisualPendingCue: Sendable, Equatable {
     }
 
     func waiting(until date: Date) -> PetVisualPendingCue {
-        PetVisualPendingCue(event: event, observedAt: observedAt, passAt: passAt, notBefore: date)
+        PetVisualPendingCue(event: event, observedAt: observedAt, passAt: passAt, notBefore: date, liveTokens: liveTokens)
     }
 }
 

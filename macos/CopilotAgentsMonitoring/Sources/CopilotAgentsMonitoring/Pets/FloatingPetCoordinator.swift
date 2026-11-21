@@ -123,6 +123,9 @@ struct FloatingPetMotionEnvironment {
     /// walk/Idle draw in 0...1, once per opportunity).
     var random: @MainActor (ClosedRange<Double>) -> Double
     var roaming: FloatingPetRoamConfiguration = .standard
+    /// Purely visual pickup/sway/landing timing (`FloatingPetDragMotion`);
+    /// its dates come from the coordinator's injected `now`.
+    var dragMotion: FloatingPetDragMotionConfiguration = .standard
 
     static var system: FloatingPetMotionEnvironment {
         FloatingPetMotionEnvironment(
@@ -188,6 +191,10 @@ final class FloatingPetContent: ObservableObject {
     /// A drag of the sprite is in progress (mirrors the coordinator; read
     /// by the optional expression accents, which never show during a drag).
     @Published fileprivate(set) var isDragging = false
+    /// Purely visual pickup/sway/landing motion of the sprite (nil at rest,
+    /// under Reduce Motion and while occluded). The view and the pointer
+    /// mask evaluate the same transform from it; the panel never moves for it.
+    @Published fileprivate(set) var dragMotion: FloatingPetDragMotion?
     /// Optional local-model accent, set only by `PetExpressionController`.
     @Published var expression: PetExpressionOverlay?
     /// Drag handler (the coordinator); not published.
@@ -218,7 +225,11 @@ final class FloatingPetContent: ObservableObject {
 ///   made right as the pointer arrives can still reach the app behind. A
 ///   drag stays latched until release, is clamped to a display's visible
 ///   area, saves once at the end, and is cancelled (back to the saved/home
-///   position) by display changes.
+///   position) by display changes. A purely visual `FloatingPetDragMotion`
+///   (pickup squash, bounded sway, on-the-spot landing) transforms only the
+///   drawn sprite inside the panel; the mask undoes it. Reduce Motion,
+///   occlusion, hide, a new sheet/size/display/position, an Actions
+///   preview or a new drag drop it at once; it adds no timer.
 /// - Cues (`PetVisualRhythm`): a fresh verified event cue (3 s; start-to-
 ///   start cooldown 15/8/6 s) and, at Moderate/Frequent, an occasional
 ///   ambient Idle cue (life sampled once in 3–10 s from `motion.random`;
@@ -272,6 +283,13 @@ final class FloatingPetContent: ObservableObject {
 ///   panel, hosting view, clock, movement/probe tick or activity observer.
 /// - `shutdown()` (called before the pets/model shut down) stops everything;
 ///   later callbacks are ignored.
+/// - Activity log (optional `activityLog`, surface "Desktop pet"): the
+///   rhythm's actual decisions (`PetVisualRhythm.reportsTransitions`), walk
+///   start/pause/resume/finish/abandon (phase changes this coordinator
+///   makes; no position or destination) and Actions start/finish/early end
+///   or refusal, each at the transition with the reason the existing rules
+///   took it for (`unknown` when not proven). Recording never changes a
+///   decision and adds no timer, tick or check.
 @MainActor
 final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     /// Pointer travel before a press on the sprite becomes a drag.
@@ -293,6 +311,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     private let ticker: FloatingPetTicker
     private let now: @MainActor () -> Date
     private let motion: FloatingPetMotionEnvironment
+    private let activityLog: PetActivityLogStore?
 
     private var surface: FloatingPetSurface? {
         didSet {
@@ -358,6 +377,14 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         didSet {
             let dragging = drag != nil
             if content.isDragging != dragging { content.isDragging = dragging }
+            // A drag that ends without a release (cancelled) drops its motion.
+            if drag == nil, dragMotion?.releasedAt == nil { cancelDragMotion() }
+        }
+    }
+    /// Visual drag motion (see `FloatingPetDragMotion`), mirrored to `content`.
+    private var dragMotion: FloatingPetDragMotion? {
+        didSet {
+            if content.dragMotion != dragMotion { content.dragMotion = dragMotion }
         }
     }
 
@@ -370,9 +397,12 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         makeSurface: @escaping FloatingPetSurfaceFactory = { FloatingPetWindowSurface(frame: $0, content: $1) },
         ticker: @escaping FloatingPetTicker = FloatingPetClock.system,
         now: @escaping @MainActor () -> Date = { Date() },
-        motion: FloatingPetMotionEnvironment = .system
+        motion: FloatingPetMotionEnvironment = .system,
+        activityLog: PetActivityLogStore? = nil
     ) {
         self.pets = pets
+        self.activityLog = activityLog
+        rhythm = PetVisualRhythm(reportsTransitions: activityLog != nil)
         self.activity = activity
         self.defaults = defaults
         self.screens = screens
@@ -398,6 +428,11 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     @Published private(set) var isShowing = false
     /// A drag of the sprite is in progress.
     var isDragging: Bool { drag != nil }
+    /// The visual drag motion transform shown now (identity at rest).
+    func dragMotionTransform(at date: Date) -> CGAffineTransform {
+        guard let dragMotion, dragMotionAllowed else { return .identity }
+        return dragMotion.transform(at: date)
+    }
     /// The movement tick is running (roaming may move the pet).
     var isRoaming: Bool { roamTick != nil }
     /// The pointer probe is running (alpha-gated direct dragging while shown).
@@ -417,6 +452,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         size = value
         FloatingPetPreference.saveSize(value, defaults: defaults)
         drag = nil
+        cancelDragMotion()
         update()
     }
 
@@ -426,10 +462,10 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         roams = value
         FloatingPetPreference.saveRoams(value, defaults: defaults)
         if !value {
-            stopRoaming()
-            roam.reset()
+            stopRoaming(reason: nil)
+            resetRoam(reason: .settingChanged)
             // Back home also from an Actions run shift (ends a preview).
-            endManualAction()
+            endManualAction(reason: .settingChanged)
             manualShift = 0
         }
         update()
@@ -442,7 +478,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         savedPlacement = nil
         FloatingPetPreference.savePlacement(nil, defaults: defaults)
         drag = nil
-        endManualAction()
+        cancelDragMotion()
+        endManualAction(reason: .placementChanged)
         manualShift = 0
         update()
     }
@@ -463,8 +500,10 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         let displays = screens.displays()
         let current = displays.first { $0.id == retainedDisplayID && FloatingPetPlacement.fits(frame.size, in: $0.visibleFrame) }
             ?? FloatingPetDisplay(id: retainedDisplayID, frame: visible, visibleFrame: visible)
-        // A drag ends any Actions preview at once (never resumed).
-        endManualAction()
+        // A drag ends any Actions preview at once (never resumed), and any
+        // landing still playing (the new pickup starts from rest).
+        endManualAction(reason: .pointer)
+        cancelDragMotion()
         drag = DragSession(
             startPointer: pointer, startFrame: frame, displays: displays,
             display: current, frame: frame, moved: false
@@ -476,10 +515,13 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
 
     func floatingPetDragMoved(to pointer: CGPoint) {
         guard !isShutDown, surface != nil, var session = drag else { return }
+        let date = now()
         if !session.moved {
             let dx = pointer.x - session.startPointer.x, dy = pointer.y - session.startPointer.y
             guard dx.isFinite, dy.isFinite, (dx * dx + dy * dy).squareRoot() >= Self.dragThreshold else { return }
             session.moved = true
+            // An actual pickup (past the threshold): purely visual squash.
+            startDragMotion(session, at: date)
         }
         if let step = FloatingPetPlacement.dragged(
             startFrame: session.startFrame, startPointer: session.startPointer, pointer: pointer,
@@ -489,6 +531,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
             session.frame = step.frame
             drag = session
             applyFrame(step.frame)
+            // The sway follows the panel's actual (clamped) movement only.
+            dragMotion?.handMoved(to: step.frame.minX, at: date)
         } else {
             drag = session
         }
@@ -529,7 +573,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     /// re-place from the saved/home position.
     private func screensChanged() {
         drag = nil
-        endManualAction()
+        cancelDragMotion()
+        endManualAction(reason: .placementChanged)
         update()
     }
 
@@ -546,13 +591,17 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
             return
         }
         let sheetChanged = content.sheet?.image !== sheet.image
-        if sheetChanged { content.sheet = sheet }
+        if sheetChanged {
+            // Bounds/mask belong to the old sheet: stop at once (no resume).
+            cancelDragMotion()
+            content.sheet = sheet
+        }
         if placedHomeFrame != target.frame || homeVisibleFrame != target.visibleFrame {
             // An Actions shift/preview from the old geometry is dropped
             // (ended first, so nothing from the old home is kept).
-            endManualAction()
+            endManualAction(reason: .placementChanged)
             // New home (display, size or anchor): roaming restarts from it.
-            roam.reset()
+            resetRoam(reason: .placementChanged)
             manualShift = 0
         }
         placedHomeFrame = target.frame
@@ -605,6 +654,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     private func refreshActivity(allowAcknowledgment: Bool = true) {
         guard !isShutDown else { return }
         let date = now()
+        pruneDragMotion(at: date)
         statusState = activity.presentation(date).state
         checkManualAction(now: date, allowed: allowAcknowledgment)
         // A running Actions preview outranks automatic cues: events are consumed, never replayed.
@@ -625,6 +675,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
             startsOnInterval: !companionLife,
             random: { self.motion.random($0) }
         )
+        recordRhythmReports()
         publishCue()
         applyDisplayedState()
         scheduleCueCheck(now: date)
@@ -658,9 +709,16 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
 
     private func publishCue() {
         let cue = manualAction?.cue ?? rhythm.displayedCue
-        if content.acknowledgment != cue { content.acknowledgment = cue }
+        if content.acknowledgment != cue {
+            content.acknowledgment = cue
+            // A cue row shown during a landing stays inside the panel too.
+            if let cue { includeDragBounds(for: cue.row) }
+        }
         let resuming = manualAction == nil ? rhythm.resumingCue : nil
-        if content.resumingCue != resuming { content.resumingCue = resuming }
+        if content.resumingCue != resuming {
+            content.resumingCue = resuming
+            if let resuming { includeDragBounds(for: resuming.row) }
+        }
     }
 
     private func activityChanged() {
@@ -670,7 +728,10 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
 
     private func applyDisplayedState() {
         let state = roam.locomotion?.animationState ?? PetVisualRhythm.restState(for: statusState)
-        if content.state != state { content.state = state }
+        guard content.state != state else { return }
+        content.state = state
+        // Keep the new row's visible pixels inside the panel too.
+        includeDragBounds(for: state)
     }
 
     private func startShownObservers() {
@@ -697,18 +758,21 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     }
 
     private func hide() {
-        endManualAction()
+        endManualAction(reason: .hidden)
         manualShift = 0
         placedHomeFrame = nil
-        rhythm.suspend()
-        rhythm.resetAmbient()
+        let date = activityLog == nil ? nil : now()
+        rhythm.suspend(at: date, reason: .hidden)
+        rhythm.resetAmbient(at: date, reason: .hidden)
+        recordRhythmReports()
         cancelCueCheck()
         content.acknowledgment = nil
         content.resumingCue = nil
         drag = nil
+        cancelDragMotion()
         stopPointerProbe()
-        stopRoaming()
-        roam.reset()
+        stopRoaming(reason: nil)
+        resetRoam(reason: .hidden)
         reduceMotionChanges?.cancel()
         reduceMotionChanges = nil
         let observers = shownObservers
@@ -734,6 +798,12 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         guard drag != nil else { return }
         floatingPetDragMoved(to: pointer)
         guard let session = drag else { return }
+        // The landing plays on the spot, at the dropped frame (kept below).
+        if session.moved, dragMotionAllowed {
+            dragMotion?.release(at: now())
+        } else {
+            cancelDragMotion()
+        }
         drag = nil
         if session.moved,
            let anchor = FloatingPetPlacement.anchor(of: session.frame, in: session.display.visibleFrame) {
@@ -746,10 +816,64 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
             // offset even when the (clamped) home is unchanged, so `update()`
             // shows the pet exactly there. Reset also restarts the initial
             // rest, so it never walks or catches up right after release.
-            roam.reset()
+            resetRoam(reason: .placementChanged)
             manualShift = 0
         }
         update()
+    }
+
+    // MARK: Drag motion (purely visual)
+
+    /// Reduce Motion and occlusion suppress every transform (the drag itself
+    /// is unchanged); so does a hidden surface.
+    private var dragMotionAllowed: Bool {
+        !isShutDown && surface != nil && !content.isOccluded && !motion.reduceMotion()
+    }
+
+    /// Starts the pickup motion for `session` (its grab point is the press
+    /// location inside the panel). Never for Reduce Motion or occlusion.
+    private func startDragMotion(_ session: DragSession, at date: Date) {
+        cancelDragMotion()
+        guard dragMotionAllowed else { return }
+        let size = session.startFrame.size
+        let grab = CGPoint(
+            x: session.startPointer.x - session.startFrame.minX, y: session.startPointer.y - session.startFrame.minY
+        )
+        dragMotion = FloatingPetDragMotion(
+            pickedUpAt: date, size: size, grab: grab, handX: session.startFrame.minX,
+            contentBounds: dragContentBounds(for: displayedRow(at: date), size: size),
+            configuration: motion.dragMotion
+        )
+        // The view shows the rest row while dragging: cover it as well.
+        includeDragBounds(for: content.state)
+    }
+
+    /// Everything `row` draws (any alpha above zero, all its frames; not the
+    /// pointer threshold), panel-local. Unknown (no sheet, unreadable row,
+    /// nothing drawn): the whole panel, so nothing can ever be clipped.
+    private func dragContentBounds(for row: PetAnimationState, size: CGSize) -> CGRect {
+        let panel = CGRect(origin: .zero, size: size)
+        guard let sheet = content.sheet, let mask = mask(for: sheet, state: row),
+              let visible = mask.visibleBounds(in: size) else { return panel }
+        return visible
+    }
+
+    /// Grows a running motion's contained bounds by `row` (a newly shown
+    /// rest or cue row).
+    private func includeDragBounds(for row: PetAnimationState) {
+        guard let size = dragMotion?.size else { return }
+        dragMotion?.include(contentBounds: dragContentBounds(for: row, size: size))
+    }
+
+    /// Drops the motion at once (no resume).
+    private func cancelDragMotion() {
+        if dragMotion != nil { dragMotion = nil }
+    }
+
+    /// Drops a finished landing, or any motion once it may not show.
+    private func pruneDragMotion(at date: Date) {
+        guard let dragMotion else { return }
+        if !dragMotionAllowed || dragMotion.isFinished(at: date) { cancelDragMotion() }
     }
 
     // MARK: Roaming
@@ -761,17 +885,26 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         roams && activity.wandersOften()
     }
 
-    private var mayRoam: Bool {
+    private var mayRoam: Bool { roamBlocker == nil }
+
+    /// The first roaming guard that fails (nil: roaming may run), checked
+    /// in the original order; the reason is used only by the activity log.
+    private var roamBlocker: PetActivityLogReason? {
         // An Actions preview owns the pet while it plays.
-        if manualAction != nil { return false }
-        guard roams, !isShutDown, isEnabled, surface != nil, drag == nil, !capturesPointer,
-              statusState == .idle
-                || (companionLife && PetVisualRhythm.restState(for: statusState) == .idle),
-              !content.isOccluded, !pets.isBusy,
-              rhythm.acknowledgment?.state(at: now()) == nil,
-              let home = homeFrame, let visible = homeVisibleFrame,
-              FloatingPetPlacement.fits(home.size, in: visible) else { return false }
-        return !motion.reduceMotion()
+        if manualAction != nil { return .actionPlaying }
+        guard roams else { return .settingChanged }
+        guard !isShutDown, isEnabled, surface != nil else { return .hidden }
+        guard drag == nil, !capturesPointer else { return .pointer }
+        guard statusState == .idle
+                || (companionLife && PetVisualRhythm.restState(for: statusState) == .idle) else {
+            return PetVisualRhythm.restState(for: statusState) == .idle ? .copilotActive : .statusRow
+        }
+        guard !content.isOccluded else { return .hidden }
+        guard !pets.isBusy else { return .busy }
+        guard rhythm.acknowledgment?.state(at: now()) == nil else { return .reactionPlaying }
+        guard let home = homeFrame, let visible = homeVisibleFrame,
+              FloatingPetPlacement.fits(home.size, in: visible) else { return .placementChanged }
+        return motion.reduceMotion() ? .reduceMotion : nil
     }
 
     private func updateRoaming() {
@@ -785,21 +918,50 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
             reduceMotionChanges?.cancel()
             reduceMotionChanges = nil
         }
-        guard mayRoam else {
-            stopRoaming()
+        if let blocker = roamBlocker {
+            stopRoaming(reason: blocker)
             return
         }
         guard roamTick == nil else { return }
         roamTick = motion.ticker(FloatingPetClock.roamInterval) { [weak self] in self?.stepRoam() }
+        if isWalking { audit(.walkResumed) }
     }
 
     /// Pauses (offset kept, no catch-up on resume) and shows the status.
-    private func stopRoaming() {
+    /// `reason` describes a paused walk in the activity log (nil when the
+    /// caller abandons the walk right after, which it logs itself).
+    private func stopRoaming(reason: PetActivityLogReason?) {
         let tick = roamTick
         roamTick = nil
         tick?.cancel()
         roam.pause()
+        if tick != nil, let reason, isWalking { audit(.walkPaused(reason)) }
         applyDisplayedState()
+    }
+
+    /// A walk is under way (moving, or paused on the way).
+    private var isWalking: Bool {
+        if case .walking = roam.phase { return true }
+        return false
+    }
+
+    /// Roaming back to a fresh rest at home; an unfinished walk is logged
+    /// as abandoned for `reason`.
+    private func resetRoam(reason: PetActivityLogReason) {
+        if isWalking { audit(.walkStopped(reason)) }
+        roam.reset()
+    }
+
+    /// One desktop entry in the activity log (no-op without a log).
+    private func audit(_ event: PetActivityLogEvent, tokens: [UInt64] = []) {
+        guard let activityLog else { return }
+        activityLog.record(event, surface: .desktop, at: now(), liveTokens: tokens)
+    }
+
+    /// Moves the rhythm's decisions into the activity log, in order.
+    private func recordRhythmReports() {
+        guard let activityLog else { return }
+        activityLog.record(rhythm.takeReports(), surface: .desktop)
     }
 
     /// One movement tick. Outside companion life this is the existing walk/
@@ -843,12 +1005,21 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         let range = FloatingPetRoamState.offsetRange(
             home: home, visibleFrame: visible, halfRange: motion.roaming.halfRange
         )
+        let walkedBefore = isWalking
+        let settledBefore = range.contains(roam.offset)
         let choice = roam.step(
             now: date, range: range, configuration: motion.roaming, companion: companion,
             random: { self.motion.random($0) }
         )
+        if !walkedBefore, isWalking {
+            audit(.walkStarted)
+        } else if walkedBefore, !isWalking {
+            // Arrival is the only way a step ends a walk from inside its range.
+            audit(settledBefore ? .walkFinished : .walkStopped(.placementChanged))
+        }
         if choice == .idle {
             if rhythm.startAmbientLife(now: date, random: { self.motion.random($0) }) {
+                recordRhythmReports()
                 publishCue()
                 scheduleCueCheck(now: date)
             } else {
@@ -857,7 +1028,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
         }
         if roam.locomotion != nil, rhythm.ambient != nil {
             // Actual walking is an immediate suppression for ambient (no resume).
-            rhythm.resetAmbient()
+            rhythm.resetAmbient(at: date, reason: .walking)
+            recordRhythmReports()
             publishCue()
         }
         applyDisplayedState()
@@ -903,6 +1075,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
     /// release (a missed mouse-up ends the drag here).
     private func probePointer() {
         guard probeTick != nil, surface != nil, surfaceFrame != nil else { return }
+        pruneDragMotion(at: now())
         let pointer = screens.pointer()
         let buttonDown = motion.primaryButtonDown()
         if drag != nil {
@@ -930,12 +1103,24 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction {
 
     private func hitsSprite(_ pointer: CGPoint, in frame: CGRect) -> Bool {
         let date = now()
-        let row = !motion.reduceMotion() && !content.isOccluded
-            ? content.acknowledgment?.state(at: date) ?? content.resumingCue?.state(at: date) ?? content.state
-            : content.state
+        let row = displayedRow(at: date)
         guard FloatingPetPlacement.contains(frame, pointer), let sheet = content.sheet,
               let mask = mask(for: sheet, state: row) else { return false }
-        return mask.contains(CGPoint(x: pointer.x - frame.minX, y: pointer.y - frame.minY), in: frame.size)
+        var local = CGPoint(x: pointer.x - frame.minX, y: pointer.y - frame.minY)
+        // Aligned with the drawn sprite: undo the visual drag motion first.
+        let transform = dragMotionTransform(at: date)
+        if !transform.isIdentity {
+            guard abs(transform.a * transform.d - transform.b * transform.c) > 1e-6 else { return false }
+            local = local.applying(transform.inverted())
+        }
+        return mask.contains(local, in: frame.size)
+    }
+
+    /// The row the panel shows now (the mask and drag bounds use it).
+    private func displayedRow(at date: Date) -> PetAnimationState {
+        !motion.reduceMotion() && !content.isOccluded
+            ? content.acknowledgment?.state(at: date) ?? content.resumingCue?.state(at: date) ?? content.state
+            : content.state
     }
 
     private func mask(for sheet: PetSpriteSheet, state: PetAnimationState) -> FloatingPetOpacityMask? {
@@ -990,7 +1175,11 @@ extension FloatingPetCoordinator {
     @discardableResult
     func playAction(_ row: PetAnimationState) -> Bool {
         let date = now()
-        guard actionAvailability(at: date) == .available, supportsAction(row) else { return false }
+        guard actionAvailability(at: date) == .available, supportsAction(row) else {
+            if activityLog != nil { audit(.manualNotStarted(row, actionRefusal(row, at: date))) }
+            return false
+        }
+        audit(.manualStarted(row))
         manualGeneration &+= 1
         let action = FloatingPetManualAction(row: row, startedAt: date, generation: manualGeneration)
         if action.direction != nil, let placed = placedHomeFrame, let visible = homeVisibleFrame,
@@ -1000,11 +1189,13 @@ extension FloatingPetCoordinator {
             // restarts from there after its initial rest.
             let current = (surfaceFrame ?? placed).minX - placed.minX
             manualShift = current.isFinite ? min(max(current, range.lowerBound), range.upperBound) : 0
-            roam.reset()
+            resetRoam(reason: .actionPlaying)
             homeFrame = shiftedHomeFrame()
         }
         manualAction = action
         playingAction = row
+        // A preview owns the pet: any landing still playing stops at once.
+        cancelDragMotion()
         // Clears ambient, consumes pending/fresh events and pauses roaming.
         refreshActivity()
         updateRoaming()
@@ -1013,7 +1204,7 @@ extension FloatingPetCoordinator {
         let generation = action.generation
         manualEnd = ticker(FloatingPetManualAction.duration) { [weak self] in
             guard let self, self.manualAction?.generation == generation else { return }
-            self.endManualAction()
+            self.endManualAction(reason: nil)
             self.activityChanged()
         }
         if action.direction != nil {
@@ -1026,22 +1217,43 @@ extension FloatingPetCoordinator {
 
     /// Immediate suppressions shared by start and every later check.
     private func actionSuppressionReason() -> String? {
+        actionSuppression()?.message
+    }
+
+    /// The same suppressions with their activity-log reason.
+    private func actionSuppression() -> (message: String, reason: PetActivityLogReason)? {
         guard !isShutDown, isEnabled else {
-            return "Turn on “Show pet on the desktop” to use Actions."
+            return (message: "Turn on “Show pet on the desktop” to use Actions.", reason: .hidden)
         }
         guard surface != nil, content.sheet != nil, let placed = placedHomeFrame, let visible = homeVisibleFrame,
               FloatingPetManualAction.shiftRange(home: placed, visibleFrame: visible) != nil else {
-            return pets.library.selected == nil
+            let message = pets.library.selected == nil
                 ? "Select a pet to use Actions."
                 : "Unavailable while the desktop pet is not on screen."
+            return (message: message, reason: .hidden)
         }
-        if pets.isBusy { return "Unavailable while a pet is loading." }
-        if motion.reduceMotion() { return "Unavailable while Reduce Motion is on." }
+        if pets.isBusy { return (message: "Unavailable while a pet is loading.", reason: .busy) }
+        if motion.reduceMotion() { return (message: "Unavailable while Reduce Motion is on.", reason: .reduceMotion) }
         if content.isOccluded {
-            return "Unavailable while the desktop pet is covered, its display sleeps or the screen is locked."
+            return (
+                message: "Unavailable while the desktop pet is covered, its display sleeps or the screen is locked.",
+                reason: .hidden
+            )
         }
-        if drag != nil || capturesPointer { return "Unavailable while the pointer is on the desktop pet." }
+        if drag != nil || capturesPointer {
+            return (message: "Unavailable while the pointer is on the desktop pet.", reason: .pointer)
+        }
         return nil
+    }
+
+    /// Why a press was refused (activity log only; mirrors `actionAvailability`).
+    private func actionRefusal(_ row: PetAnimationState, at date: Date) -> PetActivityLogReason {
+        if manualAction != nil { return .actionPlaying }
+        if let suppression = actionSuppression() { return suppression.reason }
+        let health = activity.presentation(date).state
+        if health == .waiting || health == .failed { return .statusRow }
+        if rhythm.acknowledgment?.state(at: date) != nil { return .reactionPlaying }
+        return supportsAction(row) ? .unknown : .unsupported
     }
 
     /// Ends a running preview when it is over or any suppression applies
@@ -1050,22 +1262,46 @@ extension FloatingPetCoordinator {
         guard let action = manualAction else { return }
         if !allowed || !action.isPlaying(at: date) || actionSuppressionReason() != nil
             || statusState == .waiting || statusState == .failed || !supportsAction(action.row) {
-            endManualAction()
+            // The reason is derived (re-reading the same guards) only for the log.
+            let reason: PetActivityLogReason?
+            if activityLog == nil || date >= action.endsAt {
+                reason = nil // played its full duration (or nothing to log)
+            } else if date < action.startedAt {
+                reason = .unknown
+            } else if !allowed {
+                reason = .petChanged
+            } else if let suppression = actionSuppression() {
+                reason = suppression.reason
+            } else if statusState == .waiting || statusState == .failed {
+                reason = .statusRow
+            } else {
+                reason = .petChanged
+            }
+            endManualAction(reason: reason)
         }
     }
 
     /// Stops the preview for good (nothing is resumed or replayed). Keeps
     /// the run shift; callers that re-home reset it themselves (after this
     /// call, since companion life may fold the wandering offset into it).
-    private func endManualAction() {
+    /// `reason` nil means it played its full duration (activity log only).
+    private func endManualAction(reason: PetActivityLogReason?) {
         let end = manualEnd, tick = manualTick
         manualEnd = nil
         manualTick = nil
         end?.cancel()
         tick?.cancel()
-        let ended = manualAction != nil
+        let endedAction = manualAction
+        let ended = endedAction != nil
         manualAction = nil
         if playingAction != nil { playingAction = nil }
+        if let endedAction {
+            if let reason {
+                audit(.manualStopped(endedAction.row, reason))
+            } else {
+                audit(.manualFinished(endedAction.row))
+            }
+        }
         if ended, companionLife { restartCompanionLife() }
     }
 
@@ -1079,7 +1315,7 @@ extension FloatingPetCoordinator {
               let range = FloatingPetManualAction.shiftRange(home: placed, visibleFrame: visible) else { return }
         let current = (surfaceFrame ?? placed).minX - placed.minX
         manualShift = current.isFinite ? min(max(current, range.lowerBound), range.upperBound) : 0
-        roam.reset()
+        resetRoam(reason: .actionPlaying)
         homeFrame = shiftedHomeFrame()
     }
 
@@ -1091,7 +1327,17 @@ extension FloatingPetCoordinator {
               statusState != .waiting, statusState != .failed,
               let placed = placedHomeFrame, let visible = homeVisibleFrame,
               let range = FloatingPetManualAction.shiftRange(home: placed, visibleFrame: visible) else {
-            endManualAction()
+            let reason: PetActivityLogReason
+            if activityLog == nil || date < action.startedAt {
+                reason = .unknown
+            } else if let suppression = actionSuppression() {
+                reason = suppression.reason
+            } else if statusState == .waiting || statusState == .failed {
+                reason = .statusRow
+            } else {
+                reason = .placementChanged
+            }
+            endManualAction(reason: reason)
             activityChanged()
             return
         }
@@ -1100,7 +1346,7 @@ extension FloatingPetCoordinator {
         homeFrame = shiftedHomeFrame()
         applyFrame(displayedFrame())
         if !action.isPlaying(at: date) {
-            endManualAction()
+            endManualAction(reason: nil)
             activityChanged()
         }
     }

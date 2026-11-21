@@ -72,12 +72,12 @@ final class FloatingPetC1Tests: XCTestCase {
     }
 
     private func library(
-        selected: Bool = true, damaged: Bool = false, sparse: Bool = false
+        selected: Bool = true, damaged: Bool = false, sparse: Bool = false, faintEdges: Bool = false
     ) async throws -> PetLibraryStore {
         let store = PetLibraryStore(location: .inMemory)
         _ = try await store.setShowsPet(false)
         _ = try await store.publish(
-            FloatingPetC1Fixture.package(damaged: damaged, sparse: sparse), source: .localArchive,
+            FloatingPetC1Fixture.package(damaged: damaged, sparse: sparse, faintEdges: faintEdges), source: .localArchive,
             usageConfirmedAt: FloatingPetC1Harness.epoch, select: selected
         )
         return store
@@ -1866,6 +1866,744 @@ final class FloatingPetC1Tests: XCTestCase {
                                                                           size: FloatingPetSize.small.points))
         XCTAssertNil(coordinator.savedPlacement)
         XCTAssertFalse(harness.defaults.writes.contains { $0.key == FloatingPetPreference.placementKey })
+    }
+
+    // Drag-animation C1: injected dates only; no NSApplication, panel,
+    // artwork, event monitor, real transport or wall-clock animation.
+    private func assertDragTransform(
+        _ actual: CGAffineTransform, equals expected: CGAffineTransform,
+        accuracy: CGFloat = 0.000001,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        for (a, b) in zip(
+            [actual.a, actual.b, actual.c, actual.d, actual.tx, actual.ty],
+            [expected.a, expected.b, expected.c, expected.d, expected.tx, expected.ty]
+        ) {
+            XCTAssertEqual(a, b, accuracy: accuracy, file: file, line: line)
+        }
+    }
+
+    private func assertDragBounds(
+        _ bounds: CGRect, motion: FloatingPetDragMotion, at date: Date,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        let transform = motion.transform(at: date)
+        XCTAssertGreaterThan(abs(transform.a * transform.d - transform.b * transform.c), 0.000001,
+                             "Pointer transform must remain invertible", file: file, line: line)
+        for point in [
+            CGPoint(x: bounds.minX, y: bounds.minY), CGPoint(x: bounds.maxX, y: bounds.minY),
+            CGPoint(x: bounds.minX, y: bounds.maxY), CGPoint(x: bounds.maxX, y: bounds.maxY)
+        ] {
+            let drawn = point.applying(transform)
+            XCTAssertTrue(drawn.x.isFinite && drawn.y.isFinite, file: file, line: line)
+            XCTAssertGreaterThanOrEqual(drawn.x, -0.000001, file: file, line: line)
+            XCTAssertLessThanOrEqual(drawn.x, motion.size.width + 0.000001, file: file, line: line)
+            XCTAssertGreaterThanOrEqual(drawn.y, -0.000001, file: file, line: line)
+            XCTAssertLessThanOrEqual(drawn.y, motion.size.height + 0.000001, file: file, line: line)
+            // Verify the renderer's flipped coordinates match the exact
+            // geometry used by the AppKit pointer probe.
+            let topDown = CGPoint(x: point.x, y: motion.size.height - point.y)
+                .applying(motion.swiftUITransform(at: date))
+            XCTAssertEqual(topDown.x, drawn.x, accuracy: 0.000001, file: file, line: line)
+            XCTAssertEqual(topDown.y, motion.size.height - drawn.y, accuracy: 0.000001, file: file, line: line)
+        }
+    }
+
+    @MainActor
+    func testDragMotionClickAndSubthresholdTravelNeverTransformOrSaveThenExactThresholdPicksUp() async throws {
+        let pets = try await pets(library())
+        let harness = FloatingPetC1Harness()
+        let coordinator = harness.coordinator(pets)
+        defer { coordinator.shutdown(); pets.shutdown() }
+        coordinator.setEnabled(true)
+        try await waitUntil { coordinator.isShowing }
+        let home = try XCTUnwrap(coordinator.surfaceFrame)
+        let pointer = CGPoint(x: home.midX, y: home.minY + home.height * 0.75)
+        let frames = harness.surfaces[0].frames.count
+        let writes = harness.defaults.writes.count
+        let state = coordinator.content.state
+        let image = try XCTUnwrap(coordinator.content.sheet?.image)
+        harness.buttonDown = true
+        for offset in [CGPoint.zero, CGPoint(x: 2, y: 0), CGPoint(x: 2, y: 2)] {
+            XCTAssertTrue(coordinator.floatingPetDragBegan(at: pointer))
+            harness.time = harness.time.addingTimeInterval(0.5)
+            let end = CGPoint(x: pointer.x + offset.x, y: pointer.y + offset.y)
+            coordinator.floatingPetDragMoved(to: end)
+            XCTAssertNil(coordinator.content.dragMotion)
+            XCTAssertTrue(coordinator.dragMotionTransform(at: harness.time).isIdentity)
+            coordinator.floatingPetDragEnded(at: end)
+            XCTAssertNil(coordinator.content.dragMotion, "A click must not play a landing")
+            XCTAssertFalse(coordinator.isDragging)
+            XCTAssertEqual(coordinator.surfaceFrame, home)
+            XCTAssertNil(coordinator.savedPlacement)
+        }
+        XCTAssertEqual(harness.surfaces[0].frames.count, frames)
+        XCTAssertEqual(harness.defaults.writes.count, writes)
+        XCTAssertTrue(coordinator.floatingPetDragBegan(at: pointer))
+        coordinator.floatingPetDragMoved(to: CGPoint(x: pointer.x - 2.999, y: pointer.y))
+        XCTAssertNil(coordinator.content.dragMotion)
+        let thresholdDate = harness.time.addingTimeInterval(0.1)
+        harness.time = thresholdDate
+        coordinator.floatingPetDragMoved(to: CGPoint(x: pointer.x - 3, y: pointer.y))
+        let motion = try XCTUnwrap(coordinator.content.dragMotion)
+        XCTAssertEqual(motion.pickedUpAt, thresholdDate, "Start at actual threshold crossing, not mouse-down")
+        XCTAssertEqual(coordinator.surfaceFrame, home.offsetBy(dx: -3, dy: 0))
+        XCTAssertFalse(coordinator.dragMotionTransform(at: thresholdDate).isIdentity,
+                       "Horizontal hand movement produces immediate pickup sway")
+        XCTAssertFalse(coordinator.dragMotionTransform(at: thresholdDate.addingTimeInterval(0.01)).isIdentity)
+        XCTAssertEqual(coordinator.content.state, state, "No fabricated Jump or Copilot state")
+        XCTAssertTrue(coordinator.content.sheet?.image === image, "Never swap the sprite to animate a pickup")
+        XCTAssertNil(coordinator.content.acknowledgment)
+        XCTAssertNil(coordinator.content.resumingCue)
+        XCTAssertEqual(harness.defaults.writes.count, writes)
+    }
+
+    @MainActor
+    func testDragMotionPickupReleaseContinuityPointerFollowingAndLandingLeaveSavedRealFrameUnchanged() async throws {
+        let pets = try await pets(library())
+        let harness = FloatingPetC1Harness()
+        let coordinator = harness.coordinator(pets)
+        defer { coordinator.shutdown(); pets.shutdown() }
+        coordinator.setEnabled(true)
+        try await waitUntil { coordinator.isShowing }
+        let start = try XCTUnwrap(coordinator.surfaceFrame)
+        let pointer = CGPoint(x: start.midX, y: start.minY + start.height * 0.75)
+        let timers = harness.tickerIntervals
+        let motionTimers = harness.motionIntervals
+        let activity = harness.frame
+        let writes = harness.defaults.writes.count
+        harness.buttonDown = true
+        XCTAssertTrue(coordinator.floatingPetDragBegan(at: pointer))
+        XCTAssertTrue(coordinator.dragMotionTransform(at: harness.time).isIdentity, "No jump on the press")
+        coordinator.floatingPetDragMoved(to: CGPoint(x: pointer.x - 12, y: pointer.y))
+        XCTAssertEqual(coordinator.surfaceFrame, start.offsetBy(dx: -12, dy: 0))
+        harness.time = harness.time.addingTimeInterval(0.065)
+        let finalPointer = CGPoint(x: pointer.x - 52, y: pointer.y + 33)
+        coordinator.floatingPetDragMoved(to: finalPointer)
+        let expected = start.offsetBy(dx: -52, dy: 33)
+        XCTAssertEqual(coordinator.surfaceFrame, expected, "Panel follows the pointer, not the visual sway")
+        XCTAssertEqual(harness.defaults.writes.count, writes)
+        let releaseDate = harness.time
+        let before = coordinator.dragMotionTransform(at: releaseDate)
+        XCTAssertFalse(before.isIdentity)
+        harness.pointer = finalPointer
+        harness.buttonDown = false
+        coordinator.floatingPetDragEnded(at: finalPointer)
+        let landing = try XCTUnwrap(coordinator.content.dragMotion)
+        XCTAssertEqual(landing.releasedAt, releaseDate)
+        assertDragTransform(coordinator.dragMotionTransform(at: releaseDate), equals: before)
+        assertDragTransform(coordinator.dragMotionTransform(at: releaseDate.addingTimeInterval(0.000001)),
+                            equals: before, accuracy: 0.001)
+        XCTAssertFalse(coordinator.isDragging)
+        let saved = try XCTUnwrap(coordinator.savedPlacement)
+        XCTAssertEqual(FloatingPetPreference.loadPlacement(defaults: harness.defaults), saved)
+        let restored = try XCTUnwrap(FloatingPetPlacement.frame(
+            in: harness.displays[0].visibleFrame, size: start.size, anchor: saved.anchor
+        ))
+        XCTAssertEqual(restored.minX, expected.minX, accuracy: 0.000001)
+        XCTAssertEqual(restored.minY, expected.minY, accuracy: 0.000001)
+        let frameCount = harness.surfaces[0].frames.count
+        for elapsed in [0.02, 0.09, 0.198, 0.288, 0.359, 0.36, 1] {
+            harness.time = releaseDate.addingTimeInterval(elapsed)
+            harness.tick()
+            let frame = try XCTUnwrap(coordinator.surfaceFrame)
+            XCTAssertEqual(frame.minX, expected.minX, accuracy: 0.000001)
+            XCTAssertEqual(frame.minY, expected.minY, accuracy: 0.000001)
+            XCTAssertEqual(frame.size, start.size)
+            XCTAssertEqual(coordinator.homeFrame, frame)
+            XCTAssertEqual(coordinator.savedPlacement, saved)
+            if elapsed == 0.09 || elapsed == 0.198 {
+                XCTAssertFalse(coordinator.dragMotionTransform(at: harness.time).isIdentity, "Visible landing")
+            } else if elapsed >= 0.36 {
+                XCTAssertTrue(coordinator.dragMotionTransform(at: harness.time).isIdentity)
+                XCTAssertNil(coordinator.content.dragMotion, "Retire the landing at its 0.36 s boundary")
+            }
+        }
+        XCTAssertEqual(harness.surfaces[0].frames.count, frameCount, "No panel resizing or visual-motion frame writes")
+        XCTAssertEqual(harness.defaults.writes.count, writes + 1)
+        XCTAssertEqual(harness.defaults.writes.last?.key, FloatingPetPreference.placementKey)
+        XCTAssertEqual(harness.frame, activity)
+        XCTAssertEqual(harness.tickerIntervals, timers, "No drag/landing deadline timer")
+        XCTAssertEqual(harness.motionIntervals, motionTimers, "No drag/landing motion timer")
+        XCTAssertEqual(harness.activeActivityTickCount, 1)
+        XCTAssertEqual(harness.activeMotionTicks.count, 1, "Only the preexisting alpha probe")
+        XCTAssertEqual(harness.notificationCenter.screenObserverCount, 1)
+    }
+
+    func testDragMotionSwayHasHorizontalLagSignSoftBoundDampedSettleAndNoVerticalImpulse() throws {
+        let start = FloatingPetC1Harness.epoch
+        let size = FloatingPetSize.medium.points
+        let bounds = CGRect(x: 40, y: 40, width: 16, height: 16)
+        let grab = CGPoint(x: 48, y: 80)
+        var right = try XCTUnwrap(FloatingPetDragMotion(
+            pickedUpAt: start, size: size, grab: grab, handX: 0, contentBounds: bounds
+        ))
+        var left = right
+        var vertical = right
+        right.handMoved(to: 60, at: start)
+        left.handMoved(to: -60, at: start)
+        vertical.handMoved(to: 0, at: start.addingTimeInterval(0.1))
+        XCTAssertLessThan(right.pose(at: start).rotation, 0, "Body trails a right-moving hand")
+        XCTAssertGreaterThan(left.pose(at: start).rotation, 0, "Left movement has the opposite sway")
+        XCTAssertEqual(right.pose(at: start).rotation, -left.pose(at: start).rotation, accuracy: 0.000001)
+        XCTAssertTrue(vertical.transform(at: start).isIdentity)
+        XCTAssertFalse(vertical.transform(at: start.addingTimeInterval(0.072)).isIdentity, "Pickup without horizontal sway")
+        XCTAssertEqual(vertical.pose(at: start.addingTimeInterval(0.072)).rotation, 0)
+        XCTAssertTrue(vertical.transform(at: start.addingTimeInterval(0.24)).isIdentity)
+        XCTAssertGreaterThan(right.pose(at: start.addingTimeInterval(0.3)).rotation, 0, "A stopped hand gets a small spring rebound")
+        XCTAssertLessThan(abs(right.pose(at: start.addingTimeInterval(1.8)).rotation),
+                          abs(right.pose(at: start).rotation) * 0.005, "Damped stationary settle, not an endless oscillation")
+        right.handMoved(to: -60, at: start.addingTimeInterval(0.01))
+        XCTAssertGreaterThan(right.pose(at: start.addingTimeInterval(0.01)).rotation, 0, "Sway tracks a hand reversal")
+        right.handMoved(to: 100_000, at: start.addingTimeInterval(0.02))
+        for index in 0...120 {
+            let date = start.addingTimeInterval(0.02 + Double(index) / 60)
+            XCTAssertLessThanOrEqual(abs(right.pose(at: date).rotation), CGFloat(6 * Double.pi / 180))
+        }
+        let releaseDate = start.addingTimeInterval(0.08)
+        let before = right.transform(at: releaseDate)
+        right.release(at: releaseDate)
+        assertDragTransform(right.transform(at: releaseDate), equals: before)
+        let released = right
+        right.handMoved(to: -100_000, at: releaseDate.addingTimeInterval(0.01))
+        right.release(at: releaseDate.addingTimeInterval(0.1))
+        XCTAssertEqual(right, released, "Late movement and duplicate release cannot restart or extend the landing")
+        XCTAssertEqual(right.pose(at: releaseDate.addingTimeInterval(0.12)).rotation, 0, "Release straightens sway")
+        XCTAssertTrue(right.transform(at: releaseDate.addingTimeInterval(0.36)).isIdentity)
+    }
+
+    func testDragMotionFiniteRenderScheduleEndsAtRestForHeldSwayAndLanding() throws {
+        let start = FloatingPetC1Harness.epoch
+        var motion = try XCTUnwrap(FloatingPetDragMotion(
+            pickedUpAt: start, size: FloatingPetSize.medium.points,
+            grab: CGPoint(x: 48, y: 80), handX: 0, contentBounds: CGRect(x: 40, y: 40, width: 16, height: 16)
+        ))
+        motion.handMoved(to: 40, at: start)
+        let held = Array(FloatingPetDragMotionSchedule(motion: motion).entries(from: start, mode: .normal))
+        XCTAssertGreaterThan(held.count, 2)
+        XCTAssertLessThan(held.count, 180, "A finite held-sway schedule, not a perpetual timer")
+        XCTAssertEqual(held.first, start)
+        XCTAssertEqual(held.last, motion.endDate)
+        XCTAssertTrue(zip(held, held.dropFirst()).allSatisfy { $0 < $1 })
+        XCTAssertTrue(motion.transform(at: try XCTUnwrap(held.last)).isIdentity,
+                      "The final rendered held frame must straighten completely, since no more frames follow")
+        XCTAssertEqual(Array(FloatingPetDragMotionSchedule(motion: motion).entries(from: motion.endDate, mode: .normal)),
+                       [motion.endDate], "A settled hold has no continuing render schedule")
+        motion.release(at: start.addingTimeInterval(0.07))
+        let landing = Array(FloatingPetDragMotionSchedule(motion: motion).entries(
+            from: try XCTUnwrap(motion.releasedAt), mode: .normal
+        ))
+        XCTAssertEqual(landing.last, motion.endDate)
+        XCTAssertTrue(motion.transform(at: try XCTUnwrap(landing.last)).isIdentity)
+        XCTAssertTrue(motion.isFinished(at: try XCTUnwrap(landing.last)))
+        XCTAssertEqual(Array(FloatingPetDragMotionSchedule(motion: motion).entries(from: start, mode: .lowFrequency)),
+                       [motion.endDate])
+        XCTAssertEqual(Array(FloatingPetDragMotionSchedule(motion: nil).entries(from: start, mode: .normal)), [start])
+    }
+
+    func testDragMotionMovementAfterHoldSettlementStartsWithZeroResidualLagAndVelocity() throws {
+        let start = FloatingPetC1Harness.epoch
+        let size = FloatingPetSize.medium.points
+        let grab = CGPoint(x: 48, y: 80)
+        let bounds = CGRect(x: 40, y: 40, width: 16, height: 16)
+        var held = try XCTUnwrap(FloatingPetDragMotion(
+            pickedUpAt: start, size: size, grab: grab, handX: 0, contentBounds: bounds
+        ))
+        held.handMoved(to: 40, at: start)
+        let settledAt = held.endDate
+        XCTAssertEqual(held.pose(at: settledAt), .identity)
+        held.handMoved(to: 40, at: settledAt)
+        XCTAssertTrue(held.transform(at: settledAt).isIdentity, "A same-position input must not revive residual sway")
+        XCTAssertEqual(held.endDate, settledAt)
+        XCTAssertEqual(Array(FloatingPetDragMotionSchedule(motion: held).entries(from: settledAt, mode: .normal)),
+                       [settledAt])
+        let nextMovement = settledAt.addingTimeInterval(0.02)
+        // Reference: a body that was already at this hand position with
+        // no previous impulse. Keep the original pickup date so neither
+        // comparison introduces a second pickup squash.
+        var fresh = try XCTUnwrap(FloatingPetDragMotion(
+            pickedUpAt: start, size: size, grab: grab, handX: 40, contentBounds: bounds
+        ))
+        held.handMoved(to: 46, at: nextMovement)
+        fresh.handMoved(to: 46, at: nextMovement)
+        XCTAssertLessThan(held.pose(at: nextMovement).rotation, 0, "New movement starts a new rightward lag")
+        XCTAssertEqual(held.endDate, fresh.endDate, "No hidden previous lag or velocity may extend the new settle")
+        for elapsed in [0, 0.05, 0.18, 0.4] {
+            let date = nextMovement.addingTimeInterval(elapsed)
+            XCTAssertEqual(held.pose(at: date), fresh.pose(at: date), "New sway must equal a zero-residual spring")
+            assertDragTransform(held.transform(at: date), equals: fresh.transform(at: date), accuracy: 0.000000001)
+        }
+        XCTAssertTrue(held.transform(at: held.endDate).isIdentity)
+    }
+
+    func testDragMotionContainsFullPanelAndGrowingSparseVisibleBoundsAtEverySizeAndMatchesRenderer() throws {
+        let start = FloatingPetC1Harness.epoch
+        for size in FloatingPetSize.allCases.map(\.points) {
+            let panel = CGRect(origin: .zero, size: size)
+            let sparse = CGRect(x: size.width * 0.3, y: size.height * 0.35,
+                                width: size.width * 0.4, height: size.height * 0.3)
+            let largerRow = CGRect(x: size.width * 0.05, y: size.height * 0.1,
+                                   width: size.width * 0.9, height: size.height * 0.8)
+            for content in [panel, sparse] {
+                for grab in [CGPoint.zero, CGPoint(x: size.width, y: size.height),
+                             CGPoint(x: size.width / 2, y: size.height * 0.75)] {
+                    var motion = try XCTUnwrap(FloatingPetDragMotion(
+                        pickedUpAt: start, size: size, grab: grab, handX: -1000, contentBounds: content
+                    ))
+                    motion.handMoved(to: 10_000, at: start)
+                    XCTAssertFalse(motion.transform(at: start.addingTimeInterval(0.072)).isIdentity)
+                    for elapsed in [0.0, 0.01, 0.072, 0.168, 0.24, 0.3] {
+                        assertDragBounds(content, motion: motion, at: start.addingTimeInterval(elapsed))
+                    }
+                    motion.handMoved(to: -10_000, at: start.addingTimeInterval(0.3))
+                    motion.include(contentBounds: largerRow)
+                    let union = content.union(largerRow)
+                    XCTAssertEqual(motion.contentBounds, union, "A newly shown row's visible bounds cannot be forgotten")
+                    motion.include(contentBounds: sparse)
+                    XCTAssertEqual(motion.contentBounds, union, "Bounds only grow")
+                    motion.release(at: start.addingTimeInterval(0.32))
+                    for elapsed in [0.32, 0.34, 0.41, 0.518, 0.608, 0.68, 1] {
+                        assertDragBounds(union, motion: motion, at: start.addingTimeInterval(elapsed))
+                    }
+                    XCTAssertTrue(motion.transform(at: start.addingTimeInterval(1)).isIdentity)
+                }
+            }
+        }
+    }
+
+    func testDragMotionOpacityBoundsUseFrameUnionRowAndAspectFitRatherThanWholeCell() throws {
+        let image = try FloatingPetC1Fixture.atlas(pixels: [
+            (0, 0, 40, 20, 255), (0, 5, 120, 140, 255), (0, 6, 0, 0, 255),
+            (0, 1, 0, 207, 26), (1, 0, 188, 204, 255)
+        ])
+        let mask = try XCTUnwrap(FloatingPetOpacityMask.make(image: image, row: 0, frameCount: 6, rows: 9))
+        for size in FloatingPetSize.allCases.map(\.points) + [CGSize(width: 200, height: 104)] {
+            let scale = min(size.width / 192, size.height / 208)
+            let origin = CGPoint(x: (size.width - 192 * scale) / 2, y: (size.height - 208 * scale) / 2)
+            let bounds = try XCTUnwrap(mask.opaqueBounds(in: size))
+            XCTAssertEqual(bounds, CGRect(x: origin.x + 40 * scale, y: origin.y + 64 * scale,
+                                          width: 84 * scale, height: 124 * scale))
+            XCTAssertTrue(mask.contains(CGPoint(x: bounds.minX + scale, y: bounds.maxY - scale), in: size))
+            XCTAssertFalse(mask.contains(CGPoint(x: bounds.midX, y: bounds.midY), in: size),
+                           "A union bounding box must not turn sparse transparent interior into a hit")
+        }
+        let blank = try XCTUnwrap(FloatingPetOpacityMask.make(image: image, row: 2, frameCount: 6, rows: 9))
+        XCTAssertNil(blank.opaqueBounds(in: FloatingPetSize.medium.points))
+        XCTAssertNil(mask.opaqueBounds(in: .zero))
+    }
+
+    @MainActor
+    func testDragMotionImportedFaintVisibleEdgePixelsStayInsidePanelDespitePointerAlphaThreshold() async throws {
+        let pets = try await pets(library(faintEdges: true))
+        let harness = FloatingPetC1Harness()
+        let coordinator = harness.coordinator(pets)
+        defer { coordinator.shutdown(); pets.shutdown() }
+        coordinator.setEnabled(true)
+        try await waitUntil { coordinator.isShowing }
+        let frame = try XCTUnwrap(coordinator.surfaceFrame)
+        let pointer = CGPoint(x: frame.midX, y: frame.minY + frame.height * 0.75)
+        harness.buttonDown = true
+        XCTAssertTrue(coordinator.floatingPetDragBegan(at: pointer))
+        coordinator.floatingPetDragMoved(to: CGPoint(x: pointer.x - 60, y: pointer.y))
+        let pickupDate = harness.time
+        let sheet = try XCTUnwrap(coordinator.content.sheet)
+        let mask = try XCTUnwrap(FloatingPetOpacityMask.make(sheet: sheet, state: coordinator.content.state))
+        let scale = frame.width / 192
+        // The imported synthetic atlas has visible alpha=10 and alpha=26
+        // corner pixels: those must not capture, but still must not clip.
+        let visible = [
+            CGPoint(x: 0.5 * scale, y: 207.5 * scale),
+            CGPoint(x: 191.5 * scale, y: 0.5 * scale)
+        ]
+        XCTAssertTrue(visible.allSatisfy { !mask.contains($0, in: frame.size) })
+        for elapsed in [0.072, 0.168] {
+            let transform = coordinator.dragMotionTransform(at: pickupDate.addingTimeInterval(elapsed))
+            XCTAssertFalse(transform.isIdentity)
+            let escaped = visible.map { $0.applying(transform) }.filter {
+                $0.x < -0.000001 || $0.y < -0.000001
+                    || $0.x > frame.width + 0.000001 || $0.y > frame.height + 0.000001
+            }
+            XCTAssertTrue(escaped.isEmpty, "Visible alpha=10/26 edge pixels clipped at \(elapsed) s: \(escaped)")
+        }
+    }
+
+    func testDragMotionAlphaOneExpandsVisualContainmentWithoutChangingPointerThreshold() throws {
+        let image = try FloatingPetC1Fixture.atlas(pixels: [
+            (0, 0, 88, 104, 27), (0, 1, 0, 0, 1), (0, 5, 191, 207, 1), (0, 2, 40, 40, 26),
+            (1, 0, 80, 84, 1), (1, 0, 191, 207, 0)
+        ])
+        let brightImage = try FloatingPetC1Fixture.atlas(pixels: [(0, 0, 88, 104, 27)])
+        let mixed = try XCTUnwrap(FloatingPetOpacityMask.make(image: image, row: 0, frameCount: 6, rows: 9))
+        let bright = try XCTUnwrap(FloatingPetOpacityMask.make(image: brightImage, row: 0, frameCount: 6, rows: 9))
+        let faintOnly = try XCTUnwrap(FloatingPetOpacityMask.make(image: image, row: 1, frameCount: 6, rows: 9))
+        XCTAssertEqual(mixed.opaqueBlockCount, bright.opaqueBlockCount)
+        XCTAssertEqual(faintOnly.opaqueBlockCount, 0)
+        let start = FloatingPetC1Harness.epoch
+        for size in FloatingPetSize.allCases.map(\.points) + [CGSize(width: 200, height: 104)] {
+            let scale = min(size.width / 192, size.height / 208)
+            let origin = CGPoint(x: (size.width - 192 * scale) / 2, y: (size.height - 208 * scale) / 2)
+            func local(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                CGPoint(x: origin.x + x * scale, y: origin.y + (208 - y) * scale)
+            }
+            let visible = try XCTUnwrap(mixed.visibleBounds(in: size))
+            XCTAssertEqual(visible, CGRect(origin: origin, size: CGSize(width: 192 * scale, height: 208 * scale)),
+                           "Alpha=1 in a later frame expands visual bounds to both cell corners")
+            XCTAssertNotEqual(visible, bright.visibleBounds(in: size))
+            XCTAssertEqual(mixed.opaqueBounds(in: size), bright.opaqueBounds(in: size))
+            XCTAssertTrue(mixed.contains(local(88.5, 104.5), in: size), "Alpha=27 still captures")
+            XCTAssertFalse(mixed.contains(local(40.5, 40.5), in: size), "Alpha=26 still does not capture")
+            XCTAssertFalse(mixed.contains(local(0.5, 0.5), in: size), "Alpha=1 is visual only")
+            XCTAssertFalse(mixed.contains(local(191.5, 207.5), in: size))
+            let faintBounds = try XCTUnwrap(faintOnly.visibleBounds(in: size))
+            XCTAssertTrue(faintBounds.contains(local(80.5, 84.5)), "An alpha=1-only row must have real visual bounds")
+            XCTAssertFalse(faintBounds.contains(local(191.5, 207.5)), "Alpha=0 must not enlarge those bounds")
+            XCTAssertNil(faintOnly.opaqueBounds(in: size))
+            XCTAssertFalse(faintOnly.contains(local(80.5, 84.5), in: size))
+            var motion = try XCTUnwrap(FloatingPetDragMotion(
+                pickedUpAt: start, size: size, grab: local(88.5, 104.5), handX: 0, contentBounds: visible
+            ))
+            motion.handMoved(to: 100, at: start)
+            XCTAssertFalse(motion.transform(at: start.addingTimeInterval(0.072)).isIdentity)
+            for elapsed in [0.01, 0.072, 0.168] {
+                assertDragBounds(visible, motion: motion, at: start.addingTimeInterval(elapsed))
+            }
+        }
+    }
+
+    @MainActor
+    func testDragMotionNewEventRowExpandsLandingVisualBoundsWithoutMovingSavedPanel() async throws {
+        let store = PetLibraryStore(location: .inMemory)
+        _ = try await store.setShowsPet(false)
+        _ = try await store.publish(
+            FloatingPetC1Fixture.package(rhythmRows: true), source: .localArchive,
+            usageConfirmedAt: FloatingPetC1Harness.epoch, select: true
+        )
+        let pets = try await pets(store)
+        let harness = FloatingPetC1Harness()
+        let coordinator = harness.coordinator(pets)
+        defer { coordinator.shutdown(); pets.shutdown() }
+        coordinator.setEnabled(true)
+        try await waitUntil { coordinator.isShowing }
+        let startFrame = try XCTUnwrap(coordinator.surfaceFrame)
+        let pointer = CGPoint(x: startFrame.midX, y: startFrame.midY)
+        let sheet = try XCTUnwrap(coordinator.content.sheet)
+        let restMask = try XCTUnwrap(FloatingPetOpacityMask.make(sheet: sheet, state: .idle))
+        let eventMask = try XCTUnwrap(FloatingPetOpacityMask.make(sheet: sheet, state: .running))
+        let restBounds = try XCTUnwrap(restMask.visibleBounds(in: startFrame.size))
+        let eventBounds = try XCTUnwrap(eventMask.visibleBounds(in: startFrame.size))
+        XCTAssertFalse(restBounds.contains(eventBounds), "The event row must actually add new visible geometry")
+        harness.buttonDown = true
+        XCTAssertTrue(coordinator.floatingPetDragBegan(at: pointer))
+        harness.pointer = CGPoint(x: pointer.x, y: pointer.y + 20)
+        coordinator.floatingPetDragMoved(to: harness.pointer)
+        XCTAssertEqual(coordinator.content.dragMotion?.contentBounds, restBounds)
+        harness.time = harness.time.addingTimeInterval(0.3)
+        harness.buttonDown = false
+        coordinator.floatingPetDragEnded(at: harness.pointer)
+        let releaseDate = harness.time
+        let savedFrame = try XCTUnwrap(coordinator.surfaceFrame)
+        let savedPlacement = coordinator.savedPlacement
+        harness.pointer = CGPoint(x: savedFrame.maxX + 300, y: savedFrame.midY)
+        harness.tickMotion(interval: FloatingPetClock.probeFarInterval)
+        harness.tickMotion(interval: FloatingPetClock.probeNearInterval)
+        XCTAssertFalse(coordinator.capturesPointer, "Leaving the sprite permits a genuine event during landing")
+        try await publishLive(.workStarted, token: 1, after: 0.02, in: harness)
+        XCTAssertEqual(coordinator.content.acknowledgment?.row, .running)
+        XCTAssertEqual(coordinator.content.state, .idle, "Bounds must expand for a cue even when the rest state is unchanged")
+        let landing = try XCTUnwrap(coordinator.content.dragMotion)
+        XCTAssertEqual(landing.releasedAt, releaseDate)
+        let union = restBounds.union(eventBounds)
+        XCTAssertEqual(landing.contentBounds, union, "Publishing the disjoint cue row grows containment immediately")
+        for elapsed in [0.09, 0.198, 0.288] {
+            harness.time = releaseDate.addingTimeInterval(elapsed)
+            harness.tick()
+            let current = try XCTUnwrap(coordinator.content.dragMotion)
+            assertDragBounds(union, motion: current, at: harness.time)
+            XCTAssertEqual(current.contentBounds, union)
+            XCTAssertEqual(coordinator.surfaceFrame, savedFrame)
+            XCTAssertEqual(coordinator.savedPlacement, savedPlacement)
+        }
+        harness.time = releaseDate.addingTimeInterval(0.36)
+        harness.tick()
+        XCTAssertNil(coordinator.content.dragMotion)
+        XCTAssertEqual(coordinator.content.acknowledgment?.row, .running, "Landing retirement does not cancel the factual live cue")
+        XCTAssertEqual(coordinator.surfaceFrame, savedFrame)
+        XCTAssertEqual(harness.defaults.writes.filter { $0.key == FloatingPetPreference.placementKey }.count, 1)
+    }
+
+    @MainActor
+    func testDragMotionPointerProbeInvertsLandingTransformForOpaqueAndTransparentPixels() async throws {
+        let pets = try await pets(library(sparse: true))
+        let harness = FloatingPetC1Harness()
+        let coordinator = harness.coordinator(pets)
+        defer { coordinator.shutdown(); pets.shutdown() }
+        coordinator.setEnabled(true)
+        try await waitUntil { coordinator.isShowing }
+        let start = try XCTUnwrap(coordinator.surfaceFrame)
+        let pointer = CGPoint(x: start.midX, y: start.midY)
+        harness.buttonDown = true
+        XCTAssertTrue(coordinator.floatingPetDragBegan(at: pointer))
+        let moved = CGPoint(x: pointer.x, y: pointer.y + 20)
+        coordinator.floatingPetDragMoved(to: moved)
+        let pickup = try XCTUnwrap(coordinator.content.dragMotion)
+        XCTAssertEqual(pickup.pose(at: harness.time.addingTimeInterval(0.072)).rotation, 0, "Vertical pointer travel has no sway")
+        XCTAssertFalse(pickup.transform(at: harness.time.addingTimeInterval(0.072)).isIdentity)
+        harness.time = harness.time.addingTimeInterval(0.3)
+        harness.pointer = moved
+        harness.buttonDown = false
+        coordinator.floatingPetDragEnded(at: moved)
+        let releaseDate = harness.time
+        harness.time = releaseDate.addingTimeInterval(0.09)
+        let frame = try XCTUnwrap(coordinator.surfaceFrame)
+        let sheet = try XCTUnwrap(coordinator.content.sheet)
+        let mask = try XCTUnwrap(FloatingPetOpacityMask.make(sheet: sheet, state: coordinator.content.state))
+        let bounds = try XCTUnwrap(mask.opaqueBounds(in: frame.size))
+        let transform = coordinator.dragMotionTransform(at: harness.time)
+        let opaqueSource = CGPoint(x: bounds.maxX - 0.05, y: bounds.midY)
+        let drawnOpaque = opaqueSource.applying(transform)
+        XCTAssertTrue(mask.contains(opaqueSource, in: frame.size))
+        XCTAssertFalse(mask.contains(drawnOpaque, in: frame.size),
+                       "Discriminating case: rendered opaque pixel has crossed the untransformed boundary")
+        harness.pointer = CGPoint(x: frame.minX + drawnOpaque.x, y: frame.minY + drawnOpaque.y)
+        harness.tickMotion(interval: FloatingPetClock.probeFarInterval)
+        harness.tickMotion(interval: FloatingPetClock.probeNearInterval)
+        XCTAssertTrue(coordinator.capturesPointer, "Rendered opaque pixel must hit through the inverse transform")
+        let nowTransparent = CGPoint(x: bounds.midX, y: bounds.maxY - 0.05)
+        XCTAssertTrue(mask.contains(nowTransparent, in: frame.size), "Opaque only in the old untransformed geometry")
+        harness.pointer = CGPoint(x: frame.minX + nowTransparent.x, y: frame.minY + nowTransparent.y)
+        harness.tickMotion(interval: FloatingPetClock.probeNearInterval)
+        XCTAssertFalse(coordinator.capturesPointer, "A pixel vacated by landing squash must be click-through")
+        harness.pointer = CGPoint(x: frame.minX - 1, y: frame.midY)
+        harness.tickMotion(interval: FloatingPetClock.probeNearInterval)
+        XCTAssertFalse(coordinator.capturesPointer, "No transformed hit outside the panel")
+        harness.time = releaseDate.addingTimeInterval(0.36)
+        harness.pointer = CGPoint(x: frame.minX + nowTransparent.x, y: frame.minY + nowTransparent.y)
+        harness.tickMotion(interval: FloatingPetClock.probeNearInterval)
+        XCTAssertTrue(coordinator.capturesPointer, "Rest restores the original opaque geometry")
+        XCTAssertNil(coordinator.content.dragMotion)
+        XCTAssertEqual(coordinator.surfaceFrame, frame)
+    }
+
+    @MainActor
+    func testDragMotionReduceMotionFromStartPreservesDraggingAndPersistenceWithoutAnyTransform() async throws {
+        let pets = try await pets(library())
+        let harness = FloatingPetC1Harness()
+        harness.reducesMotion = true
+        let coordinator = harness.coordinator(pets)
+        defer { coordinator.shutdown(); pets.shutdown() }
+        coordinator.setEnabled(true)
+        try await waitUntil { coordinator.isShowing }
+        let frame = try XCTUnwrap(coordinator.surfaceFrame)
+        let pointer = CGPoint(x: frame.midX, y: frame.midY)
+        let writes = harness.defaults.writes.count
+        let timers = harness.tickerIntervals
+        let motionTimers = harness.motionIntervals
+        harness.buttonDown = true
+        XCTAssertTrue(coordinator.floatingPetDragBegan(at: pointer))
+        let release = CGPoint(x: pointer.x - 30, y: pointer.y + 20)
+        coordinator.floatingPetDragMoved(to: release)
+        XCTAssertTrue(coordinator.isDragging)
+        XCTAssertTrue(coordinator.capturesPointer)
+        XCTAssertEqual(coordinator.surfaceFrame, frame.offsetBy(dx: -30, dy: 20))
+        for elapsed in [0, 0.072, 0.3, 2] {
+            XCTAssertTrue(coordinator.dragMotionTransform(at: harness.time.addingTimeInterval(elapsed)).isIdentity)
+        }
+        XCTAssertNil(coordinator.content.dragMotion)
+        XCTAssertEqual(harness.defaults.writes.count, writes)
+        harness.reducesMotion = false
+        harness.reduceMotionChanges.send(())
+        try await drain()
+        coordinator.floatingPetDragMoved(to: CGPoint(x: release.x - 10, y: release.y))
+        XCTAssertNil(coordinator.content.dragMotion, "Turning motion back on cannot replay a suppressed pickup")
+        harness.pointer = CGPoint(x: release.x - 10, y: release.y)
+        harness.buttonDown = false
+        coordinator.floatingPetDragEnded(at: harness.pointer)
+        let savedFrame = try XCTUnwrap(coordinator.surfaceFrame)
+        // Normalized-anchor restoration can round by a few ULPs; compare
+        // real position to subpixel precision, not bitwise CGRect equality.
+        XCTAssertEqual(savedFrame.minX, frame.minX - 40, accuracy: 0.000001)
+        XCTAssertEqual(savedFrame.minY, frame.minY + 20, accuracy: 0.000001)
+        XCTAssertEqual(savedFrame.size, frame.size)
+        XCTAssertNotNil(coordinator.savedPlacement)
+        XCTAssertEqual(harness.defaults.writes.count, writes + 1)
+        XCTAssertNil(coordinator.content.dragMotion, "No landing for a pickup suppressed from its start")
+        XCTAssertEqual(harness.tickerIntervals, timers)
+        XCTAssertEqual(harness.motionIntervals, motionTimers)
+    }
+
+    @MainActor
+    func testDragMotionReduceMotionToggledDuringPickupHoldAndLandingCancelsWithoutResume() async throws {
+        for stage in ["pickup", "hold", "landing"] {
+            let pets = try await pets(library())
+            let harness = FloatingPetC1Harness()
+            let coordinator = harness.coordinator(pets)
+            defer { coordinator.shutdown(); pets.shutdown() }
+            coordinator.setEnabled(true)
+            try await waitUntil { coordinator.isShowing }
+            let frame = try XCTUnwrap(coordinator.surfaceFrame)
+            let pointer = CGPoint(x: frame.midX, y: frame.minY + frame.height * 0.75)
+            harness.buttonDown = true
+            XCTAssertTrue(coordinator.floatingPetDragBegan(at: pointer))
+            harness.pointer = CGPoint(x: pointer.x - 40, y: pointer.y)
+            coordinator.floatingPetDragMoved(to: harness.pointer)
+            harness.time = harness.time.addingTimeInterval(stage == "hold" ? 1.8 : 0.04)
+            if stage == "landing" {
+                harness.buttonDown = false
+                coordinator.floatingPetDragEnded(at: harness.pointer)
+                harness.time = harness.time.addingTimeInterval(0.04)
+            }
+            XCTAssertNotNil(coordinator.content.dragMotion, stage)
+            harness.reducesMotion = true
+            XCTAssertTrue(coordinator.dragMotionTransform(at: harness.time).isIdentity, "Immediate Reduce Motion gate: \(stage)")
+            harness.reduceMotionChanges.send(())
+            try await drain()
+            XCTAssertNil(coordinator.content.dragMotion, stage)
+            let placed = coordinator.surfaceFrame
+            harness.reducesMotion = false
+            harness.reduceMotionChanges.send(())
+            try await drain()
+            harness.deliverOldMotionTicks()
+            XCTAssertNil(coordinator.content.dragMotion, "No old-motion resume: \(stage)")
+            XCTAssertEqual(coordinator.surfaceFrame, placed)
+            if coordinator.isDragging {
+                harness.pointer.x -= 5
+                coordinator.floatingPetDragMoved(to: harness.pointer)
+                XCTAssertNil(coordinator.content.dragMotion, "More travel in this same drag must not recreate it: \(stage)")
+                harness.buttonDown = false
+                coordinator.floatingPetDragEnded(at: harness.pointer)
+            }
+            harness.time = harness.time.addingTimeInterval(2)
+            harness.tick()
+            XCTAssertNil(coordinator.content.dragMotion, "No landing replay: \(stage)")
+            XCTAssertTrue(coordinator.dragMotionTransform(at: harness.time).isIdentity)
+            XCTAssertEqual(harness.activeMotionTicks.count, 1)
+            XCTAssertEqual(harness.activeActivityTickCount, 1)
+            XCTAssertTrue(harness.activeCueDeadlines.isEmpty)
+            XCTAssertEqual(harness.defaults.writes.filter { $0.key == FloatingPetPreference.placementKey }.count, 1)
+        }
+    }
+
+    @MainActor
+    func testDragMotionHiddenOcclusionSheetDisplaySizeAndShutdownCancelHeldOrLandingWithoutReplay() async throws {
+        for released in [false, true] {
+            for reason in ["hidden", "occlusion", "sheet", "display", "size", "shutdown"] {
+                let store = try await library()
+                let replacement = try await store.publish(
+                    FloatingPetC1Fixture.package(name: "Replacement synthetic pet", sparse: true), source: .localArchive,
+                    usageConfirmedAt: FloatingPetC1Harness.epoch, select: false
+                )
+                let pets = try await pets(store)
+                let harness = FloatingPetC1Harness()
+                let coordinator = harness.coordinator(pets)
+                defer { coordinator.shutdown(); pets.shutdown() }
+                coordinator.setEnabled(true)
+                try await waitUntil { coordinator.isShowing }
+                let frame = try XCTUnwrap(coordinator.surfaceFrame)
+                let image = try XCTUnwrap(coordinator.content.sheet?.image)
+                let pointer = CGPoint(x: frame.midX, y: frame.minY + frame.height * 0.75)
+                harness.buttonDown = true
+                XCTAssertTrue(coordinator.floatingPetDragBegan(at: pointer))
+                harness.pointer = CGPoint(x: pointer.x - 40, y: pointer.y + 12)
+                coordinator.floatingPetDragMoved(to: harness.pointer)
+                harness.time = harness.time.addingTimeInterval(0.04)
+                if released {
+                    harness.buttonDown = false
+                    coordinator.floatingPetDragEnded(at: harness.pointer)
+                    harness.time = harness.time.addingTimeInterval(0.04)
+                }
+                XCTAssertFalse(coordinator.dragMotionTransform(at: harness.time).isIdentity)
+                let saved = coordinator.savedPlacement
+                let placementWrites = harness.defaults.writes.filter { $0.key == FloatingPetPreference.placementKey }.count
+                let oldMotionDate = harness.time
+                switch reason {
+                case "hidden": coordinator.setEnabled(false)
+                case "occlusion": coordinator.content.isOccluded = true
+                case "sheet":
+                    pets.select(replacement.id)
+                    try await waitUntil {
+                        coordinator.content.sheet != nil && coordinator.content.sheet?.image !== image
+                    }
+                case "display":
+                    harness.displays = [FloatingPetC1Harness.display(1, x: -100)]
+                    harness.screenChanged()
+                case "size": coordinator.setSize(.small)
+                default: coordinator.shutdown()
+                }
+                try await drain()
+                XCTAssertNil(coordinator.content.dragMotion, "\(reason), released=\(released)")
+                XCTAssertTrue(coordinator.dragMotionTransform(at: oldMotionDate).isIdentity)
+                XCTAssertEqual(coordinator.savedPlacement, saved, "Cancellation must not save a partial drag")
+                if reason == "hidden" || reason == "shutdown" {
+                    assertHidden(coordinator, harness)
+                } else if reason == "display" || reason == "size" {
+                    XCTAssertFalse(coordinator.isDragging)
+                }
+                switch reason {
+                case "hidden": coordinator.setEnabled(true)
+                case "occlusion": coordinator.content.isOccluded = false
+                case "display":
+                    harness.displays = [FloatingPetC1Harness.display(1, x: 0)]
+                    harness.screenChanged()
+                case "size": coordinator.setSize(.medium)
+                default: break
+                }
+                try await drain()
+                harness.time = harness.time.addingTimeInterval(2)
+                harness.deliverOldTicks()
+                harness.deliverOldMotionTicks()
+                if !coordinator.isDragging {
+                    coordinator.floatingPetDragMoved(to: .zero)
+                    coordinator.floatingPetDragEnded(at: .zero)
+                } else {
+                    harness.pointer.x -= 5
+                    coordinator.floatingPetDragMoved(to: harness.pointer)
+                }
+                try await drain()
+                XCTAssertNil(coordinator.content.dragMotion, "Recovery/late callbacks cannot resume: \(reason), released=\(released)")
+                XCTAssertTrue(coordinator.dragMotionTransform(at: harness.time).isIdentity)
+                XCTAssertEqual(coordinator.savedPlacement, saved)
+                XCTAssertEqual(harness.defaults.writes.filter { $0.key == FloatingPetPreference.placementKey }.count,
+                               placementWrites, "No replay or cancelled-session placement write")
+            }
+        }
+    }
+
+    @MainActor
+    func testDragMotionNewPressCancelsLandingAndOnlyNewThresholdStartsFreshPickup() async throws {
+        let pets = try await pets(library())
+        let harness = FloatingPetC1Harness()
+        let coordinator = harness.coordinator(pets)
+        defer { coordinator.shutdown(); pets.shutdown() }
+        coordinator.setEnabled(true)
+        try await waitUntil { coordinator.isShowing }
+        let frame = try XCTUnwrap(coordinator.surfaceFrame)
+        let pointer = CGPoint(x: frame.midX, y: frame.midY)
+        harness.buttonDown = true
+        XCTAssertTrue(coordinator.floatingPetDragBegan(at: pointer))
+        harness.pointer = CGPoint(x: pointer.x - 30, y: pointer.y + 20)
+        coordinator.floatingPetDragMoved(to: harness.pointer)
+        harness.time = harness.time.addingTimeInterval(0.05)
+        coordinator.floatingPetDragEnded(at: harness.pointer)
+        harness.time = harness.time.addingTimeInterval(0.09)
+        XCTAssertFalse(coordinator.dragMotionTransform(at: harness.time).isIdentity)
+        let saved = coordinator.savedPlacement
+        let home = coordinator.surfaceFrame
+        let oldPickup = try XCTUnwrap(coordinator.content.dragMotion?.pickedUpAt)
+        let nextPress = harness.pointer
+        XCTAssertTrue(coordinator.floatingPetDragBegan(at: nextPress))
+        XCTAssertNil(coordinator.content.dragMotion)
+        XCTAssertTrue(coordinator.dragMotionTransform(at: harness.time).isIdentity)
+        coordinator.floatingPetDragMoved(to: CGPoint(x: nextPress.x - 2, y: nextPress.y))
+        XCTAssertNil(coordinator.content.dragMotion, "A new click cannot resume the interrupted landing")
+        XCTAssertEqual(coordinator.surfaceFrame, home)
+        harness.time = harness.time.addingTimeInterval(0.01)
+        coordinator.floatingPetDragMoved(to: CGPoint(x: nextPress.x - 3, y: nextPress.y))
+        XCTAssertEqual(coordinator.content.dragMotion?.pickedUpAt, harness.time)
+        XCTAssertNotEqual(coordinator.content.dragMotion?.pickedUpAt, oldPickup)
+        XCTAssertNil(coordinator.content.dragMotion?.releasedAt)
+        XCTAssertFalse(coordinator.dragMotionTransform(at: harness.time).isIdentity)
+        XCTAssertEqual(coordinator.savedPlacement, saved)
+        XCTAssertEqual(harness.defaults.writes.filter { $0.key == FloatingPetPreference.placementKey }.count, 1)
     }
 
     @MainActor
@@ -4040,6 +4778,757 @@ private final class FloatingPetC1Surface: FloatingPetSurface {
     func close() { closeCount += 1 }
 }
 
+extension FloatingPetC1Tests {
+    @MainActor
+    func testActivityLogRealHeaderDesktopAndAccentShareOnlyTheActualObservation() async throws {
+        let pets = try await pets(library())
+        let h = FloatingPetC1Harness()
+        let log = PetActivityLogStore()
+        let desktop = h.coordinator(pets, activityLog: log)
+        let requests = HeaderActivityExpressionRequests()
+        let defaults = FloatingPetC1Defaults(initialValues: [PresentationPreferences.petExpressionsKey: true])
+        let expressions = PetExpressionController(
+            inputs: .init(
+                snapshots: h.activityChanges.map { [unowned h] _ in
+                    PetExpressionSnapshot(frame: h.frame, generatedAt: h.generatedAt ?? h.time,
+                                          backfillInProgress: h.backfillInProgress)
+                }.eraseToAnyPublisher(),
+                completionReactions: { [unowned h] in h.completionReactions },
+                surfaceVisible: { [unowned desktop] in desktop.isShowing },
+                dragging: { [unowned desktop] in desktop.isDragging },
+                statusAllowsAccent: { [unowned h] date in
+                    let state = PetActivityResolver.resolve(
+                        frame: h.frame, generatedAt: h.generatedAt, pollIntervalSeconds: h.pollInterval, now: date
+                    ).state
+                    return state != .waiting && state != .failed
+                },
+                changes: h.activityChanges.eraseToAnyPublisher()
+            ),
+            floatingContent: desktop.content,
+            requester: { event, _ in await requests.request(event) },
+            defaults: defaults, now: { [unowned h] in h.time }, activityLog: log
+        )
+        defer { expressions.shutdown(); desktop.shutdown(); pets.shutdown() }
+        desktop.setEnabled(true)
+        try await waitUntil { desktop.isShowing }
+        var header = PetHeaderRhythm()
+        let baseline = PetExpressionSnapshot(
+            frame: h.frame, generatedAt: h.time, backfillInProgress: false
+        )
+        header.observe(
+            baseline, factualState: .running, completionReactions: false, canAnimate: false,
+            now: h.time, reactionCooldown: 15, ambientInterval: nil, log: log,
+            random: { _ in XCTFail("A baseline cannot sample resting life"); return 9 }
+        )
+        h.activityChanges.send(())
+        try await drain()
+        XCTAssertTrue(log.log.entries.isEmpty)
+        XCTAssertEqual(requests.calls.count, 0)
+        try await publishLive(.workStarted, token: 1, after: 1, in: h)
+        let live = PetExpressionSnapshot(frame: h.frame, generatedAt: h.time, backfillInProgress: false)
+        let tickRegistrations = h.tickerIntervals
+        let motionRegistrations = h.motionIntervals
+        header.observe(
+            live, factualState: .running, completionReactions: false, canAnimate: true,
+            now: h.time, reactionCooldown: 15, ambientInterval: nil, log: log,
+            random: { _ in XCTFail("An activity cue cannot invent resting life"); return 9 }
+        )
+        try await drain()
+        let observations = log.log.entries.filter { $0.stage == .observed }
+        XCTAssertEqual(observations.count, 1)
+        let observation = try XCTUnwrap(observations.first)
+        XCTAssertEqual(observation.event, .observed(.workStarted))
+        XCTAssertEqual(observation.surface, .watcher)
+        for surface in [PetActivityLogSurface.header, .desktop, .shared] {
+            let entries = log.log.entries.filter { $0.surface == surface }
+            let expected: [PetActivityLogEvent] = surface == .shared
+                ? [.accentRequested(.workStarted), .accentAnswered(.accent(.focus)), .accentShown(.focus)]
+                : [.reactionChosen(.workStarted, considered: 1), .reactionStarted(.running)]
+            XCTAssertEqual(entries.map(\.event), expected, "\(surface)")
+            XCTAssertTrue(entries.allSatisfy {
+                $0.sequence > observation.sequence && $0.links == [observation.sequence] && $0.unlinkedSources == 0
+            }, "Async consumers link to the observation already recorded, without imposing consumer order")
+        }
+        XCTAssertEqual(header.displayedCue?.row, .running)
+        let desktopCue = desktop.content.acknowledgment
+        XCTAssertEqual(desktopCue?.row, .running)
+        XCTAssertEqual(expressions.overlay?.expression, .focus)
+        XCTAssertEqual(requests.calls, [.workStarted])
+        header.disappear(now: h.time.addingTimeInterval(0.5), log: log)
+        XCTAssertEqual(log.log.entries.last?.event, .reactionStopped(.hidden))
+        XCTAssertEqual(log.log.entries.last?.surface, .header)
+        XCTAssertEqual(log.log.entries.last?.links, [observation.sequence])
+        let saved = log.log.entries
+        header.disappear(now: h.time.addingTimeInterval(0.5), log: log)
+        for _ in 0..<20 {
+            header.observe(
+                live, factualState: .running, completionReactions: false, canAnimate: false,
+                now: h.time.addingTimeInterval(0.6), reactionCooldown: 15, ambientInterval: nil, log: log
+            )
+        }
+        try await drain()
+        XCTAssertEqual(log.log.entries, saved)
+        XCTAssertNil(header.displayedCue)
+        XCTAssertTrue(header.rhythm.reports.isEmpty, "The real header seam drains its reports")
+        XCTAssertEqual(desktop.content.acknowledgment, desktopCue, "Header disappearance cannot stop the desktop")
+        XCTAssertEqual(expressions.overlay?.expression, .focus)
+        XCTAssertEqual(requests.calls.count, 1)
+        XCTAssertEqual(h.tickerIntervals, tickRegistrations)
+        XCTAssertEqual(h.motionIntervals, motionRegistrations)
+        XCTAssertEqual(h.frame, live.frame)
+    }
+
+    @MainActor
+    func testActivityLogRealHeaderDisappearanceClearsPausedRestAndActiveCueExactlyOnce() throws {
+        let log = PetActivityLogStore()
+        var header = PetHeaderRhythm()
+        var draws = 0
+        let origin = FloatingPetC1Harness.epoch
+        let empty = PetActivityFrame(sessions: [], ingestionPaused: false)
+        for seconds in [0.0, 5, 10, 15, 20] {
+            let now = origin.addingTimeInterval(seconds)
+            header.observe(
+                .init(frame: empty, generatedAt: now, backfillInProgress: false), factualState: .idle,
+                completionReactions: false, canAnimate: true, now: now,
+                reactionCooldown: 15, ambientInterval: 20, log: log,
+                random: { _ in draws += 1; return 9 }
+            )
+        }
+        XCTAssertEqual(log.log.entries.map(\.event), [.restingStarted(seconds: 9)])
+        let at = origin.addingTimeInterval(24)
+        let event = PetLiveEvent(kind: .workAdded, at: at, token: 1)
+        log.observeLiveEvents([event])
+        let observation = try XCTUnwrap(log.log.entries.last)
+        let snapshot = PetExpressionSnapshot(
+            frame: .init(sessions: [], ingestionPaused: false, liveEvents: [event]),
+            generatedAt: at, backfillInProgress: false
+        )
+        header.observe(
+            snapshot, factualState: .running, completionReactions: false, canAnimate: true,
+            now: at, reactionCooldown: 15, ambientInterval: 20, log: log,
+            random: { _ in draws += 1; return 9 }
+        )
+        XCTAssertEqual(header.displayedCue?.row, .running)
+        XCTAssertNotNil(header.resumingCue)
+        XCTAssertEqual(log.log.entries.last?.event, .restingPaused)
+        header.disappear(now: at.addingTimeInterval(1), log: log)
+        XCTAssertEqual(log.log.entries.suffix(2).map(\.event), [
+            .reactionStopped(.hidden), .restingStopped(.hidden)
+        ])
+        XCTAssertEqual(log.log.entries.suffix(2).map(\.links), [[observation.sequence], []])
+        XCTAssertTrue(log.log.entries.suffix(2).allSatisfy { $0.surface == .header && $0.unlinkedSources == 0 })
+        let saved = log.log.entries
+        header.disappear(now: at.addingTimeInterval(1), log: log)
+        header.observe(
+            snapshot, factualState: .running, completionReactions: false, canAnimate: false,
+            now: at.addingTimeInterval(2), reactionCooldown: 15, ambientInterval: 20, log: log
+        )
+        XCTAssertEqual(log.log.entries, saved)
+        XCTAssertNil(header.displayedCue)
+        XCTAssertNil(header.resumingCue)
+        XCTAssertNil(header.rhythm.nextDeadline(after: at.addingTimeInterval(2)))
+        XCTAssertEqual(draws, 1)
+    }
+
+    @MainActor
+    func testActivityLogWalkDragRoamOffAndRelocationGiveOneExactReason() async throws {
+        let cases: [(String, PetActivityLogEvent)] = [
+            ("drag", .walkPaused(.pointer)),
+            ("roam-off", .walkStopped(.settingChanged)),
+            ("relocation", .walkStopped(.placementChanged))
+        ]
+        for (gate, expected) in cases {
+            let pets = try await pets(library())
+            let h = FloatingPetC1Harness()
+            h.companionExpectations = true
+            h.frequency = .frequent
+            let log = PetActivityLogStore()
+            let c = h.coordinator(pets, activityLog: log)
+            defer { c.shutdown(); pets.shutdown() }
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            c.setRoams(true)
+            try await startCompanionWalk(c, h)
+            let activity = h.frame
+            let ticks = h.tickerIntervals
+            let motionTicks = h.motionIntervals
+            let writes = h.defaults.writes.count
+            let oldMovement = try XCTUnwrap(h.activeMotionTicks.first {
+                h.motionIntervals[$0.key] == FloatingPetClock.roamInterval
+            }?.value)
+            switch gate {
+            case "drag":
+                let frame = try XCTUnwrap(c.surfaceFrame)
+                h.buttonDown = true
+                XCTAssertTrue(c.floatingPetDragBegan(at: CGPoint(x: frame.midX, y: frame.midY)))
+            case "roam-off": c.setRoams(false)
+            default: c.setSize(.large)
+            }
+            try await drain()
+            XCTAssertEqual(log.log.entries.map(\.event), [.walkStarted, expected], gate)
+            let settled = c.surfaceFrame
+            for _ in 0..<3 { oldMovement(); h.tick(); h.activityChanges.send(()) }
+            try await drain()
+            XCTAssertEqual(log.log.entries.map(\.event), [.walkStarted, expected], "No repeat reason for \(gate)")
+            XCTAssertEqual(c.surfaceFrame, settled, "No stale-tick movement at the unchanged policy time")
+            XCTAssertEqual(h.frame, activity, "A walk gate cannot fabricate Copilot categories")
+            XCTAssertTrue(log.log.entries.allSatisfy {
+                $0.origin == .walk && $0.surface == .desktop && $0.links.isEmpty && $0.unlinkedSources == 0
+            })
+            XCTAssertEqual(h.tickerIntervals, ticks)
+            XCTAssertEqual(h.motionIntervals, motionTicks)
+            XCTAssertEqual(h.defaults.writes.count, writes + (gate == "drag" ? 0 : 1))
+            XCTAssertTrue(h.activeCueDeadlines.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testActivityLogManualDragRoamOffAndStartingStatusCancelExactlyOnce() async throws {
+        let cases: [(String, PetActivityLogReason)] = [
+            ("drag", .pointer), ("roam-off", .settingChanged), ("starting", .statusRow)
+        ]
+        for (gate, reason) in cases {
+            let pets = try await pets(library())
+            let h = FloatingPetC1Harness()
+            h.companionExpectations = true
+            h.frequency = .frequent
+            let log = PetActivityLogStore()
+            let c = h.coordinator(pets, activityLog: log)
+            defer { c.shutdown(); pets.shutdown() }
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            c.setRoams(true)
+            XCTAssertTrue(c.playAction(.review))
+            let frame = try XCTUnwrap(c.surfaceFrame)
+            let activity = h.frame
+            let oldEnd = try XCTUnwrap(h.oldTicks.last)
+            let ticks = h.tickerIntervals
+            let motionTicks = h.motionIntervals
+            switch gate {
+            case "drag":
+                h.buttonDown = true
+                XCTAssertTrue(c.floatingPetDragBegan(at: CGPoint(x: frame.midX, y: frame.midY)))
+            case "roam-off": c.setRoams(false)
+            default:
+                h.generatedAt = nil // The genuine starting-health resolver path.
+                h.activityChanges.send(())
+            }
+            try await drain()
+            let expected: [PetActivityLogEvent] = [.manualStarted(.review), .manualStopped(.review, reason)]
+            XCTAssertEqual(log.log.entries.map(\.event), expected, gate)
+            XCTAssertNil(c.playingAction)
+            XCTAssertNil(c.content.acknowledgment)
+            XCTAssertEqual(c.content.state, gate == "starting" ? .waiting : .idle)
+            for _ in 0..<3 { oldEnd(); h.tick(); h.activityChanges.send(()) }
+            try await drain()
+            XCTAssertEqual(log.log.entries.map(\.event), expected, "Cancelled end callbacks cannot fabricate a finish")
+            XCTAssertEqual(c.surfaceFrame, frame)
+            XCTAssertEqual(h.frame, activity)
+            XCTAssertTrue(log.log.entries.allSatisfy {
+                $0.origin == .manual && $0.links.isEmpty && $0.unlinkedSources == 0
+            })
+            XCTAssertEqual(h.tickerIntervals, ticks)
+            XCTAssertEqual(h.motionIntervals, motionTicks)
+            XCTAssertTrue(h.activeCueDeadlines.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testActivityLogRefusedActionsReportBusyPointerStatusAndReactionWithoutSideEffects() async throws {
+        let cases: [(String, PetActivityLogReason)] = [
+            ("busy", .busy), ("pointer", .pointer),
+            ("starting", .statusRow), ("reaction", .reactionPlaying)
+        ]
+        // `.unsupported` cannot be reached with valid app input: every
+        // PetAnimationState is an Actions row 0...8 and both atlas versions
+        // contain those rows. Do not fabricate an invalid enum/sheet here.
+        for (gate, reason) in cases {
+            let pets = try await pets(
+                library(), transport: gate == "busy" ? FloatingPetC1HeldTransport.self : FloatingPetC1BlockedTransport.self
+            )
+            let h = FloatingPetC1Harness()
+            let log = PetActivityLogStore()
+            let c = h.coordinator(pets, activityLog: log)
+            defer {
+                if gate == "busy" { FloatingPetC1HeldTransport.fail() }
+                c.shutdown()
+                pets.shutdown()
+            }
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            switch gate {
+            case "busy":
+                pets.urlText = "https://petdex.dev/pets/synthetic-pet"
+                pets.lookUp() // Intercepted by the existing in-process held URLProtocol.
+                try await waitUntil { FloatingPetC1HeldTransport.isHolding && pets.isBusy }
+            case "pointer":
+                let frame = try XCTUnwrap(c.surfaceFrame)
+                h.buttonDown = true
+                XCTAssertTrue(c.floatingPetDragBegan(at: CGPoint(x: frame.midX, y: frame.midY)))
+            case "starting":
+                h.generatedAt = nil
+                h.activityChanges.send(())
+            default: try await publishLive(.workStarted, token: 1, after: 1, in: h)
+            }
+            try await drain()
+            let previous = log.log.entries
+            let cue = c.content.acknowledgment
+            let frame = c.surfaceFrame
+            let activity = h.frame
+            let ticks = h.tickerIntervals
+            let motionTicks = h.motionIntervals
+            let defaults = h.defaults.values as NSDictionary
+            XCTAssertFalse(c.playAction(.review), gate)
+            let refusal = try XCTUnwrap(log.log.entries.last)
+            XCTAssertEqual(refusal.event, .manualNotStarted(.review, reason))
+            XCTAssertEqual(refusal.surface, .desktop)
+            XCTAssertTrue(refusal.links.isEmpty, "A refused manual press must not attach to a nearby Copilot cue")
+            XCTAssertEqual(refusal.unlinkedSources, 0)
+            for _ in 0..<20 { _ = c.actionAvailability(); h.tick() }
+            h.activityChanges.send(())
+            try await drain()
+            XCTAssertEqual(log.log.entries, previous + [refusal], "One press, one refusal, no repeated polling log")
+            XCTAssertNil(c.playingAction)
+            XCTAssertEqual(c.content.acknowledgment, cue)
+            XCTAssertEqual(c.surfaceFrame, frame)
+            XCTAssertEqual(h.frame, activity)
+            XCTAssertEqual(h.tickerIntervals, ticks)
+            XCTAssertEqual(h.motionIntervals, motionTicks)
+            XCTAssertEqual(h.defaults.values as NSDictionary, defaults)
+            XCTAssertEqual(log.log.entries.filter { $0.stage == .observed }.count, gate == "reaction" ? 1 : 0)
+        }
+    }
+
+    @MainActor
+    func testActivityLogManualStartRefusalFinishAndEarlyCancelHaveNoPerTickRows() async throws {
+        let store = try await library()
+        let pets = try await pets(store)
+        let h = FloatingPetC1Harness()
+        let log = PetActivityLogStore()
+        let c = h.coordinator(pets, activityLog: log)
+        defer { c.shutdown(); pets.shutdown() }
+        XCTAssertFalse(c.playAction(.review))
+        XCTAssertEqual(log.log.entries.map(\.event), [.manualNotStarted(.review, .hidden)])
+        XCTAssertTrue(h.activeTicks.isEmpty)
+        XCTAssertTrue(h.activeMotionTicks.isEmpty)
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        let archive = await store.snapshot
+        log.clearEntries()
+        XCTAssertTrue(c.playAction(.review))
+        XCTAssertEqual(c.content.acknowledgment?.row, .review)
+        XCTAssertFalse(c.playAction(.jumping))
+        let registrations = h.tickerIntervals.count
+        let writes = h.defaults.writes.count
+        let before = log.log.entries
+        for _ in 0..<100 { h.tick(); h.tickMotion(interval: FloatingPetClock.probeFarInterval) }
+        XCTAssertEqual(log.log.entries, before)
+        XCTAssertEqual(h.tickerIntervals.count, registrations)
+        h.tickCue(after: 3)
+        XCTAssertEqual(log.log.entries.map(\.event), [
+            .manualStarted(.review), .manualNotStarted(.jumping, .actionPlaying), .manualFinished(.review)
+        ])
+        XCTAssertNil(c.playingAction)
+        XCTAssertTrue(h.activeCueDeadlines.isEmpty)
+        h.reducesMotion = true
+        XCTAssertFalse(c.playAction(.runningLeft))
+        XCTAssertEqual(log.log.entries.last?.event, .manualNotStarted(.runningLeft, .reduceMotion))
+        h.reducesMotion = false
+        XCTAssertTrue(c.playAction(.runningLeft))
+        let home = try XCTUnwrap(c.surfaceFrame)
+        let oldEnd = try XCTUnwrap(h.oldTicks.last)
+        h.tickMotion(after: 0.1, interval: FloatingPetClock.roamInterval)
+        XCTAssertEqual(c.surfaceFrame?.minX ?? 0, home.minX - 4, accuracy: 0.00001)
+        XCTAssertEqual(log.log.entries.last?.event, .manualStarted(.runningLeft), "Movement frames are not log events")
+        let running = c.playingAction
+        log.clearEntries()
+        XCTAssertEqual(c.playingAction, running, "Clear only clears history, not Actions")
+        XCTAssertEqual(h.defaults.writes.count, writes)
+        c.setEnabled(false)
+        XCTAssertEqual(log.log.entries.map(\.event), [.manualStopped(.runningLeft, .hidden)])
+        h.time = h.time.addingTimeInterval(10)
+        oldEnd()
+        h.deliverOldTicks()
+        h.deliverOldMotionTicks()
+        XCTAssertEqual(log.log.entries.count, 1, "Cancelled finite callbacks cannot later claim a full finish")
+        XCTAssertTrue(log.log.entries.allSatisfy { $0.origin == .manual && $0.links.isEmpty })
+        let after = await store.snapshot
+        XCTAssertEqual(after, archive)
+        assertHidden(c, h)
+    }
+
+    @MainActor
+    func testActivityLogDesktopRoutingDeduplicatesClearAndReportsActualCooldownAndBlockedState() async throws {
+        let pets = try await pets(library())
+        let h = FloatingPetC1Harness()
+        let log = PetActivityLogStore()
+        let c = h.coordinator(pets, activityLog: log)
+        defer { c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        try await publishLive(.workStarted, token: 1, after: 1, in: h)
+        XCTAssertEqual(log.log.entries.map(\.event), [
+            .observed(.workStarted), .reactionChosen(.workStarted, considered: 1), .reactionStarted(.running)
+        ])
+        XCTAssertEqual(log.log.entries.suffix(2).map(\.links), [[1], [1]])
+        XCTAssertEqual(c.content.acknowledgment?.row, .running)
+        let cue = c.content.acknowledgment
+        let registrations = h.tickerIntervals.count
+        let saved = log.log.entries
+        for _ in 0..<100 { h.activityChanges.send(()) }
+        try await drain()
+        XCTAssertEqual(log.log.entries, saved)
+        XCTAssertEqual(h.tickerIntervals.count, registrations)
+        log.clearEntries()
+        XCTAssertEqual(c.content.acknowledgment, cue)
+        h.tickCue(after: 3)
+        h.activityChanges.send(())
+        try await drain()
+        XCTAssertTrue(log.log.entries.isEmpty, "Retained source token cannot replay after Clear or cue expiry")
+        try await publishLive(.workAdded, token: 2, after: 1, in: h)
+        XCTAssertEqual(log.log.entries.map(\.event), [
+            .observed(.workAdded), .reactionChosen(.workAdded, considered: 1), .reactionSkipped(.cooldown)
+        ])
+        XCTAssertNil(c.content.acknowledgment)
+        h.reducesMotion = true
+        try await publishLive(.sessionOpened, token: 3, after: 1, in: h)
+        XCTAssertEqual(log.log.entries.suffix(2).map(\.event), [
+            .observed(.sessionOpened), .reactionSkipped(.cannotAnimate)
+        ])
+        h.reducesMotion = false
+        h.time = h.time.addingTimeInterval(20)
+        h.generatedAt = h.time
+        h.tick()
+        XCTAssertNil(c.content.acknowledgment)
+        XCTAssertEqual(log.log.entries.filter { $0.stage == .applied }.count, 0, "Recovery cannot apply a refused event")
+        XCTAssertEqual(h.activeActivityTickCount, 1)
+        XCTAssertTrue(h.activeCueDeadlines.isEmpty)
+    }
+
+    @MainActor
+    func testActivityLogRealWalkPauseResumeAndArrivalOnlyLogTransitionsNotMovementFrames() async throws {
+        let pets = try await pets(library())
+        let h = FloatingPetC1Harness()
+        h.companionExpectations = true
+        h.frequency = .frequent
+        let log = PetActivityLogStore()
+        let c = h.coordinator(pets, activityLog: log)
+        defer { c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        c.setRoams(true)
+        try await startCompanionWalk(c, h)
+        XCTAssertEqual(log.log.entries.map(\.event), [.walkStarted])
+        XCTAssertEqual(c.content.state, .runningLeft)
+        let target = c.roam.phase
+        let paused = c.surfaceFrame
+        let draws = h.randomRanges
+        try await publishLive(.workAdded, token: 1, after: 0.4, in: h)
+        XCTAssertEqual(log.log.entries.map(\.event), [
+            .walkStarted, .observed(.workAdded), .reactionChosen(.workAdded, considered: 1),
+            .reactionStarted(.running), .walkPaused(.reactionPlaying)
+        ])
+        XCTAssertFalse(c.isRoaming)
+        XCTAssertEqual(c.roam.phase, target)
+        XCTAssertEqual(log.log.entries.filter { $0.origin == .copilot }.map(\.stage), [.observed, .interpreted, .applied])
+        h.tickCue(after: 3)
+        XCTAssertEqual(log.log.entries.last?.event, .walkResumed)
+        XCTAssertTrue(c.isRoaming)
+        companionStep(after: 0.2, in: h)
+        XCTAssertEqual(c.surfaceFrame, paused, "Resume cannot integrate the paused gap")
+        let count = log.log.entries.count
+        companionStep(after: 0.1, in: h)
+        XCTAssertNotEqual(c.surfaceFrame, paused)
+        XCTAssertEqual(log.log.entries.count, count)
+        for _ in 0..<30 { companionStep(after: 0.2, in: h) }
+        XCTAssertEqual(log.log.entries.filter { $0.origin == .walk }.map(\.event), [
+            .walkStarted, .walkPaused(.reactionPlaying), .walkResumed, .walkFinished
+        ])
+        XCTAssertTrue(log.log.entries.filter { $0.origin == .walk }.allSatisfy {
+            $0.surface == .desktop && $0.links.isEmpty && $0.unlinkedSources == 0
+        })
+        XCTAssertEqual(h.randomRanges.filter { $0 == 0...1 }.count, draws.filter { $0 == 0...1 }.count)
+        XCTAssertEqual(h.activeActivityTickCount, 1)
+        XCTAssertEqual(h.activeMotionTicks.count, 2)
+        XCTAssertTrue(h.activeCueDeadlines.isEmpty)
+        XCTAssertFalse(h.defaults.writes.contains { $0.key == FloatingPetPreference.placementKey })
+    }
+
+    @MainActor
+    func testActivityLogSpontaneousLifePauseAndSuppressionNeverPretendToBeCopilot() async throws {
+        let pets = try await pets(library())
+        let h = FloatingPetC1Harness()
+        h.companionExpectations = true
+        h.frequency = .frequent
+        h.companionCoin = 0.5
+        h.ambientLife = 9
+        let log = PetActivityLogStore()
+        let c = h.coordinator(pets, activityLog: log)
+        defer { c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        c.setRoams(true)
+        companionStep(in: h)
+        companionStep(after: 6, in: h)
+        XCTAssertEqual(log.log.entries.map(\.event), [.restingStarted(seconds: 9)])
+        XCTAssertEqual(c.content.acknowledgment?.row, .idle)
+        XCTAssertTrue(h.frame.liveEvents.isEmpty)
+        XCTAssertEqual(h.ambientSamples, 1)
+        try await publishLive(.workAdded, token: 1, after: 4, in: h)
+        XCTAssertEqual(log.log.entries.last?.event, .restingPaused)
+        XCTAssertNotNil(c.content.resumingCue)
+        let draws = h.randomRanges
+        h.tickCue(after: 3)
+        XCTAssertEqual(c.content.acknowledgment?.row, .idle)
+        XCTAssertEqual(h.randomRanges, draws)
+        h.reducesMotion = true
+        h.reduceMotionChanges.send(())
+        try await drain()
+        XCTAssertEqual(log.log.entries.filter { $0.origin == .resting }.map(\.event), [
+            .restingStarted(seconds: 9), .restingPaused, .restingStopped(.cannotAnimate)
+        ])
+        XCTAssertTrue(log.log.entries.filter { $0.origin == .resting }.allSatisfy { $0.links.isEmpty })
+        XCTAssertFalse(log.log.entries.contains { $0.origin == .walk })
+        XCTAssertNil(c.content.acknowledgment)
+        let saved = log.log.entries
+        for _ in 0..<100 { h.tick() }
+        XCTAssertEqual(log.log.entries, saved)
+        XCTAssertEqual(h.ambientSamples, 1)
+        XCTAssertTrue(h.activeCueDeadlines.isEmpty)
+    }
+
+    @MainActor
+    func testIntegrationLoggedDragLandingActionAndNewPickupKeepMotionAndJournalIndependent() async throws {
+        let pets = try await pets(library())
+        let h = FloatingPetC1Harness()
+        let log = PetActivityLogStore()
+        let c = h.coordinator(pets, activityLog: log)
+        defer { c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        let frame = try XCTUnwrap(c.surfaceFrame)
+        let press = CGPoint(x: frame.midX, y: frame.midY)
+        let activity = h.frame
+        let timers = h.tickerIntervals
+        let motionTimers = h.motionIntervals
+        h.buttonDown = true
+        XCTAssertTrue(c.floatingPetDragBegan(at: press))
+        h.pointer = CGPoint(x: press.x - 40, y: press.y + 12)
+        c.floatingPetDragMoved(to: h.pointer)
+        h.time = h.time.addingTimeInterval(0.05)
+        let beforeRelease = c.dragMotionTransform(at: h.time)
+        XCTAssertFalse(beforeRelease.isIdentity)
+        h.buttonDown = false
+        c.floatingPetDragEnded(at: h.pointer)
+        let landing = try XCTUnwrap(c.content.dragMotion)
+        XCTAssertEqual(landing.releasedAt, h.time)
+        assertDragTransform(c.dragMotionTransform(at: h.time), equals: beforeRelease)
+        let saved = try XCTUnwrap(c.savedPlacement)
+        let dropped = c.surfaceFrame
+        XCTAssertEqual(h.defaults.writes.filter { $0.key == FloatingPetPreference.placementKey }.count, 1)
+        XCTAssertTrue(log.log.entries.isEmpty, "Pickup and landing are visual, not Copilot or manual activity")
+        XCTAssertEqual(h.tickerIntervals, timers)
+        XCTAssertEqual(h.motionIntervals, motionTimers)
+
+        // The real pointer probe releases capture once the pointer leaves.
+        h.pointer = CGPoint(x: 100, y: 100)
+        h.tickMotion(interval: FloatingPetClock.probeFarInterval)
+        h.tickMotion(interval: FloatingPetClock.probeNearInterval)
+        XCTAssertFalse(c.capturesPointer)
+        XCTAssertTrue(c.playAction(.review), "A landing must not block an otherwise available Actions press")
+        XCTAssertNil(c.content.dragMotion, "Actions must cancel the landing immediately")
+        let oldEnd = try XCTUnwrap(h.oldTicks.last)
+        XCTAssertEqual(log.log.entries.map(\.event), [.manualStarted(.review)])
+        let nextPress = CGPoint(x: try XCTUnwrap(dropped).midX, y: try XCTUnwrap(dropped).midY)
+        h.buttonDown = true
+        XCTAssertTrue(c.floatingPetDragBegan(at: nextPress))
+        let expected: [PetActivityLogEvent] = [.manualStarted(.review), .manualStopped(.review, .pointer)]
+        XCTAssertEqual(log.log.entries.map(\.event), expected)
+        XCTAssertNil(c.playingAction)
+        XCTAssertNil(c.content.dragMotion, "A new press starts from rest, not the cancelled landing")
+        c.floatingPetDragMoved(to: CGPoint(x: nextPress.x - 2, y: nextPress.y))
+        XCTAssertNil(c.content.dragMotion)
+        h.time = h.time.addingTimeInterval(0.01)
+        h.pointer = CGPoint(x: nextPress.x - 12, y: nextPress.y)
+        c.floatingPetDragMoved(to: h.pointer)
+        XCTAssertEqual(c.content.dragMotion?.pickedUpAt, h.time)
+        XCTAssertNil(c.content.dragMotion?.releasedAt)
+        XCTAssertEqual(c.savedPlacement, saved, "Only release may persist the new drag")
+        h.buttonDown = false
+        c.floatingPetDragEnded(at: h.pointer)
+        XCTAssertEqual(c.content.dragMotion?.releasedAt, h.time)
+        let secondDrop = c.surfaceFrame
+        h.time = h.time.addingTimeInterval(4)
+        h.generatedAt = h.time
+        oldEnd()
+        h.deliverOldTicks()
+        h.deliverOldMotionTicks()
+        XCTAssertNil(c.content.dragMotion)
+        XCTAssertTrue(c.dragMotionTransform(at: h.time).isIdentity)
+        XCTAssertEqual(c.surfaceFrame, secondDrop)
+        XCTAssertEqual(log.log.entries.map(\.event), expected, "Late action callbacks cannot invent a finish or drag rows")
+        XCTAssertTrue(log.log.entries.allSatisfy {
+            $0.origin == .manual && $0.surface == .desktop && $0.links.isEmpty && $0.unlinkedSources == 0
+        })
+        XCTAssertEqual(h.defaults.writes.filter { $0.key == FloatingPetPreference.placementKey }.count, 2)
+        XCTAssertEqual(h.frame, activity)
+        XCTAssertTrue(h.activeCueDeadlines.isEmpty)
+    }
+
+    @MainActor
+    func testIntegrationLoggedResetScreensAndHideCancelLandingOrActionWithOneExactReason() async throws {
+        for stage in ["landing", "action"] {
+            for gate in ["reset", "screens", "hide"] {
+                let store = try await library()
+                let pets = try await pets(store)
+                let h = FloatingPetC1Harness()
+                h.defaults.values = [
+                    FloatingPetPreference.enabledKey: true,
+                    FloatingPetPreference.placementKey: ["displayID": 1, "anchorX": 0.5, "anchorY": 0.5]
+                ]
+                let log = PetActivityLogStore()
+                let c = h.coordinator(pets, activityLog: log)
+                defer { c.shutdown(); pets.shutdown() }
+                try await waitUntil { c.isShowing }
+                let archive = await store.snapshot
+                let activity = h.frame
+                if stage == "landing" {
+                    let frame = try XCTUnwrap(c.surfaceFrame)
+                    let press = CGPoint(x: frame.midX, y: frame.midY)
+                    h.buttonDown = true
+                    XCTAssertTrue(c.floatingPetDragBegan(at: press))
+                    h.pointer = CGPoint(x: press.x - 40, y: press.y + 12)
+                    c.floatingPetDragMoved(to: h.pointer)
+                    h.time = h.time.addingTimeInterval(0.05)
+                    h.buttonDown = false
+                    c.floatingPetDragEnded(at: h.pointer)
+                    XCTAssertNotNil(c.content.dragMotion?.releasedAt)
+                    XCTAssertFalse(c.dragMotionTransform(at: h.time).isIdentity)
+                    XCTAssertTrue(log.log.entries.isEmpty)
+                } else {
+                    XCTAssertTrue(c.playAction(.runningLeft))
+                    h.tickMotion(after: 0.1, interval: FloatingPetClock.roamInterval)
+                }
+                let saved = try XCTUnwrap(c.savedPlacement)
+                let writes = h.defaults.writes.filter { $0.key == FloatingPetPreference.placementKey }.count
+                let oldTicks = h.oldTicks
+                let oldMotionTicks = h.oldMotionTicks
+                switch gate {
+                case "reset": c.resetPosition()
+                case "screens":
+                    h.displays = [FloatingPetC1Harness.display(1, x: -100)]
+                    h.screenChanged()
+                default: c.setEnabled(false)
+                }
+                try await drain()
+                let expected: [PetActivityLogEvent] = stage == "landing" ? [] : [
+                    .manualStarted(.runningLeft),
+                    .manualStopped(.runningLeft, gate == "hide" ? .hidden : .placementChanged)
+                ]
+                XCTAssertEqual(log.log.entries.map(\.event), expected, "\(stage), \(gate)")
+                XCTAssertNil(c.content.dragMotion, "\(stage), \(gate)")
+                XCTAssertTrue(c.dragMotionTransform(at: h.time).isIdentity)
+                XCTAssertNil(c.playingAction)
+                XCTAssertFalse(c.isDragging)
+                XCTAssertEqual(c.savedPlacement, gate == "reset" ? nil : saved)
+                XCTAssertTrue(h.activeCueDeadlines.isEmpty)
+                if gate == "hide" {
+                    assertHidden(c, h)
+                    c.setEnabled(true)
+                    try await waitUntil { c.isShowing }
+                }
+                let settled = c.surfaceFrame
+                h.time = h.time.addingTimeInterval(4)
+                h.generatedAt = h.time
+                oldTicks.forEach { $0() }
+                oldMotionTicks.forEach { $0() }
+                c.floatingPetDragMoved(to: .zero)
+                c.floatingPetDragEnded(at: .zero)
+                h.tick()
+                XCTAssertNil(c.content.dragMotion, "No cancellation recovery or stale-callback replay")
+                XCTAssertEqual(c.surfaceFrame, settled)
+                XCTAssertEqual(log.log.entries.map(\.event), expected, "One cancellation, never a later finish")
+                XCTAssertEqual(h.defaults.writes.filter { $0.key == FloatingPetPreference.placementKey }.count,
+                               writes + (gate == "reset" ? 1 : 0))
+                XCTAssertEqual(h.frame, activity)
+                let after = await store.snapshot
+                XCTAssertEqual(after, archive)
+            }
+        }
+    }
+
+    @MainActor
+    func testActivityLogEnabledAndAbsentCoordinatorParityIncludesTicksDrawsAndManualMovement() async throws {
+        let plainPets = try await pets(library())
+        let loggedPets = try await pets(library())
+        let plain = FloatingPetC1Harness()
+        let logged = FloatingPetC1Harness()
+        for h in [plain, logged] { h.companionExpectations = true; h.frequency = .frequent }
+        let log = PetActivityLogStore()
+        let a = plain.coordinator(plainPets)
+        let b = logged.coordinator(loggedPets, activityLog: log)
+        defer { a.shutdown(); b.shutdown(); plainPets.shutdown(); loggedPets.shutdown() }
+        a.setEnabled(true)
+        b.setEnabled(true)
+        try await waitUntil { a.isShowing && b.isShowing }
+        func assertParity(file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertEqual(a.surfaceFrame, b.surfaceFrame, file: file, line: line)
+            XCTAssertEqual(a.content.state, b.content.state, file: file, line: line)
+            XCTAssertEqual(a.content.acknowledgment, b.content.acknowledgment, file: file, line: line)
+            XCTAssertEqual(a.content.resumingCue, b.content.resumingCue, file: file, line: line)
+            XCTAssertEqual(a.roam.phase, b.roam.phase, file: file, line: line)
+            XCTAssertEqual(a.roam.offset, b.roam.offset, file: file, line: line)
+            XCTAssertEqual(plain.tickerIntervals, logged.tickerIntervals, file: file, line: line)
+            XCTAssertEqual(plain.motionIntervals, logged.motionIntervals, file: file, line: line)
+            XCTAssertEqual(plain.randomRanges, logged.randomRanges, file: file, line: line)
+            XCTAssertEqual(plain.presentationDates, logged.presentationDates, file: file, line: line)
+            XCTAssertEqual(plain.activeCueDeadlines, logged.activeCueDeadlines, file: file, line: line)
+            XCTAssertEqual(plain.activeMotionTicks.count, logged.activeMotionTicks.count, file: file, line: line)
+            XCTAssertEqual(plain.defaults.values as NSDictionary, logged.defaults.values as NSDictionary, file: file, line: line)
+            XCTAssertEqual(plain.frame, logged.frame, file: file, line: line)
+        }
+        assertParity()
+        a.setRoams(true)
+        b.setRoams(true)
+        try await startCompanionWalk(a, plain)
+        try await startCompanionWalk(b, logged)
+        assertParity()
+        try await publishLive(.workAdded, token: 1, after: 0.4, in: plain)
+        try await publishLive(.workAdded, token: 1, after: 0.4, in: logged)
+        assertParity()
+        plain.tickCue(after: 3)
+        logged.tickCue(after: 3)
+        companionStep(after: 0.1, in: plain)
+        companionStep(after: 0.1, in: logged)
+        assertParity()
+        XCTAssertTrue(a.playAction(.runningRight))
+        XCTAssertTrue(b.playAction(.runningRight))
+        plain.tickMotion(after: 0.1, interval: FloatingPetClock.roamInterval)
+        logged.tickMotion(after: 0.1, interval: FloatingPetClock.roamInterval)
+        assertParity()
+        XCTAssertFalse(log.log.entries.isEmpty)
+        log.clearEntries()
+        assertParity()
+        plain.tickCue(after: 3)
+        logged.tickCue(after: 3)
+        assertParity()
+        XCTAssertEqual(plain.activeActivityTickCount, 1)
+        XCTAssertEqual(logged.activeActivityTickCount, 1)
+        // The existing blocked URLProtocol makes any transport request fail.
+        // No expression controller/model requester is installed or needed.
+    }
+}
+
+@MainActor
+private final class HeaderActivityExpressionRequests {
+    private(set) var calls: [PetExpressionEvent] = []
+
+    func request(_ event: PetExpressionEvent) async -> PetExpression? {
+        calls.append(event)
+        return .focus
+    }
+}
+
 @MainActor
 private final class FloatingPetC1Harness {
     nonisolated static let epoch = Date(timeIntervalSince1970: 1_700_000_000)
@@ -4103,7 +5592,13 @@ private final class FloatingPetC1Harness {
         return FloatingPetDisplay(id: id, frame: area, visibleFrame: area)
     }
 
-    func coordinator(_ pets: PetController) -> FloatingPetCoordinator {
+    func coordinator(_ pets: PetController, activityLog: PetActivityLogStore? = nil) -> FloatingPetCoordinator {
+        if let activityLog {
+            activityLog.observeLiveEvents(frame.liveEvents)
+            activityLog.observeLiveEvents(from: activityChanges
+                .map { [weak self] _ in self?.frame.liveEvents ?? [] }
+                .eraseToAnyPublisher())
+        }
         let changes = activityChanges.handleEvents(
             receiveSubscription: { [weak self] _ in self?.activitySubscriptions += 1 },
             receiveCancel: { [weak self] in self?.activitySubscriptions -= 1 }
@@ -4186,7 +5681,8 @@ private final class FloatingPetC1Harness {
                     return range.lowerBound
                 },
                 roaming: Self.roaming
-            )
+            ),
+            activityLog: activityLog
         )
     }
 
@@ -4232,18 +5728,22 @@ private enum FloatingPetC1Fixture {
 
     static func package(
         name: String = "Synthetic floating pet", damaged: Bool = false, sparse: Bool = false,
-        rhythmRows: Bool = false
+        rhythmRows: Bool = false, faintEdges: Bool = false
     ) throws -> ValidatedPetPackage {
         let png: Data
         if damaged {
             png = Data([1])
-        } else if sparse || rhythmRows {
+        } else if sparse || rhythmRows || faintEdges {
             var pixels: [(row: Int, frame: Int, x: Int, y: Int, alpha: UInt8)] = []
             for row in 0..<PetAtlasVersion.v1.rows {
                 for frame in 0..<PetAtlas.columns {
                     for y in 96..<128 {
                         let xs = rhythmRows && row == PetAnimationState.running.row ? 16..<48 : 80..<112
                         for x in xs { pixels.append((row, frame, x, y, 255)) }
+                    }
+                    if faintEdges {
+                        pixels.append((row, frame, 0, 0, 10))
+                        pixels.append((row, frame, 191, 207, 26))
                     }
                 }
             }

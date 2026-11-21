@@ -117,6 +117,13 @@ typealias PetExpressionSleeper = @Sendable (TimeInterval) async -> Void
 ///   request, drops pending work and clears the accent.
 /// - Memory only: the ephemeral timeline (`PetExpressionTimeline`) is
 ///   cleared on every switch; only the engine choice is stored.
+/// - Activity log (optional `activityLog`): only actual decisions on events
+///   this controller accepted (no accent attempted and why, a request
+///   started, its validated answer — `none` and "no valid answer" told apart,
+///   never the model's text or the prompt — an accent set on the shared
+///   accent state, a cancellation, logged once, after which the late answer
+///   is never shown, and an accent cleared early). Entries link only to the
+///   observations of the batch that started them.
 @MainActor
 final class PetExpressionController: ObservableObject {
     static let cooldown: TimeInterval = 10
@@ -137,6 +144,7 @@ final class PetExpressionController: ObservableObject {
     private let defaults: UserDefaults
     private let now: @MainActor () -> Date
     private weak var floatingContent: FloatingPetContent?
+    private let activityLog: PetActivityLogStore?
 
     private var detector = PetTransitionDetector()
     private(set) var timeline = PetExpressionTimeline()
@@ -145,8 +153,13 @@ final class PetExpressionController: ObservableObject {
         let event: PetExpressionEvent
         let prompt: String
         let detectedAt: Date
+        /// Anonymous live tokens of its batch (activity log links only).
+        var liveTokens: [UInt64] = []
     }
     private var pending: Candidate?
+    /// Live tokens of the in-flight request until its outcome or its
+    /// cancellation is logged (so a cancellation is logged once).
+    private var loggedRequestTokens: [UInt64]?
     /// Set until the request task has really returned (also after cancel).
     private var inFlight: Task<Void, Never>?
     private var drainTask: Task<Void, Never>?
@@ -167,10 +180,12 @@ final class PetExpressionController: ObservableObject {
             try? await Task.sleep(nanoseconds: UInt64(max(seconds, 0) * 1_000_000_000))
         },
         defaults: UserDefaults = .standard,
-        now: @escaping @MainActor () -> Date = { Date() }
+        now: @escaping @MainActor () -> Date = { Date() },
+        activityLog: PetActivityLogStore? = nil
     ) {
         self.inputs = inputs
         self.floatingContent = floatingContent
+        self.activityLog = activityLog
         self.localModels = localModels
         requesterOverride = requester
         self.sleeper = sleeper
@@ -194,7 +209,7 @@ final class PetExpressionController: ObservableObject {
     func setProvider(_ value: PetExpressionProvider) {
         guard !isShutDown, value.isSelectable, value != provider else { return }
         PresentationPreferences.savePetExpressionProvider(value, defaults: defaults)
-        if isEnabled { stop() }
+        if isEnabled { stop(reason: .settingChanged) }
         provider = value
         localModels?.activate(provider: value)
         if isEnabled { start() }
@@ -204,7 +219,7 @@ final class PetExpressionController: ObservableObject {
     func shutdown() {
         guard !isShutDown else { return }
         isShutDown = true
-        stop()
+        stop(reason: .settingChanged)
         localModels?.shutdown()
     }
 
@@ -242,10 +257,10 @@ final class PetExpressionController: ObservableObject {
         }
     }
 
-    private func stop() {
+    private func stop(reason: PetActivityLogReason) {
         subscriptions.forEach { $0.cancel() }
         subscriptions = []
-        invalidate()
+        invalidate(reason: reason)
         timeline.removeAll()
         detector = PetTransitionDetector()
     }
@@ -256,18 +271,36 @@ final class PetExpressionController: ObservableObject {
 
     private func receive(_ snapshot: PetExpressionSnapshot) {
         guard isEnabled, !isShutDown else { return }
-        let events = detector.observe(snapshot, completionReactions: inputs.completionReactions())
+        let batch = detector.observeBatch(snapshot, completionReactions: inputs.completionReactions())
+        let events = batch.accepted.map(\.kind)
         guard let event = PetTransitionDetector.mostSignificant(events) else { return }
+        let tokens = batch.accepted.map(\.token)
         let at = now()
         // Collector order is kept; the timeline holds categories only.
         events.forEach { timeline.record($0, at: at) }
-        guard canPresent(at: at), currentRequester() != nil,
-              let prompt = PetExpressionPrompt.make(
+        guard canPresent(at: at) else {
+            audit(.accentSkipped(.notPresentable), at: at, tokens: tokens)
+            return
+        }
+        guard currentRequester() != nil else {
+            audit(.accentSkipped(.modelUnavailable), at: at, tokens: tokens)
+            return
+        }
+        guard let prompt = PetExpressionPrompt.make(
                   event: event, status: detector.status,
                   sequence: timeline.sequence(now: at), recent: timeline.buckets(now: at)
-              ) else { return }
-        pending = Candidate(event: event, prompt: prompt, detectedAt: at)
+              ) else {
+            audit(.accentSkipped(.unknown), at: at, tokens: tokens)
+            return
+        }
+        if let replaced = pending { audit(.accentSkipped(.replaced), at: at, tokens: replaced.liveTokens) }
+        pending = Candidate(event: event, prompt: prompt, detectedAt: at, liveTokens: tokens)
         drain()
+    }
+
+    /// One activity-log entry on the shared accent state.
+    private func audit(_ event: PetActivityLogEvent, at date: Date, tokens: [UInt64] = []) {
+        activityLog?.record(event, surface: .shared, at: date, liveTokens: tokens)
     }
 
     /// Starts the pending event when allowed, or waits for the cooldown.
@@ -275,6 +308,8 @@ final class PetExpressionController: ObservableObject {
         guard let candidate = pending, inFlight == nil, !isShutDown else { return }
         let at = now()
         guard at.timeIntervalSince(candidate.detectedAt) <= Self.applyFreshness, canPresent(at: at) else {
+            let fresh = at.timeIntervalSince(candidate.detectedAt) <= Self.applyFreshness
+            audit(.accentSkipped(fresh ? .notPresentable : .expired), at: at, tokens: candidate.liveTokens)
             pending = nil
             return
         }
@@ -291,12 +326,15 @@ final class PetExpressionController: ObservableObject {
             return
         }
         guard let requester = currentRequester() else {
+            audit(.accentSkipped(.modelUnavailable), at: at, tokens: candidate.liveTokens)
             pending = nil
             return
         }
         pending = nil
         lastStartAt = at
         requestsStarted += 1
+        audit(.accentRequested(candidate.event), at: at, tokens: candidate.liveTokens)
+        loggedRequestTokens = candidate.liveTokens
         let current = generation
         inFlight = Task { [weak self] in
             let result = await requester(candidate.event, candidate.prompt)
@@ -308,10 +346,29 @@ final class PetExpressionController: ObservableObject {
         inFlight = nil
         defer { drain() }
         let at = now()
-        guard finished == generation, let expression = result, expression != .none,
-              at.timeIntervalSince(candidate.detectedAt) <= Self.applyFreshness,
-              canPresent(at: at) else { return }
+        // A cancelled request was logged once by `invalidate`; its late
+        // answer is never shown or logged.
+        guard finished == generation else { return }
+        loggedRequestTokens = nil
+        let tokens = candidate.liveTokens
+        let answer: PetActivityLogModelAnswer
+        switch result {
+        case nil: answer = .noValidAnswer
+        case .some(PetExpression.none): answer = .noAccent
+        case .some(let expression): answer = .accent(expression)
+        }
+        audit(.accentAnswered(answer), at: at, tokens: tokens)
+        guard let expression = result, expression != .none else { return }
+        guard at.timeIntervalSince(candidate.detectedAt) <= Self.applyFreshness else {
+            audit(.accentSkipped(.expired), at: at, tokens: tokens)
+            return
+        }
+        guard canPresent(at: at) else {
+            audit(.accentSkipped(.notPresentable), at: at, tokens: tokens)
+            return
+        }
         show(expression, at: at)
+        audit(.accentShown(expression), at: at, tokens: tokens)
     }
 
     private func show(_ expression: PetExpression, at: Date) {
@@ -330,12 +387,26 @@ final class PetExpressionController: ObservableObject {
     /// Something changed: drop everything that is no longer presentable.
     private func recheck() {
         guard isEnabled, !isShutDown else { return }
-        if !canPresent(at: now()) || currentRequester() == nil { invalidate() }
+        if !canPresent(at: now()) {
+            invalidate(reason: .notPresentable)
+        } else if currentRequester() == nil {
+            invalidate(reason: .modelUnavailable)
+        }
     }
 
     /// Cancels the request (its task still runs to completion before a new
-    /// one may start), drops pending work and clears the accent.
-    private func invalidate() {
+    /// one may start), drops pending work and clears the accent. `reason`
+    /// only describes it in the activity log.
+    private func invalidate(reason: PetActivityLogReason) {
+        if activityLog != nil {
+            let at = now()
+            if inFlight != nil, let tokens = loggedRequestTokens {
+                audit(.accentCancelled(reason), at: at, tokens: tokens)
+            }
+            if let dropped = pending { audit(.accentSkipped(reason), at: at, tokens: dropped.liveTokens) }
+            if overlay != nil { audit(.accentRemoved(reason), at: at) }
+        }
+        loggedRequestTokens = nil
         generation &+= 1
         inFlight?.cancel()
         pending = nil

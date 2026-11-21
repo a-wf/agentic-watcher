@@ -144,19 +144,27 @@ final class FloatingPetInteractionView: NSView {
 }
 
 /// Shared calm rest/live cue renderer, filling the panel (aspect-fit).
-/// Reduce Motion and occlusion suppress cues. No SwiftUI hit testing;
-/// pointer handling and factual roaming eligibility remain with AppKit.
+/// Reduce Motion and occlusion suppress cues and the drag motion. No
+/// SwiftUI hit testing; pointer handling and factual roaming eligibility
+/// remain with AppKit (its mask undoes the same drag-motion transform).
 struct FloatingPetView: View {
     @ObservedObject var content: FloatingPetContent
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { geometry in
-            PetSpriteView(
-                sheet: content.sheet, state: content.state, animate: !reduceMotion && !content.isOccluded,
-                acknowledgment: content.isDragging ? nil : content.acknowledgment,
-                resuming: content.isDragging ? nil : content.resumingCue
-            )
+            // Always the same wrapper (stable identity); with no motion its
+            // schedule has a single entry and the transform is identity.
+            let motion = reduceMotion || content.isOccluded ? nil : content.dragMotion
+            TimelineView(FloatingPetDragMotionSchedule(motion: motion)) { context in
+                PetSpriteView(
+                    sheet: content.sheet, state: content.state, animate: !reduceMotion && !content.isOccluded,
+                    acknowledgment: content.isDragging ? nil : content.acknowledgment,
+                    resuming: content.isDragging ? nil : content.resumingCue
+                )
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                    .transformEffect(motion?.swiftUITransform(at: context.date) ?? .identity)
+            }
                 .frame(width: geometry.size.width, height: geometry.size.height)
                 // Optional local-model accent; never during a drag.
                 .modifier(PetExpressionAccent(
@@ -166,5 +174,42 @@ struct FloatingPetView: View {
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+}
+
+/// Finite render schedule of the drag motion: one entry per
+/// `frameInterval` from now until the motion's `endDate` (which ends with
+/// the exact rest pose), then nothing — no frames while the pet rests, is
+/// held still with a settled sway, or has no motion (single entry).
+/// Low-frequency mode renders only the end.
+struct FloatingPetDragMotionSchedule: TimelineSchedule {
+    let motion: FloatingPetDragMotion?
+
+    func entries(from startDate: Date, mode: TimelineScheduleMode) -> Entries {
+        guard let motion, motion.endDate > startDate else {
+            return Entries(upcoming: startDate, end: startDate, interval: 0)
+        }
+        let interval = motion.configuration.frameInterval
+        guard mode != .lowFrequency, interval.isFinite, interval > 0 else {
+            return Entries(upcoming: motion.endDate, end: motion.endDate, interval: 0)
+        }
+        return Entries(upcoming: startDate, end: motion.endDate, interval: interval)
+    }
+
+    struct Entries: Sequence, IteratorProtocol {
+        var upcoming: Date?
+        let end: Date
+        let interval: TimeInterval
+
+        mutating func next() -> Date? {
+            guard let current = upcoming else { return nil }
+            if current >= end || interval <= 0 {
+                upcoming = nil
+            } else {
+                let following = current.addingTimeInterval(interval)
+                upcoming = following < end ? following : end
+            }
+            return current
+        }
     }
 }

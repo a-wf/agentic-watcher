@@ -14,13 +14,17 @@ import SwiftUI
 ///
 /// The controllers are injected as environment objects by the popover host
 /// (`CopilotAgentsMonitoringApp.swift`); navigation uses `AppModel.panelTab`.
+/// The rhythm and its activity-log reporting (surface "Header pet") live in
+/// `PetHeaderRhythm`, driven from the existing checks below; the log is read
+/// from the environment without observing it.
 struct PetHeaderButton: View {
     @ObservedObject var model: AppModel
     @EnvironmentObject private var pets: PetController
     @EnvironmentObject private var expressions: PetExpressionController
     let now: Date
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var rhythm = PetVisualRhythm()
+    @Environment(\.petActivityLog) private var activityLog
+    @State private var rhythm = PetHeaderRhythm()
 
     static let size = CGSize(width: 22, height: 24)
 
@@ -60,10 +64,7 @@ struct PetHeaderButton: View {
                            ? "Returns to the Agents page."
                            : "Shows the Pets page: load, select, hide or remove pets.")
         .onAppear { observeRhythm(canAnimate: false) }
-        .onDisappear {
-            rhythm.suspend()
-            rhythm.resetAmbient()
-        }
+        .onDisappear { rhythm.disappear(now: Date(), log: activityLog) }
         .onChange(of: model.snapshot?.generatedAt) { _ in observeRhythm(canAnimate: canAnimate) }
         .onChange(of: pets.popoverVisible) { _ in observeRhythm(canAnimate: false) }
         .onChange(of: pets.library.selectedID) { _ in observeRhythm(canAnimate: false) }
@@ -91,16 +92,9 @@ struct PetHeaderButton: View {
         rhythm.observe(
             Self.rhythmSnapshot(model: model), factualState: Self.presentation(model: model, now: date).state,
             completionReactions: model.petCompletionReactions, canAnimate: canAnimate, now: date,
-            reactionCooldown: model.petReactionFrequency.cooldown
-        )
-        observeAmbient(canAnimate: canAnimate, at: date)
-    }
-
-    private func observeAmbient(canAnimate: Bool, at date: Date = Date()) {
-        rhythm.observeAmbient(
-            interval: model.petReactionFrequency.ambientInterval,
-            factualState: Self.presentation(model: model, now: date).state,
-            canAnimate: canAnimate, now: date
+            reactionCooldown: model.petReactionFrequency.cooldown,
+            ambientInterval: model.petReactionFrequency.ambientInterval,
+            log: activityLog
         )
     }
 
@@ -133,6 +127,57 @@ struct PetHeaderButton: View {
             return "Pets, no pet shown, watcher \(presentation.headline)\(attention)"
         }
         return "Pet \(pet.displayName), watcher \(presentation.headline)\(attention). \(presentation.detail)"
+    }
+}
+
+/// The header pet's cue rhythm and its activity-log reporting, as one
+/// value the header keeps in `@State` (and tests can drive directly with
+/// their own clock, snapshots, random source and shared store).
+///
+/// `observe` is the header's existing check: the event rhythm, then the
+/// ambient check at the same `now` and factual state (the header resolves
+/// it once per check; `PetActivityResolver` is a pure function of the model
+/// and that date), then the decisions taken go to `log` as surface
+/// `.header`. `disappear` is the header leaving: the event cue, a held event
+/// and any ambient are cleared (reason "hidden"), then reported likewise.
+/// Nothing here schedules, observes or requests anything; without a log the
+/// reports are simply discarded.
+struct PetHeaderRhythm {
+    private(set) var rhythm = PetVisualRhythm(reportsTransitions: true)
+
+    var displayedCue: PetVisualAcknowledgment? { rhythm.displayedCue }
+    var resumingCue: PetVisualAcknowledgment? { rhythm.resumingCue }
+
+    @MainActor
+    mutating func observe(
+        _ snapshot: PetExpressionSnapshot?, factualState: PetAnimationState,
+        completionReactions: Bool, canAnimate: Bool, now: Date,
+        reactionCooldown: TimeInterval, ambientInterval: TimeInterval?,
+        log: PetActivityLogStore?,
+        random: (ClosedRange<Double>) -> Double = { Double.random(in: $0) }
+    ) {
+        rhythm.observe(
+            snapshot, factualState: factualState, completionReactions: completionReactions,
+            canAnimate: canAnimate, now: now, reactionCooldown: reactionCooldown
+        )
+        rhythm.observeAmbient(
+            interval: ambientInterval, factualState: factualState, canAnimate: canAnimate, now: now,
+            random: random
+        )
+        record(to: log)
+    }
+
+    @MainActor
+    mutating func disappear(now: Date, log: PetActivityLogStore?) {
+        rhythm.suspend(at: now, reason: .hidden)
+        rhythm.resetAmbient(at: now, reason: .hidden)
+        record(to: log)
+    }
+
+    @MainActor
+    private mutating func record(to log: PetActivityLogStore?) {
+        let reports = rhythm.takeReports()
+        log?.record(reports, surface: .header)
     }
 }
 
@@ -193,12 +238,15 @@ struct PetPageView: View {
     @EnvironmentObject private var pets: PetController
     @EnvironmentObject private var floatingPet: FloatingPetCoordinator
     @EnvironmentObject private var expressions: PetExpressionController
+    /// Passed on unobserved; only the log section observes it.
+    @Environment(\.petActivityLog) private var activityLog
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             PetManagerView(
                 model: model, pets: pets, floatingPet: floatingPet, expressions: expressions,
-                presentation: PetHeaderButton.presentation(model: model, now: context.date)
+                presentation: PetHeaderButton.presentation(model: model, now: context.date),
+                activityLog: activityLog
             )
         }
     }
@@ -213,6 +261,8 @@ struct PetManagerView: View {
     @ObservedObject var floatingPet: FloatingPetCoordinator
     @ObservedObject var expressions: PetExpressionController
     let presentation: PetActivityPresentation
+    /// The shared activity log shown under Actions (nil: section omitted).
+    var activityLog: PetActivityLogStore? = nil
     @State private var pendingRemoval: String?
 
     var body: some View {
@@ -224,6 +274,10 @@ struct PetManagerView: View {
                 current
                 Divider().overlay(Theme.stroke)
                 PetActionsSection(floatingPet: floatingPet)
+                if let activityLog {
+                    Divider().overlay(Theme.stroke)
+                    PetActivityLogSection(store: activityLog)
+                }
                 Divider().overlay(Theme.stroke)
                 libraryList
                     .disabled(pets.isBusy)

@@ -434,6 +434,304 @@ final class PetExpressionControllerC1Tests: XCTestCase {
     }
 }
 
+final class PetActivityLogControllerC1Tests: XCTestCase {
+    @MainActor
+    func testProviderSwitchAndDisableReportSettingChangedOnceForRequestOrShownAccent() async {
+        for provider in [PetExpressionProvider.off, .integratedQwen] {
+            for answered in [false, true] {
+                let log = PetActivityLogStore()
+                let h = ExpressionControllerHarness(activityLog: log)
+                h.publish()
+                await drainExpressionTasks()
+                h.advance(1)
+                h.publish([.workStarted])
+                await drainExpressionTasks()
+                let observation = log.log.entries.first?.sequence
+                if answered {
+                    h.requests.reply(0, .focus)
+                    await drainExpressionTasks()
+                    XCTAssertEqual(h.controller.overlay?.expression, .focus)
+                    XCTAssertTrue(h.delays.hasWait(2.5))
+                } else {
+                    XCTAssertTrue(h.controller.hasRequestInFlight)
+                }
+                let activity = h.snapshots.last?.frame
+                h.controller.setProvider(provider)
+                await drainExpressionTasks()
+                let expected: [PetActivityLogEvent] = answered
+                    ? [.accentRequested(.workStarted), .accentAnswered(.accent(.focus)),
+                       .accentShown(.focus), .accentRemoved(.settingChanged)]
+                    : [.accentRequested(.workStarted), .accentCancelled(.settingChanged)]
+                let shared = log.log.entries.filter { $0.surface == .shared }
+                XCTAssertEqual(shared.map(\.event), expected, "\(provider), answered=\(answered)")
+                XCTAssertEqual(shared.last?.links, answered ? [] : observation.map { [$0] })
+                XCTAssertTrue(shared.allSatisfy { $0.unlinkedSources == 0 })
+                XCTAssertNil(h.controller.overlay)
+                XCTAssertNil(h.content.expression)
+                XCTAssertEqual(h.content.state, .idle, "A provider switch cannot change the factual row")
+                XCTAssertFalse(h.delays.hasWait(2.5))
+                XCTAssertEqual(h.controller.timeline.count, 0)
+                XCTAssertEqual(h.controller.provider, provider)
+                XCTAssertEqual(PresentationPreferences.loadPetExpressionProvider(defaults: h.defaults), provider)
+                let saved = log.log.entries
+                h.controller.setProvider(provider) // Same choice is a no-op, not another cancellation.
+                h.change()
+                h.change()
+                await drainExpressionTasks()
+                if !answered {
+                    XCTAssertTrue(h.controller.hasRequestInFlight, "Cancellation must still join the actual request")
+                    h.requests.reply(0, .focus)
+                    await drainExpressionTasks()
+                    XCTAssertEqual(h.requests.cancelledAtReturn, [true])
+                }
+                h.publish() // Fresh baseline for a switched provider, never an event replay.
+                h.advance(11)
+                h.publish()
+                h.delays.wakeAll()
+                await drainExpressionTasks()
+                XCTAssertEqual(log.log.entries, saved, "Late answers, repeated settings and unchanged snapshots add nothing")
+                XCTAssertEqual(h.snapshots.last?.frame, activity)
+                XCTAssertEqual(h.controller.requestsStarted, 1)
+                XCTAssertEqual(h.requests.calls.count, 1)
+                XCTAssertEqual(h.requests.maximumActive, 1)
+                XCTAssertFalse(h.controller.hasRequestInFlight)
+                await h.finish()
+            }
+        }
+    }
+
+    @MainActor
+    func testInjectedNoneNilAndAccentProduceDistinctTruthfulOutcomesWithoutExtraRequests() async {
+        let answers: [PetExpression?] = [PetExpression.none, nil, .focus]
+        for answer in answers {
+            let log = PetActivityLogStore()
+            let h = ExpressionControllerHarness(activityLog: log)
+            h.publish()
+            await drainExpressionTasks()
+            XCTAssertTrue(log.log.entries.isEmpty)
+            h.advance(1)
+            h.publish([.workStarted])
+            await drainExpressionTasks()
+            XCTAssertEqual(log.log.entries.map(\.event), [.observed(.workStarted), .accentRequested(.workStarted)])
+            h.requests.reply(0, answer)
+            await drainExpressionTasks()
+            let expected: [PetActivityLogEvent]
+            switch answer {
+            case nil: expected = [.accentRequested(.workStarted), .accentAnswered(.noValidAnswer)]
+            case .some(PetExpression.none): expected = [.accentRequested(.workStarted), .accentAnswered(.noAccent)]
+            default: expected = [.accentRequested(.workStarted), .accentAnswered(.accent(.focus)), .accentShown(.focus)]
+            }
+            let shared = log.log.entries.filter { $0.surface == .shared }
+            XCTAssertEqual(shared.map(\.event), expected)
+            XCTAssertTrue(shared.allSatisfy { $0.links == [1] && $0.unlinkedSources == 0 })
+            XCTAssertEqual(h.controller.overlay?.expression, answer == .focus ? .focus : nil)
+            XCTAssertEqual(h.content.state, .idle)
+            let saved = log.log.entries
+            for _ in 0..<100 { h.publish(); h.change() }
+            await drainExpressionTasks()
+            XCTAssertEqual(h.controller.requestsStarted, 1)
+            XCTAssertEqual(h.requests.calls.count, 1)
+            XCTAssertEqual(h.requests.maximumActive, 1)
+            XCTAssertEqual(log.log.entries, saved)
+            if answer == .focus {
+                h.advance(2.5)
+                h.delays.wake(2.5)
+                await drainExpressionTasks()
+                XCTAssertNil(h.controller.overlay)
+                XCTAssertEqual(log.log.entries, saved, "Natural expiry does not fabricate an activity or early cancellation")
+            }
+            await h.finish()
+        }
+    }
+
+    @MainActor
+    func testRealValidatorLogsOnlyValidatedEnumNotRawOutputOrCandidatePrompt() async throws {
+        let secret = "SYNTHETIC_RAW_MODEL_OUTPUT_AND_CODE_PATH"
+        let transport = ControllerReplyTransport(bodies: [
+            ControllerReplyTransport.reply("focus"), ControllerReplyTransport.reply("none"),
+            ControllerReplyTransport.reply(secret)
+        ])
+        let client = OllamaExpressionClient(transport: .init { request, _ in await transport.send(request) })
+        let log = PetActivityLogStore()
+        let h = ExpressionControllerHarness(
+            requester: { event, prompt in await client.expression(for: event, prompt: prompt) }, activityLog: log
+        )
+        // Ensure synthetic requests and sleeps are released even if the
+        // real async validator does not settle within the bounded wait.
+        defer {
+            h.controller.shutdown()
+            h.requests.replyAll()
+            h.delays.wakeAll()
+            h.defaults.removePersistentDomain(forName: h.suiteName)
+        }
+        h.publish()
+        await drainExpressionTasks()
+        for index in 0..<3 {
+            h.advance(index == 0 ? 1 : 11)
+            h.publish([.workStarted])
+            await drainExpressionTasks()
+            // Main-queue barriers drain Combine; they do not guarantee that
+            // an independent async validator has finished. Keep policy time
+            // fixed until this actual request returns, rather than ageing
+            // its valid answer by advancing to the next synthetic event.
+            var finished = false
+            for _ in 0..<300 {
+                if h.controller.requestsStarted == index + 1 && !h.controller.hasRequestInFlight {
+                    finished = true
+                    break
+                }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertTrue(finished, "Injected real validator request \(index) did not settle")
+            guard finished else { return }
+            if index == 0 {
+                h.advance(2.5)
+                h.delays.wake(2.5)
+                await drainExpressionTasks()
+            }
+        }
+        let shared = log.log.entries.filter { $0.surface == .shared }
+        XCTAssertEqual(shared.map(\.event), [
+            .accentRequested(.workStarted), .accentAnswered(.accent(.focus)), .accentShown(.focus),
+            .accentRequested(.workStarted), .accentAnswered(.noAccent),
+            .accentRequested(.workStarted), .accentAnswered(.noValidAnswer)
+        ])
+        XCTAssertEqual(h.controller.requestsStarted, 3)
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 3)
+        let text = shared.map { $0.event.title + $0.event.detail }.joined()
+        XCTAssertFalse(text.contains(secret))
+        XCTAssertFalse(String(describing: log.log).contains(secret))
+        XCTAssertFalse(text.contains("oldest first"))
+        XCTAssertFalse(text.contains("work_started"))
+        await h.finish()
+    }
+
+    @MainActor
+    func testCancelledLateAnswerIsLoggedOnceAndClearKeepsRequestBaselineWithoutReplay() async {
+        let log = PetActivityLogStore()
+        let h = ExpressionControllerHarness(activityLog: log)
+        h.publish()
+        await drainExpressionTasks()
+        h.advance(1)
+        h.publish([.workStarted])
+        await drainExpressionTasks()
+        h.visible = false
+        h.change()
+        h.change()
+        await drainExpressionTasks()
+        XCTAssertEqual(log.log.entries.filter { $0.surface == .shared }.map(\.event), [
+            .accentRequested(.workStarted), .accentCancelled(.notPresentable)
+        ])
+        XCTAssertEqual(log.log.entries.last?.links, [1])
+        let cancelled = log.log.entries
+        h.requests.reply(0, .focus)
+        await drainExpressionTasks()
+        XCTAssertEqual(log.log.entries, cancelled, "Cancelled late output is neither logged as an answer nor shown")
+        XCTAssertNil(h.controller.overlay)
+        XCTAssertEqual(h.requests.cancelledAtReturn, [true])
+        h.restore()
+        h.advance(11)
+        h.publish([.workAdded])
+        await drainExpressionTasks()
+        XCTAssertEqual(h.controller.requestsStarted, 2)
+        let provider = h.controller.provider
+        let timeline = h.controller.timeline.sequence(now: h.clock)
+        let preferences = h.defaults.persistentDomain(forName: h.suiteName)! as NSDictionary
+        log.clearEntries()
+        XCTAssertTrue(h.controller.hasRequestInFlight)
+        XCTAssertEqual(h.controller.provider, provider)
+        XCTAssertEqual(h.controller.timeline.sequence(now: h.clock), timeline)
+        XCTAssertEqual(h.defaults.persistentDomain(forName: h.suiteName)! as NSDictionary, preferences)
+        h.publish()
+        await drainExpressionTasks()
+        XCTAssertTrue(log.log.entries.isEmpty)
+        h.requests.reply(1, .spark)
+        await drainExpressionTasks()
+        XCTAssertEqual(log.log.entries.map(\.event), [.accentAnswered(.accent(.spark)), .accentShown(.spark)])
+        XCTAssertTrue(log.log.entries.allSatisfy { $0.links.isEmpty && $0.unlinkedSources == 1 })
+        XCTAssertEqual(h.controller.overlay?.expression, .spark)
+        XCTAssertEqual(h.controller.requestsStarted, 2)
+        XCTAssertEqual(h.requests.maximumActive, 1)
+        await h.finish()
+    }
+
+    @MainActor
+    func testUnavailableOffAndNotPresentableGatesLaunchNothingAndDoNotInventModelAnswers() async {
+        for gate in 0..<3 {
+            let log = PetActivityLogStore()
+            let h = ExpressionControllerHarness(activityLog: log)
+            h.publish()
+            await drainExpressionTasks()
+            h.block(gate)
+            await drainExpressionTasks()
+            h.advance(1)
+            h.publish([.workStarted])
+            await drainExpressionTasks()
+            XCTAssertEqual(log.log.entries.map(\.event), [.observed(.workStarted), .accentSkipped(.notPresentable)])
+            XCTAssertEqual(h.controller.requestsStarted, 0)
+            XCTAssertTrue(h.requests.calls.isEmpty)
+            h.restore()
+            h.advance(1)
+            h.publish()
+            await drainExpressionTasks()
+            XCTAssertEqual(log.log.entries.count, 2, "Gate recovery cannot retry the event")
+            await h.finish()
+        }
+        let log = PetActivityLogStore()
+        let h = ExpressionControllerHarness(enabled: false, injectRequester: false, activityLog: log)
+        h.publish([.workStarted])
+        await drainExpressionTasks()
+        XCTAssertEqual(log.log.entries.map(\.event), [.observed(.workStarted)])
+        h.controller.setProvider(.appleIntelligence)
+        h.publish()
+        await drainExpressionTasks()
+        h.advance(1)
+        h.publish([.workAdded])
+        await drainExpressionTasks()
+        XCTAssertEqual(log.log.entries.last?.event, .accentSkipped(.modelUnavailable))
+        XCTAssertEqual(h.controller.requestsStarted, 0)
+        XCTAssertFalse(h.controller.hasRequestInFlight)
+        await h.finish()
+    }
+
+    @MainActor
+    func testPendingReplacementAndExpiryLogTheirOwnSourcesWithoutCooldownRetry() async {
+        let log = PetActivityLogStore()
+        let h = ExpressionControllerHarness(activityLog: log)
+        h.publish()
+        await drainExpressionTasks()
+        h.advance(1)
+        h.publish([.workStarted])
+        await drainExpressionTasks()
+        h.requests.reply(0, PetExpression.none)
+        await drainExpressionTasks()
+        h.advance(1)
+        h.publish([.sessionOpened])
+        await drainExpressionTasks()
+        let openingSequence = log.log.entries.last?.sequence
+        XCTAssertTrue(h.delays.hasWait(9))
+        h.advance(1)
+        h.publish([.subagentActive])
+        await drainExpressionTasks()
+        XCTAssertEqual(log.log.entries.last?.event, .accentSkipped(.replaced))
+        XCTAssertEqual(log.log.entries.last?.links, openingSequence.map { [$0] })
+        let activeSequence = log.log.entries.first { $0.event == .observed(.subagentActive) }?.sequence
+        h.advance(8)
+        h.delays.wake(9)
+        await drainExpressionTasks()
+        XCTAssertEqual(log.log.entries.last?.event, .accentSkipped(.expired))
+        XCTAssertEqual(log.log.entries.last?.links, activeSequence.map { [$0] })
+        XCTAssertEqual(h.controller.requestsStarted, 1)
+        let saved = log.log.entries
+        h.publish()
+        h.delays.wakeAll()
+        await drainExpressionTasks()
+        XCTAssertEqual(log.log.entries, saved)
+        await h.finish()
+    }
+}
+
 @MainActor
 private final class ExpressionControllerHarness {
     let suiteName = "PetExpression-controller-\(UUID().uuidString)"
@@ -456,10 +754,14 @@ private final class ExpressionControllerHarness {
     private var events: [PetLiveEvent] = []
     private(set) var snapshots: [PetExpressionSnapshot] = []
 
-    init(enabled: Bool = true, requester external: PetExpressionRequester? = nil, injectRequester: Bool = true) {
+    init(
+        enabled: Bool = true, requester external: PetExpressionRequester? = nil, injectRequester: Bool = true,
+        activityLog: PetActivityLogStore? = nil
+    ) {
         defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         if enabled { PresentationPreferences.savePetExpressions(true, defaults: defaults) }
+        activityLog?.observeLiveEvents(from: subject.map { $0.frame.liveEvents }.eraseToAnyPublisher())
         let requests = self.requests
         let delays = self.delays
         controller = PetExpressionController(
@@ -474,7 +776,7 @@ private final class ExpressionControllerHarness {
             floatingContent: content,
             requester: injectRequester ? (external ?? { event, prompt in await requests.request(event, prompt) }) : nil,
             sleeper: { seconds in await delays.sleep(seconds) },
-            defaults: defaults, now: { [weak self] in self?.clock ?? .distantPast }
+            defaults: defaults, now: { [weak self] in self?.clock ?? .distantPast }, activityLog: activityLog
         )
     }
 

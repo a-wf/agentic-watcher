@@ -135,23 +135,58 @@ public struct PetTransitionDetector: Sendable {
 
     /// New live events in collector order (empty for a baseline snapshot).
     public mutating func observe(_ snapshot: PetExpressionSnapshot, completionReactions: Bool) -> [PetExpressionEvent] {
+        observeBatch(snapshot, completionReactions: completionReactions).accepted.map(\.kind)
+    }
+
+    /// The same decision as `observe`, with the live events themselves (for
+    /// the activity log): `accepted` is exactly what `observe` returns, in
+    /// order; `ignored` holds the other events above the baseline, each with
+    /// the rule that dropped it. A baseline snapshot, or one not newer than
+    /// the previous, reports nothing (nothing new was consumed then).
+    public mutating func observeBatch(_ snapshot: PetExpressionSnapshot, completionReactions: Bool) -> PetTransitionBatch {
         let now = snapshot.generatedAt
-        if let previousAt, now <= previousAt { return [] }
+        if let previousAt, now <= previousAt { return PetTransitionBatch() }
         previousAt = now
         current = PetActivityDigest(frame: snapshot.frame, now: now)
         let newestToken = snapshot.frame.liveEvents.map(\.token).max()
         let baseline = lastToken
         lastToken = max(lastToken ?? 0, newestToken ?? 0)
-        guard let baseline, !snapshot.frame.ingestionPaused, !snapshot.backfillInProgress else { return [] }
-        return snapshot.frame.liveEvents
-            .filter { event in
-                let age = now.timeIntervalSince(event.at)
-                return event.token > baseline && age >= 0 && age <= Self.freshness
-                    && (completionReactions || event.kind != .subagentCompleted)
+        guard let baseline else { return PetTransitionBatch() }
+        let fresh = snapshot.frame.liveEvents.filter { $0.token > baseline }.sorted { $0.token < $1.token }
+        var batch = PetTransitionBatch()
+        guard !snapshot.frame.ingestionPaused, !snapshot.backfillInProgress else {
+            batch.ignored = fresh.map { PetIgnoredLiveEvent(event: $0, reason: .watcherNotCaughtUp) }
+            return batch
+        }
+        for event in fresh {
+            let age = now.timeIntervalSince(event.at)
+            if !(age >= 0 && age <= Self.freshness) {
+                batch.ignored.append(PetIgnoredLiveEvent(event: event, reason: .stale))
+            } else if !completionReactions && event.kind == .subagentCompleted {
+                batch.ignored.append(PetIgnoredLiveEvent(event: event, reason: .completionReactionsOff))
+            } else {
+                batch.accepted.append(event)
             }
-            .sorted { $0.token < $1.token }
-            .map(\.kind)
+        }
+        return batch
     }
+}
+
+/// One snapshot's new live events as a detector saw them (see
+/// `PetTransitionDetector.observeBatch`).
+public struct PetTransitionBatch: Sendable, Equatable {
+    /// New, fresh, eligible events in collector order.
+    public var accepted: [PetLiveEvent] = []
+    /// New events the detector's existing rules dropped.
+    public var ignored: [PetIgnoredLiveEvent] = []
+
+    public init() {}
+}
+
+/// A new live event a detector rule dropped, and that rule.
+public struct PetIgnoredLiveEvent: Sendable, Equatable {
+    public let event: PetLiveEvent
+    public let reason: PetActivityLogReason
 }
 
 /// Ephemeral recent-event context: at most `capacity` entries within

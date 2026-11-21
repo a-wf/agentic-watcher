@@ -7,6 +7,7 @@ app="$package_dir/build/$app_name"
 destination=""
 install=true
 release_version=""
+short_version="0.1.0"
 llama_runtime=""
 
 while [[ $# -gt 0 ]]; do
@@ -41,24 +42,26 @@ while [[ $# -gt 0 ]]; do
             ;;
         --release-version)
             if [[ $# -lt 2 || -z "$2" ]]; then
-                echo "Error: --release-version requires 0.1.0[-PRERELEASE]." >&2
+                echo "Error: --release-version requires 0.1.0[-PRERELEASE] or 0.2.0[-PRERELEASE]." >&2
                 exit 1
             fi
-            # Same policy as package-release.sh; no change to Apple's keys.
+            # Same explicitly supported cores and SemVer policy as package-release.sh.
             identifier='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
-            version_pattern="^0[.]1[.]0(-${identifier}([.]${identifier})*)?$"
+            version_pattern="^0[.](1|2)[.]0(-${identifier}([.]${identifier})*)?$"
             # Explicit ASCII makes the character count equal Swift's byte cap,
             # independent of the shell's locale.
             if [[ ! "$2" =~ $version_pattern || ${#2} -gt 128 ||
                   "$2" == *[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.-]* ]]; then
-                echo "Error: expected 0.1.0 with optional ASCII SemVer prerelease, at most 128 bytes (no v prefix or build metadata)." >&2
+                echo "Error: expected 0.1.0 or 0.2.0 with optional ASCII SemVer prerelease, at most 128 bytes (no v prefix or build metadata)." >&2
                 exit 1
             fi
             release_version="$2"
+            # Apple's short version is the numeric core, never a prerelease label.
+            short_version="${release_version%%-*}"
             shift 2
             ;;
         *)
-            echo "Usage: $0 [--dest DIR] [--no-install] [--release-version 0.1.0[-PRERELEASE]] [--llama-runtime ARCHIVE.zip]" >&2
+            echo "Usage: $0 [--dest DIR] [--no-install] [--release-version VERSION] [--llama-runtime ARCHIVE.zip]; VERSION: 0.1.0[-PRERELEASE] or 0.2.0[-PRERELEASE]" >&2
             exit 1
             ;;
     esac
@@ -104,7 +107,7 @@ cp "$icon" "$app/Contents/Resources/AppIcon.icns"
 /usr/libexec/PlistBuddy -c "Add :CFBundleExecutable string CopilotAgentsMonitoring" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string AppIcon.icns" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundlePackageType string APPL" "$app/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 0.1.0" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $short_version" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 1" "$app/Contents/Info.plist"
 if [[ -n "$release_version" ]]; then
     /usr/libexec/PlistBuddy -c "Add :AgenticWatcherReleaseVersion string $release_version" "$app/Contents/Info.plist"

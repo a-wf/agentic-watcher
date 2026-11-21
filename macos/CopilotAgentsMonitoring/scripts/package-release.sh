@@ -6,19 +6,21 @@ fail() {
     exit 1
 }
 
-# Deliberately tied to the installer's numeric bundle version/build. A different
-# release core requires an explicit installer/versioning change, not relabelling.
+# Deliberately tied to the installer's supported numeric bundle versions/build.
+# Any other release core requires an explicit installer/versioning change.
 version="${1:-0.1.0-beta.1}"
-[[ $# -le 1 ]] || fail "Usage: $0 [0.1.0[-PRERELEASE]]"
+[[ $# -le 1 ]] || fail "Usage: $0 [VERSION]; VERSION: 0.1.0[-PRERELEASE] or 0.2.0[-PRERELEASE] (default: 0.1.0-beta.1)"
 identifier='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
-version_pattern="^0[.]1[.]0(-${identifier}([.]${identifier})*)?$"
+version_pattern="^0[.](1|2)[.]0(-${identifier}([.]${identifier})*)?$"
 # Match ReleaseVersion's 128-byte cap before any build/output side effects.
 # Explicit ASCII makes the character count a byte count in every locale.
 [[ "$version" =~ $version_pattern && ${#version} -le 128 &&
    "$version" != *[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.-]* ]] ||
-    fail "Expected 0.1.0 with an optional ASCII SemVer prerelease, at most 128 bytes (no v prefix or build metadata)."
+    fail "Expected 0.1.0 or 0.2.0 with an optional ASCII SemVer prerelease, at most 128 bytes (no v prefix or build metadata)."
+# Derive Apple's numeric short version only after validating the release label.
+short_version="${version%%-*}"
 [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] ||
-    fail "Package this beta on a native Apple Silicon Mac (not under Rosetta)."
+    fail "Package this release on a native Apple Silicon Mac (not under Rosetta)."
 
 package_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 repo_dir="$(cd "$package_dir/../.." && pwd)"
@@ -55,7 +57,7 @@ expect_plist() {
 expect_plist CFBundleName "Agentic Watcher"
 expect_plist CFBundleExecutable CopilotAgentsMonitoring
 expect_plist CFBundlePackageType APPL
-expect_plist CFBundleShortVersionString 0.1.0
+expect_plist CFBundleShortVersionString "$short_version"
 expect_plist CFBundleVersion 1
 expect_plist AgenticWatcherReleaseVersion "$version"
 expect_plist LSMinimumSystemVersion 13.0
@@ -119,5 +121,5 @@ mv "$staging" "$release_dir"
 trap - EXIT
 echo "Archive: $release_dir/$archive"
 echo "Checksums: $release_dir/SHA256SUMS"
-echo "Bundle version: 0.1.0 (build 1); release label: v$version"
+echo "Bundle version: $short_version (build 1); release label: v$version"
 echo "Ad-hoc signed only; no installation, notarization, or publication performed."

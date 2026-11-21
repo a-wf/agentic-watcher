@@ -247,3 +247,335 @@ struct FloatingPetRoamState: Equatable {
         return min(max(value, range.lowerBound), range.upperBound)
     }
 }
+
+// MARK: - Drag motion ("picked up → held → put down")
+
+/// Timing and bounds of the purely visual drag motion (injectable through
+/// `FloatingPetMotionEnvironment.dragMotion`). It never moves the panel,
+/// never touches status, cues, events, rows or placement.
+struct FloatingPetDragMotionConfiguration: Equatable {
+    /// Pickup squash → straighten, from the moment the press becomes a drag.
+    var pickupDuration: TimeInterval = 0.24
+    /// On-the-spot landing squash → rebound after release; ends at rest.
+    var releaseDuration: TimeInterval = 0.36
+    /// Any remaining sway straightens within this time after release.
+    var swayFadeDuration: TimeInterval = 0.12
+    /// Lag spring: natural frequency (Hz) and damping ratio (underdamped,
+    /// clamped to 0.05...0.95), so a stopped hand gives one small settle.
+    var swayFrequency: Double = 1.7
+    var swayDamping: Double = 0.42
+    /// Tilt per point of horizontal lag (radians), before the soft limit.
+    var swayPerPoint: Double = 0.0026
+    /// Soft limit of the tilt (radians; ±6°): `max · tanh(raw / max)`.
+    var maximumSway: Double = 6 * Double.pi / 180
+    /// Hard bounds of the lag state (points, points per second): a jump or
+    /// flick can never wind the spring up beyond a short settle.
+    var maximumLag: Double = 160
+    var maximumLagSpeed: Double = 4000
+    /// Lag below which the sway counts as settled (points).
+    var settleLag: Double = 0.05
+    /// Render step of the finite SwiftUI schedule (seconds).
+    var frameInterval: TimeInterval = 1.0 / 60
+
+    static let standard = FloatingPetDragMotionConfiguration()
+}
+
+/// Pure, AppKit-free drag motion of the floating pet: a brief squash that
+/// straightens on an actual pickup, a gentle bounded sway driven only by
+/// the panel's own horizontal movement (a damped lag spring that settles
+/// once the hand stops), and a short on-the-spot squash/rebound after
+/// release that ends exactly at rest. Every value is a function of the
+/// injected dates, so the renderer (SwiftUI timeline) and the pointer mask
+/// (coordinator probe) evaluate the same transform.
+///
+/// Geometry is panel-local AppKit coordinates (origin bottom-left, as
+/// `FloatingPetOpacityMask.contains`). The transform is contained: the
+/// sprite's opaque bounds (or the whole cell) always stay inside the panel,
+/// so nothing is clipped and the panel frame never changes.
+struct FloatingPetDragMotion: Equatable {
+    struct Pose: Equatable {
+        var scaleX: CGFloat = 1
+        var scaleY: CGFloat = 1
+        /// Radians, counter-clockwise in AppKit coordinates.
+        var rotation: CGFloat = 0
+
+        static let identity = Pose()
+
+        var isIdentity: Bool {
+            abs(scaleX - 1) < 1e-4 && abs(scaleY - 1) < 1e-4 && abs(rotation) < 1e-5
+        }
+    }
+
+    let configuration: FloatingPetDragMotionConfiguration
+    let pickedUpAt: Date
+    /// Panel size the motion was made for.
+    let size: CGSize
+    /// Where the sprite was grabbed (sway pivot), panel-local.
+    let grab: CGPoint
+    /// Opaque bounds kept inside the panel (only ever grows), panel-local.
+    private(set) var contentBounds: CGRect
+    private(set) var releasedAt: Date?
+    /// Squash in progress at release (the landing starts from it: no jump).
+    private var releaseScaleX: CGFloat = 1
+    private var releaseScaleY: CGFloat = 1
+    /// Last panel `minX` (the "hand").
+    private var handX: CGFloat
+    /// Lag spring state (body minus hand, points) at `lagDate`.
+    private var lag: Double = 0
+    private var lagRate: Double = 0
+    private var lagDate: Date
+
+    /// Nil for unusable sizes or positions.
+    init?(
+        pickedUpAt: Date, size: CGSize, grab: CGPoint, handX: CGFloat, contentBounds: CGRect,
+        configuration: FloatingPetDragMotionConfiguration = .standard
+    ) {
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
+              grab.x.isFinite, grab.y.isFinite, handX.isFinite else { return nil }
+        self.configuration = configuration
+        self.pickedUpAt = pickedUpAt
+        self.size = size
+        self.grab = grab
+        self.handX = handX
+        self.lagDate = pickedUpAt
+        self.contentBounds = Self.sanitized(contentBounds, size: size)
+    }
+
+    // MARK: Input
+
+    /// The panel moved to `x` (its `minX`) at `date`. Only horizontal hand
+    /// movement drives the sway; ignored after release.
+    mutating func handMoved(to x: CGFloat, at date: Date) {
+        guard releasedAt == nil, x.isFinite else { return }
+        let at = max(date, lagDate)
+        let state = lagState(at: at)
+        let delta = Double(x - handX)
+        handX = x
+        // The body stays where it was in the world: the lag jumps by the
+        // hand's step; its rate is unchanged (the hand rests between events).
+        lag = Self.clamp(state.lag - delta, configuration.maximumLag)
+        lagRate = Self.clamp(state.rate, configuration.maximumLagSpeed)
+        lagDate = at
+    }
+
+    /// Starts the landing (once). The sway keeps its current tilt and fades.
+    mutating func release(at date: Date) {
+        guard releasedAt == nil else { return }
+        let at = max(date, pickedUpAt)
+        let squash = pickupScale(at: at)
+        releaseScaleX = squash.x
+        releaseScaleY = squash.y
+        releasedAt = at
+    }
+
+    /// Grows the contained bounds (e.g. the shown row changed).
+    mutating func include(contentBounds rect: CGRect) {
+        contentBounds = Self.sanitized(contentBounds.union(Self.sanitized(rect, size: size)), size: size)
+    }
+
+    // MARK: Output
+
+    /// After this the pose is identity until the next input (a new schedule).
+    var endDate: Date {
+        if let releasedAt { return releasedAt.addingTimeInterval(max(configuration.releaseDuration, 0)) }
+        let pickupEnd = pickedUpAt.addingTimeInterval(max(configuration.pickupDuration, 0))
+        return max(pickupEnd, settleDate)
+    }
+
+    /// From here the held sway is exactly zero until the next movement.
+    private var settleDate: Date {
+        lagDate.addingTimeInterval(settleTime())
+    }
+
+    /// The landing has fully played (the motion can be dropped).
+    func isFinished(at date: Date) -> Bool {
+        releasedAt != nil && date >= endDate
+    }
+
+    func pose(at date: Date) -> Pose {
+        var pose = Pose.identity
+        if let releasedAt, date >= releasedAt {
+            // Exactly at rest once the landing is over (same date as `endDate`).
+            guard date < endDate else { return .identity }
+            let elapsed = date.timeIntervalSince(releasedAt)
+            let scale = Self.keyframes(
+                Self.releaseKeys, start: CGPoint(x: releaseScaleX, y: releaseScaleY),
+                progress: Self.progress(elapsed, configuration.releaseDuration)
+            )
+            pose.scaleX = scale.x
+            pose.scaleY = scale.y
+            let fade = 1 - Self.smoothstep(Self.progress(elapsed, configuration.swayFadeDuration))
+            pose.rotation = sway(at: date) * CGFloat(fade)
+        } else {
+            let scale = pickupScale(at: date)
+            pose.scaleX = scale.x
+            pose.scaleY = scale.y
+            pose.rotation = sway(at: date)
+        }
+        return pose
+    }
+
+    /// Panel-local AppKit transform of the drawn cell: squash about the
+    /// feet (bottom centre of the opaque bounds), tilt about the grab point,
+    /// then contained in the panel. Identity at rest.
+    func transform(at date: Date) -> CGAffineTransform {
+        let pose = self.pose(at: date)
+        guard !pose.isIdentity else { return .identity }
+        let feet = CGPoint(x: contentBounds.midX, y: contentBounds.minY)
+        let squash = Self.about(feet, CGAffineTransform(scaleX: pose.scaleX, y: pose.scaleY))
+        let tilt = Self.about(grab, CGAffineTransform(rotationAngle: pose.rotation))
+        return Self.contained(
+            squash.concatenating(tilt), content: contentBounds, in: CGRect(origin: .zero, size: size)
+        )
+    }
+
+    /// `transform(at:)` in SwiftUI's top-left coordinates of the same panel
+    /// (for `transformEffect`).
+    func swiftUITransform(at date: Date) -> CGAffineTransform {
+        let transform = self.transform(at: date)
+        guard !transform.isIdentity else { return .identity }
+        let flip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: size.height)
+        return flip.concatenating(transform).concatenating(flip)
+    }
+
+    // MARK: Internals
+
+    private static let pickupKeys: [(t: Double, x: CGFloat, y: CGFloat)] = [
+        (0, 1, 1), (0.3, 1.06, 0.92), (0.7, 0.98, 1.03), (1, 1, 1)
+    ]
+    /// The first key is replaced by the squash in progress at release.
+    private static let releaseKeys: [(t: Double, x: CGFloat, y: CGFloat)] = [
+        (0, 1, 1), (0.25, 1.07, 0.89), (0.55, 0.97, 1.04), (0.8, 1.01, 0.99), (1, 1, 1)
+    ]
+
+    private func pickupScale(at date: Date) -> CGPoint {
+        let elapsed = date.timeIntervalSince(pickedUpAt)
+        // Exactly straight from the pickup end (same date arithmetic as `endDate`).
+        guard elapsed > 0, date < pickedUpAt.addingTimeInterval(max(configuration.pickupDuration, 0)) else {
+            return CGPoint(x: 1, y: 1)
+        }
+        return Self.keyframes(
+            Self.pickupKeys, start: CGPoint(x: 1, y: 1),
+            progress: Self.progress(elapsed, configuration.pickupDuration)
+        )
+    }
+
+    /// Soft-limited tilt from the lag: hanging below the grab, the body
+    /// trails the hand; standing on it (grab under the middle), it leans back.
+    private func sway(at date: Date) -> CGFloat {
+        let limit = configuration.maximumSway
+        guard limit.isFinite, limit > 0, configuration.swayPerPoint.isFinite else { return 0 }
+        let lever: Double = grab.y >= contentBounds.midY ? 1 : -1
+        let raw = lever * configuration.swayPerPoint * lagState(at: date).lag
+        guard raw.isFinite else { return 0 }
+        return CGFloat(limit * tanh(raw / limit))
+    }
+
+    private var springConstants: (omega: Double, damping: Double)? {
+        let frequency = configuration.swayFrequency, damping = configuration.swayDamping
+        guard frequency.isFinite, frequency > 0, damping.isFinite else { return nil }
+        return (2 * Double.pi * frequency, min(max(damping, 0.05), 0.95))
+    }
+
+    /// Closed-form underdamped spring toward zero lag (the hand at rest).
+    /// Exactly zero from the settle time on (`endDate` of a hold), so the
+    /// last scheduled frame is the straight rest pose and later movement
+    /// starts from a fully settled body (no hidden residual).
+    private func lagState(at date: Date) -> (lag: Double, rate: Double) {
+        guard let spring = springConstants else { return (0, 0) }
+        let omega = spring.omega, zeta = spring.damping
+        // Same date arithmetic as `endDate`: equal dates compare exactly.
+        guard date < settleDate else { return (0, 0) }
+        let t = max(date.timeIntervalSince(lagDate), 0)
+        guard t > 0 else { return (lag, lagRate) }
+        let alpha = zeta * omega
+        let omegaD = omega * (1 - zeta * zeta).squareRoot()
+        let a = lag, b = (lagRate + alpha * lag) / omegaD
+        let decay = exp(-alpha * t), c = cos(omegaD * t), s = sin(omegaD * t)
+        let value = decay * (a * c + b * s)
+        let rate = decay * ((b * omegaD - alpha * a) * c - (a * omegaD + alpha * b) * s)
+        guard value.isFinite, rate.isFinite else { return (0, 0) }
+        return (value, rate)
+    }
+
+    /// Time from `lagDate` until the lag envelope is below `settleLag`.
+    private func settleTime() -> TimeInterval {
+        guard let spring = springConstants else { return 0 }
+        let omega = spring.omega, zeta = spring.damping
+        let alpha = zeta * omega
+        let omegaD = omega * (1 - zeta * zeta).squareRoot()
+        let b = (lagRate + alpha * lag) / omegaD
+        let amplitude = (lag * lag + b * b).squareRoot()
+        let threshold = max(configuration.settleLag, 1e-6)
+        guard amplitude.isFinite, amplitude > threshold else { return 0 }
+        return log(amplitude / threshold) / alpha
+    }
+
+    private static func progress(_ elapsed: TimeInterval, _ duration: TimeInterval) -> Double {
+        guard elapsed.isFinite, duration.isFinite, duration > 0 else { return 1 }
+        return min(max(elapsed / duration, 0), 1)
+    }
+
+    private static func smoothstep(_ x: Double) -> Double {
+        let t = min(max(x, 0), 1)
+        return t * t * (3 - 2 * t)
+    }
+
+    private static func keyframes(
+        _ keys: [(t: Double, x: CGFloat, y: CGFloat)], start: CGPoint, progress: Double
+    ) -> CGPoint {
+        guard progress < 1 else { return CGPoint(x: 1, y: 1) }
+        var previous = (t: 0.0, x: start.x, y: start.y)
+        for key in keys.dropFirst() {
+            if progress <= key.t {
+                let span = key.t - previous.t
+                let f = CGFloat(smoothstep(span > 0 ? (progress - previous.t) / span : 1))
+                return CGPoint(x: previous.x + (key.x - previous.x) * f, y: previous.y + (key.y - previous.y) * f)
+            }
+            previous = key
+        }
+        return CGPoint(x: 1, y: 1)
+    }
+
+    private static func about(_ point: CGPoint, _ transform: CGAffineTransform) -> CGAffineTransform {
+        CGAffineTransform(translationX: -point.x, y: -point.y)
+            .concatenating(transform)
+            .concatenating(CGAffineTransform(translationX: point.x, y: point.y))
+    }
+
+    /// Shrinks (per axis, about the transformed centre) and shifts
+    /// `transform` so `content` stays inside `bounds`. Pure geometry.
+    static func contained(_ transform: CGAffineTransform, content: CGRect, in bounds: CGRect) -> CGAffineTransform {
+        var result = transform
+        let box = content.applying(result)
+        guard box.width.isFinite, box.height.isFinite, box.width > 0, box.height > 0 else { return .identity }
+        let fitX = box.width > bounds.width ? bounds.width / box.width : 1
+        let fitY = box.height > bounds.height ? bounds.height / box.height : 1
+        if fitX < 1 || fitY < 1 {
+            result = result.concatenating(about(CGPoint(x: box.midX, y: box.midY), CGAffineTransform(scaleX: fitX, y: fitY)))
+        }
+        let fitted = content.applying(result)
+        let dx = fitted.minX < bounds.minX ? bounds.minX - fitted.minX
+            : fitted.maxX > bounds.maxX ? bounds.maxX - fitted.maxX : 0
+        let dy = fitted.minY < bounds.minY ? bounds.minY - fitted.minY
+            : fitted.maxY > bounds.maxY ? bounds.maxY - fitted.maxY : 0
+        guard dx.isFinite, dy.isFinite else { return .identity }
+        return result.concatenating(CGAffineTransform(translationX: dx, y: dy))
+    }
+
+    private static func clamp(_ value: Double, _ limit: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        let bound = limit.isFinite ? abs(limit) : 0
+        return min(max(value, -bound), bound)
+    }
+
+    /// Finite, non-empty and inside the panel; else the whole panel.
+    private static func sanitized(_ rect: CGRect, size: CGSize) -> CGRect {
+        let panel = CGRect(origin: .zero, size: size)
+        guard !rect.isNull, !rect.isInfinite, rect.minX.isFinite, rect.minY.isFinite,
+              rect.width.isFinite, rect.height.isFinite else { return panel }
+        let inside = rect.standardized.intersection(panel)
+        guard !inside.isNull, inside.width > 0, inside.height > 0 else { return panel }
+        return inside
+    }
+}

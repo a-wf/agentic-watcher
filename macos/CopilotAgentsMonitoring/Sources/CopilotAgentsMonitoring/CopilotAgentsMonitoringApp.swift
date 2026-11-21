@@ -25,23 +25,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var floatingPet: FloatingPetCoordinator?
     /// Optional local-model pet accents (off by default).
     private var expressions: PetExpressionController?
+    /// Memory-only pet activity log (Pets page, under Actions); gone at quit.
+    private var activityLog: PetActivityLogStore?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Menu-bar accessory: no Dock icon or automatic main window. A SwiftPM
         // executable has no Info.plist, so LSUIElement cannot be used here.
         NSApp.setActivationPolicy(.accessory)
         let model = AppModel()
+        // `$snapshot` emits synchronously in the property's willSet, so this
+        // sink logs a snapshot's live events before `model.snapshot` holds
+        // it. This does not rely on Combine subscriber order: every pet
+        // decision reads snapshots only later (the expression controller via
+        // `receive(on: DispatchQueue.main)`, the desktop pet via
+        // `objectWillChange` + `receive(on:)` or its main-actor ticks, the
+        // header via SwiftUI `onChange`). A surface that ever recorded first
+        // would get an unlinked entry, never a wrong link.
+        let activityLog = PetActivityLogStore()
+        activityLog.observeLiveEvents(from: model.$snapshot
+            .map { $0?.petActivity.liveEvents ?? [] }
+            .eraseToAnyPublisher())
+        self.activityLog = activityLog
         let pets = PetController()
         self.pets = pets
-        let floatingPet = FloatingPetCoordinator(pets: pets, activity: .model(model))
+        let floatingPet = FloatingPetCoordinator(pets: pets, activity: .model(model), activityLog: activityLog)
         self.floatingPet = floatingPet
         let expressions = PetExpressionController(
             inputs: .app(model: model, pets: pets, floatingPet: floatingPet), floatingContent: floatingPet.content,
-            localModels: PetLocalModelCenter()
+            localModels: PetLocalModelCenter(), activityLog: activityLog
         )
         self.expressions = expressions
         statusController = StatusPopoverController(
-            model: model, pets: pets, floatingPet: floatingPet, expressions: expressions
+            model: model, pets: pets, floatingPet: floatingPet, expressions: expressions, activityLog: activityLog
         )
     }
 
@@ -60,6 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pets?.shutdown()
         statusController?.shutdown()
         statusController = nil
+        activityLog?.shutdown()
     }
 }
 
@@ -76,6 +92,7 @@ private struct PopoverPanel: View {
     let pets: PetController
     let floatingPet: FloatingPetCoordinator
     let expressions: PetExpressionController
+    let activityLog: PetActivityLogStore
     let togglePin: () -> Void
 
     var body: some View {
@@ -83,6 +100,8 @@ private struct PopoverPanel: View {
             .environmentObject(pets)
             .environmentObject(floatingPet)
             .environmentObject(expressions)
+            // Unobserved: only the Pets page's log section observes it.
+            .environment(\.petActivityLog, activityLog)
     }
 }
 
@@ -148,7 +167,10 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
     private var anchorPanel: PopoverAnchorPanel?
     private var isReanchoring = false
 
-    init(model: AppModel, pets: PetController, floatingPet: FloatingPetCoordinator, expressions: PetExpressionController) {
+    init(
+        model: AppModel, pets: PetController, floatingPet: FloatingPetCoordinator,
+        expressions: PetExpressionController, activityLog: PetActivityLogStore
+    ) {
         self.model = model
         self.pets = pets
         super.init()
@@ -158,7 +180,8 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
         popover.contentSize = NSSize(width: PanelView.contentWidth, height: PanelView.contentHeight)
         popover.contentViewController = NSHostingController(rootView:
             PopoverPanel(
-                model: model, presentation: presentation, pets: pets, floatingPet: floatingPet, expressions: expressions
+                model: model, presentation: presentation, pets: pets, floatingPet: floatingPet,
+                expressions: expressions, activityLog: activityLog
             ) { [weak self] in
                 self?.togglePin()
             }
