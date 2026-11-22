@@ -122,6 +122,27 @@ public struct PetExpressionQuery: Sendable, Equatable {
         case .sessionOpened: return [.none]
         }
     }
+
+    /// The existing pose that matches this anonymous context, for pairing
+    /// with a Focus accent whose answer names no animation: Review for a
+    /// `review` start, Wait for a `plan_test` start, Work for verified work
+    /// or any other start. Deterministic and only ever one of
+    /// `allowedAnimations`; nil when the context has none (a completion, a
+    /// session opening). Never infers a role or adds a meaning.
+    public var contextualAnimation: PetModelAnimation? {
+        let preferred: PetModelAnimation
+        switch event {
+        case .workStarted, .workAdded: preferred = .work
+        case .subagentActive:
+            switch agentRole ?? .other {
+            case .review: preferred = .review
+            case .planTest: preferred = .wait
+            case .other: preferred = .work
+            }
+        case .subagentCompleted, .sessionOpened: return nil
+        }
+        return allowedAnimations.contains(preferred) ? preferred : nil
+    }
 }
 
 /// A validated model answer: an accent and an optional animation.

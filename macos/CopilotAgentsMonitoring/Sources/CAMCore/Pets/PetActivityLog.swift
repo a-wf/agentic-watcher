@@ -350,11 +350,13 @@ public enum PetActivityLogEvent: Sendable, Equatable {
             return "Your 4 quick clicks on the desktop pet (within 2 s); not an error. At most one every 10 s."
         case .modelAnimationHeld: return "Held until the activity reaction ends; dropped if no longer fresh."
         case .modelAnimationStarted:
-            return "A validated, fresh local-model choice among the poses allowed for this category; 3 s on the desktop pet. It changes no status."
+            return "A validated, fresh local-model choice among the poses allowed for this category (or, for a Focus accent without one, the category's own allowed pose); 3 s on the desktop pet, 15–30 s with Focus. It changes no status."
         case .accentRequested: return "One request with categories only."
         case .accentAnswered(.noValidAnswer):
             return "Failed, timed out, unavailable or unusable output; nothing is shown."
         case .accentAnswered: return "Validated answer (closed lists only)."
+        case .accentShown(.focus):
+            return "Applied to the shared accent state for 15–30 s; on the desktop pet it shows and ends with its paired pose. What was drawn is not recorded."
         case .accentShown: return "Applied to the shared accent state for 2.5 s; what was drawn is not recorded."
         }
     }

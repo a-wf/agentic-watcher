@@ -41,7 +41,9 @@ struct PetHeaderButton: View {
             )
             .frame(width: Self.size.width, height: Self.size.height)
             .modifier(PetExpressionAccent(
-                overlay: pets.displaySheet == nil ? nil : expressions.overlay, reduceMotion: reduceMotion,
+                // A Focus paired with a desktop pose is the desktop pet's
+                // only (the header plays no model pose).
+                overlay: pets.displaySheet == nil ? nil : expressions.headerOverlay, reduceMotion: reduceMotion,
                 symbolSize: 8, bobHeight: 2
             ))
             .overlay(alignment: .topTrailing) {

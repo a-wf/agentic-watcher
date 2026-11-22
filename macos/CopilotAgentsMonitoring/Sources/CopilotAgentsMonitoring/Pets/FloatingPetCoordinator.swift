@@ -207,8 +207,42 @@ final class FloatingPetContent: ObservableObject {
     /// under Reduce Motion and while occluded). The view and the pointer
     /// mask evaluate the same transform from it; the panel never moves for it.
     @Published fileprivate(set) var dragMotion: FloatingPetDragMotion?
-    /// Optional local-model accent, set only by `PetExpressionController`.
-    @Published var expression: PetExpressionOverlay?
+    /// Optional local-model accent shown now (`expression(at:)` on the
+    /// content's clock). Set only by `PetExpressionController`.
+    var expression: PetExpressionOverlay? {
+        get { expression(at: clock()) }
+        set { accent = newValue }
+    }
+    /// The accent set by `PetExpressionController`.
+    @Published private var accent: PetExpressionOverlay?
+    /// A Focus target paired with the local-model pose `pairedCue` (held or
+    /// playing; set only by the coordinator). It is part of the pose's own
+    /// timeline: shown exactly while that pose is, so a late handoff check
+    /// can never leave the pose rendered without its target.
+    @Published fileprivate(set) var pairedTarget: PetExpressionOverlay?
+    @Published fileprivate(set) var pairedCue: PetVisualAcknowledgment?
+    /// The coordinator's clock (for `expression`).
+    fileprivate(set) var clock: @MainActor () -> Date = { Date() }
+
+    /// The accent to draw at `date`: the paired target while its pose plays
+    /// (it outranks any older accent), else the controller's accent. The
+    /// pair's own target never outlives its pose: from the shared expiry on
+    /// (or before the pose starts) it is not drawn, even if the cleanup that
+    /// clears it has not run yet; an older, unrelated accent is unaffected.
+    func expression(at date: Date) -> PetExpressionOverlay? {
+        if let target = pairedTarget, let cue = pairedCue {
+            if cue.state(at: date) != nil { return target }
+            if accent?.id == target.id { return nil }
+        }
+        return accent
+    }
+
+    /// When `expression(at:)` may change without a publish (pose start/end).
+    var expressionDates: [Date] {
+        guard pairedTarget != nil, let cue = pairedCue else { return [] }
+        return [cue.startedAt, cue.startedAt.addingTimeInterval(cue.duration)]
+    }
+
     /// Drag handler (the coordinator); not published.
     fileprivate(set) weak var interaction: FloatingPetInteraction?
 }
@@ -431,6 +465,9 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         let liveTokens: [UInt64]
         /// Its start was logged (a held pose logs when it starts).
         var announced: Bool
+        /// A Focus accent paired with it: told when the pose really starts
+        /// and when it is removed (see `PetModelAnimationPairing`).
+        let pairing: PetModelAnimationPairing?
     }
     private var modelCue: ModelCue?
     /// Earliest next spontaneous hop / wave (nil: not sampled yet; both
@@ -499,6 +536,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         roams = FloatingPetPreference.loadRoams(defaults: defaults)
         savedPlacement = FloatingPetPreference.loadPlacement(defaults: defaults)
         content.interaction = self
+        content.clock = now
         if isEnabled { activate() }
     }
 
@@ -819,6 +857,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         var mark: PetCueMark?
         var resuming: PetVisualAcknowledgment?
         var resumingMark: PetCueMark?
+        var pairedTarget: PetExpressionOverlay?
+        var pairedCue: PetVisualAcknowledgment?
         if let manual = manualAction {
             cue = manual.cue
             mark = PetCueMark.forPreview(manual.row)
@@ -835,6 +875,14 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             } else {
                 cue = model.cue
                 mark = PetCueMark.forReaction(model.cue.row)
+            }
+            // Its paired target switches on the very same timeline.
+            if let pairing = model.pairing {
+                pairedCue = model.cue
+                pairedTarget = PetExpressionOverlay(
+                    id: pairing.targetID, expression: pairing.target,
+                    expiresAt: model.cue.startedAt.addingTimeInterval(model.cue.duration)
+                )
             }
         } else {
             cue = rhythm.displayedCue
@@ -859,6 +907,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             if let resuming { includeDragBounds(for: resuming.row) }
         }
         if content.resumingMark != resumingMark { content.resumingMark = resumingMark }
+        if content.pairedCue != pairedCue { content.pairedCue = pairedCue }
+        if content.pairedTarget != pairedTarget { content.pairedTarget = pairedTarget }
     }
 
     private func activityChanged() {
@@ -916,6 +966,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         content.resumingCue = nil
         content.cueMark = nil
         content.resumingMark = nil
+        content.pairedCue = nil
+        content.pairedTarget = nil
         drag = nil
         cancelDragMotion()
         stopPointerProbe()
@@ -1621,7 +1673,8 @@ extension FloatingPetCoordinator {
     /// showing, or drops it (logged on the desktop surface). Never over an
     /// Actions preview, an Oops, hover/drag, a health row, Reduce Motion,
     /// occlusion or a busy import; never when it would start later than the
-    /// request's freshness.
+    /// request's freshness. A paired request (Focus) plays for its pairing's
+    /// shared duration and is told its actual start and its removal.
     @discardableResult
     func playModelAnimation(_ request: PetModelAnimationRequest) -> Bool {
         let animation = request.animation
@@ -1647,17 +1700,24 @@ extension FloatingPetCoordinator {
         }
         dropModelCue(reason: .replaced)
         let held = start > date
+        let pairing = request.pairing
         modelCue = ModelCue(
             animation: animation,
-            cue: PetVisualAcknowledgment(row: row, startedAt: start, duration: PetVisualRhythm.eventDuration),
-            liveTokens: request.liveTokens, announced: !held
+            cue: PetVisualAcknowledgment(
+                row: row, startedAt: start, duration: pairing?.duration ?? PetVisualRhythm.eventDuration
+            ),
+            liveTokens: request.liveTokens, announced: !held, pairing: pairing
         )
+        pairing?.scheduledStart = start
         audit(held ? .modelAnimationHeld(animation) : .modelAnimationStarted(animation), tokens: request.liveTokens)
         // Ambient (running or paused) yields to the pose; wandering waits.
         rhythm.resetAmbient(at: date, reason: .reactionPlaying)
         recordRhythmReports()
         refreshActivity()
         updateRoaming()
+        // A pose that started now (and is still this one) starts its paired
+        // accent; a held one does when it starts (`checkModelCue`).
+        if !held, let pairing, modelCue?.pairing === pairing { pairing.started(at: start) }
         return modelCue != nil
     }
 
@@ -1686,6 +1746,8 @@ extension FloatingPetCoordinator {
         guard var model = modelCue else { return }
         if date >= model.cue.startedAt.addingTimeInterval(model.cue.duration) {
             modelCue = nil
+            recordRenderedStart(of: model, at: date)
+            model.pairing?.ended(reason: nil)
             return
         }
         if !allowed {
@@ -1700,6 +1762,9 @@ extension FloatingPetCoordinator {
             model.announced = true
             modelCue = model
             audit(.modelAnimationStarted(model.animation), tokens: model.liveTokens)
+            // The held pose starts now: so does its paired accent (with the
+            // pose's own start, so both share one expiry).
+            model.pairing?.started(at: model.cue.startedAt)
         }
     }
 
@@ -1712,13 +1777,29 @@ extension FloatingPetCoordinator {
     }
 
     /// Drops the pose (held or playing) for good; logged only if it had not
-    /// run its course.
+    /// run its course. A paired accent is told either way.
     fileprivate func dropModelCue(reason: PetActivityLogReason) {
         guard let model = modelCue else { return }
         modelCue = nil
         let date = now()
-        guard date < model.cue.startedAt.addingTimeInterval(model.cue.duration) else { return }
+        recordRenderedStart(of: model, at: date)
+        guard date < model.cue.startedAt.addingTimeInterval(model.cue.duration) else {
+            model.pairing?.ended(reason: nil)
+            return
+        }
         audit(.modelAnimationSkipped(model.animation, reason), tokens: model.liveTokens)
+        model.pairing?.ended(reason: reason)
+    }
+
+    /// A held pose (and its paired target) is drawn from its start on the
+    /// view's own timeline, without a check. When it is removed before the
+    /// check that announces it ran (a late deadline callback), its start is
+    /// recorded first, so the log never claims it was not shown; a pose
+    /// removed before its start is not.
+    private func recordRenderedStart(of model: ModelCue, at date: Date) {
+        guard !model.announced, date >= model.cue.startedAt else { return }
+        audit(.modelAnimationStarted(model.animation), tokens: model.liveTokens)
+        model.pairing?.started(at: model.cue.startedAt)
     }
 
     // MARK: Spontaneous gesture

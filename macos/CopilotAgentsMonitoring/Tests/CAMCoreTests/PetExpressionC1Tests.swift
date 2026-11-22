@@ -197,17 +197,19 @@ final class PetExpressionC1Tests: XCTestCase {
         ]
         XCTAssertEqual(Set(PetAgentRole.exactNames.keys), ["reviewer", "test-reviewer", "tester", "planner"])
         for (raw, expected) in cases { XCTAssertEqual(PetAgentRole.classify(agentName: raw), expected) }
-        let allowed: [(PetExpressionQuery, [PetModelAnimation])] = [
-            (.init(event: .sessionOpened, agentRole: .review), [.none]),
-            (.init(event: .workStarted), [.none, .work]),
-            (.init(event: .workAdded), [.none, .work]),
-            (.init(event: .subagentCompleted), [.none, .jump]),
-            (.init(event: .subagentActive, agentRole: .review), [.none, .review, .work]),
-            (.init(event: .subagentActive, agentRole: .planTest), [.none, .wait, .work]),
-            (.init(event: .subagentActive), [.none, .work])
+        let allowed: [(PetExpressionQuery, [PetModelAnimation], PetModelAnimation?)] = [
+            (.init(event: .sessionOpened, agentRole: .review), [.none], nil),
+            (.init(event: .workStarted), [.none, .work], .work),
+            (.init(event: .workAdded), [.none, .work], .work),
+            (.init(event: .subagentCompleted), [.none, .jump], nil),
+            (.init(event: .subagentActive, agentRole: .review), [.none, .review, .work], .review),
+            (.init(event: .subagentActive, agentRole: .planTest), [.none, .wait, .work], .wait),
+            (.init(event: .subagentActive, agentRole: .other), [.none, .work], .work),
+            (.init(event: .subagentActive), [.none, .work], .work)
         ]
-        for (query, animations) in allowed {
+        for (query, animations, contextual) in allowed {
             XCTAssertEqual(query.allowedAnimations, animations)
+            XCTAssertEqual(query.contextualAnimation, contextual, "\(query)")
             let prompt = try XCTUnwrap(PetExpressionPrompt.make(
                 query: query, status: .working,
                 sequence: [.workStarted, .subagentActive], recent: [(.subagentActive, "1")]

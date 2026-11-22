@@ -5444,17 +5444,21 @@ extension FloatingPetC1Tests {
 
     @MainActor
     func testValidatedModelChoiceActuallyReachesCoordinatorAfterReactionAndIsCancelledOnHealthChange() async throws {
-        let cases: [(PetExpressionEvent, PetAgentRole?, PetModelAnimation, PetAnimationState, PetCueMark)] = [
-            (.workStarted, nil, .work, .running, .work), (.subagentActive, .review, .review, .review, .review),
-            (.subagentActive, .planTest, .wait, .waiting, .wait), (.subagentCompleted, nil, .jump, .jumping, .celebrate)
+        let cases: [(PetExpressionEvent, PetAgentRole?, PetModelAnimation, PetAnimationState, PetCueMark, TimeInterval?)] = [
+            (.workStarted, nil, .work, .running, .work, 15),
+            (.subagentActive, .review, .review, .review, .review, 30),
+            (.subagentActive, .planTest, .wait, .waiting, .wait, 22),
+            (.subagentCompleted, nil, .jump, .jumping, .celebrate, nil)
         ]
-        for (kind, role, animation, row, mark) in cases {
+        for (kind, role, animation, row, mark, focusLifetime) in cases {
             for cancelBeforeStart in [false, true] {
                 let pets = try await pets(library())
                 let h = FloatingPetC1Harness()
                 h.completionReactions = true
                 let log = PetActivityLogStore()
                 let c = h.coordinator(pets, activityLog: log)
+                let delays = ManualExpressionDelays()
+                var draws: [ClosedRange<Double>] = []
                 let defaults = FloatingPetC1Defaults(initialValues: [PresentationPreferences.petExpressionsKey: true])
                 let controller = PetExpressionController(
                     inputs: .init(
@@ -5468,14 +5472,18 @@ extension FloatingPetC1Tests {
                     ),
                     floatingContent: c.content,
                     choiceRequester: { query, _ in
-                        let expression = animation == .jump ? "none" : "focus"
-                        return PetExpressionResponse.choice(
-                            fromModelText: #"{"expression":"\#(expression)","animation":"\#(animation.rawValue)"}"#, query: query
-                        )
+                        // A model that picks Focus alone has not specified a row.
+                        let text = focusLifetime != nil ? #"{"expression":"focus"}"# : #"{"expression":"none","animation":"jump"}"#
+                        return PetExpressionResponse.choice(fromModelText: text, query: query)
                     },
-                    animationSink: c, defaults: defaults, now: { [unowned h] in h.time }, activityLog: log
+                    animationSink: c, sleeper: { await delays.sleep($0) },
+                    defaults: defaults, now: { [unowned h] in h.time }, activityLog: log,
+                    random: { range in
+                        draws.append(range)
+                        return draws.count == 1 ? (focusLifetime ?? 15) : 17
+                    }
                 )
-                defer { controller.shutdown(); c.shutdown(); pets.shutdown() }
+                defer { controller.shutdown(); delays.wakeAll(); c.shutdown(); pets.shutdown() }
                 c.setEnabled(true)
                 try await waitUntil { c.isShowing }
                 h.activityChanges.send(())
@@ -5491,6 +5499,11 @@ extension FloatingPetC1Tests {
                 XCTAssertEqual(held.row, row)
                 XCTAssertEqual(c.content.resumingMark, mark)
                 XCTAssertEqual(held.startedAt, event.startedAt.addingTimeInterval(3))
+                XCTAssertEqual(held.duration, focusLifetime ?? 3)
+                XCTAssertEqual(draws, focusLifetime == nil ? [] : [15...30])
+                XCTAssertNil(controller.overlay)
+                XCTAssertNil(c.content.expression)
+                XCTAssertFalse(log.log.entries.contains { $0.event == .accentShown(.focus) })
                 XCTAssertNotNil(c.content.sheet?.frame(row, index: held.frameIndex(at: held.startedAt)))
                 let dates = FloatingPetGraffitiLayer.dates(
                     cue: event, mark: c.content.cueMark, resuming: held, resumingMark: c.content.resumingMark
@@ -5536,14 +5549,43 @@ extension FloatingPetC1Tests {
                     XCTAssertEqual(c.content.acknowledgment, held, "Admissible pose is published by the actual coordinator")
                     XCTAssertEqual(c.content.acknowledgment?.state(at: h.time), row)
                     XCTAssertEqual(c.content.cueMark, mark)
+                    XCTAssertEqual(c.content.state, .idle, "A contextual pose does not change the factual row")
                     XCTAssertEqual(modelEntries(log).map(\.event), [.modelAnimationHeld(animation), .modelAnimationStarted(animation)])
-                    h.tickCue(after: 3)
+                    if let focusLifetime {
+                        try await waitUntil { delays.hasWait(focusLifetime) }
+                        let overlay = try XCTUnwrap(controller.overlay)
+                        XCTAssertEqual(overlay.expression, .focus)
+                        XCTAssertEqual(overlay.symbolName, "scope")
+                        XCTAssertFalse(overlay.bobs)
+                        XCTAssertEqual(c.content.expression, overlay)
+                        XCTAssertEqual(overlay.expiresAt, cueEnd(held))
+                        XCTAssertEqual(log.log.entries.first { $0.event == .accentShown(.focus) }?.at, held.startedAt)
+                        XCTAssertEqual(modelEntries(log).last?.at, held.startedAt)
+                        XCTAssertEqual(h.activeCueDeadlines, [overlay.expiresAt])
+
+                        h.time = overlay.expiresAt.addingTimeInterval(-0.125)
+                        h.generatedAt = h.time
+                        h.tick()
+                        XCTAssertEqual(c.content.acknowledgment?.state(at: h.time), row)
+                        XCTAssertEqual(c.content.expression, overlay, "Both survived past the old short lifetimes")
+                        h.time = overlay.expiresAt
+                        h.generatedAt = h.time
+                        h.tickCue()
+                        XCTAssertNil(c.content.expression, "The coordinator ending the pose clears Focus at the shared deadline")
+                        delays.wake(focusLifetime)
+                    } else {
+                        XCTAssertNil(c.content.expression)
+                        h.tickCue(after: 3)
+                    }
                     XCTAssertNil(c.content.acknowledgment)
                     XCTAssertNil(c.content.cueMark)
                     XCTAssertNil(c.content.resumingMark)
                     XCTAssertEqual(modelEntries(log).map(\.event), [.modelAnimationHeld(animation), .modelAnimationStarted(animation)],
                                    "All four validated animations end normally without a cancellation")
                 }
+                XCTAssertNil(c.content.expression)
+                XCTAssertNil(controller.overlay)
+                XCTAssertEqual(draws.count, focusLifetime == nil ? 0 : 1, "One Focus draw, even across the handoff")
                 XCTAssertEqual(c.surfaceFrame, saved)
             }
         }
@@ -6303,7 +6345,8 @@ extension FloatingPetC1Tests {
     @MainActor
     private func expressionController(
         _ h: FloatingPetC1Harness, _ c: FloatingPetCoordinator,
-        _ log: PetActivityLogStore, _ choices: FloatingModelChoiceRequests
+        _ log: PetActivityLogStore, _ choices: FloatingModelChoiceRequests,
+        delays: ManualExpressionDelays, headerVisible: Bool = false
     ) -> PetExpressionController {
         PetExpressionController(
             inputs: .init(
@@ -6312,7 +6355,7 @@ extension FloatingPetC1Tests {
                                           backfillInProgress: h.backfillInProgress)
                 }.eraseToAnyPublisher(),
                 completionReactions: { [unowned h] in h.completionReactions },
-                surfaceVisible: { [unowned c] in c.isShowing && !c.content.isOccluded },
+                surfaceVisible: { [unowned c] in headerVisible || (c.isShowing && !c.content.isOccluded) },
                 dragging: { [unowned c] in c.isDragging },
                 statusAllowsAccent: { [unowned h] date in
                     let state = PetActivityResolver.resolve(
@@ -6325,49 +6368,52 @@ extension FloatingPetC1Tests {
             ),
             floatingContent: c.content,
             choiceRequester: { query, _ in await choices.request(query) },
-            animationSink: c,
+            animationSink: c, sleeper: { await delays.sleep($0) },
             defaults: FloatingPetC1Defaults(initialValues: [PresentationPreferences.petExpressionsKey: true]),
-            now: { [unowned h] in h.time }, activityLog: log
+            now: { [unowned h] in h.time }, activityLog: log,
+            random: { $0.lowerBound }
         )
     }
 
     @MainActor
-    func testAcceptedContextCancelsHeldOrVisibleModelPoseEvenWhenNewCueIsOnCooldownButUnchangedSnapshotDoesNot() async throws {
+    func testAcceptedContextCancelsHeldOrVisibleFocusPairEvenWhenNewCueIsOnCooldownButUnchangedSnapshotDoesNot() async throws {
         for stage in ["held", "visible", "unchanged"] {
             let pets = try await pets(library())
             let h = FloatingPetC1Harness()
-            h.completionReactions = true
             let log = PetActivityLogStore()
             let c = h.coordinator(pets, activityLog: log)
             let choices = FloatingModelChoiceRequests()
-            let controller = expressionController(h, c, log, choices)
-            defer { controller.shutdown(); choices.replyAll(); c.shutdown(); pets.shutdown() }
+            let delays = ManualExpressionDelays()
+            let controller = expressionController(h, c, log, choices, delays: delays, headerVisible: true)
+            defer { controller.shutdown(); delays.wakeAll(); choices.replyAll(); c.shutdown(); pets.shutdown() }
             c.setEnabled(true)
             try await waitUntil { c.isShowing }
             h.activityChanges.send(()) // Controller's first snapshot is a baseline.
             try await drain()
-            try await publishLive(.subagentCompleted, token: 1, after: 1, in: h)
+            try await publishLive(.workStarted, token: 1, after: 1, in: h)
             try await waitUntil { choices.calls.count == 1 }
-            let completion = try XCTUnwrap(c.content.acknowledgment)
-            XCTAssertEqual(completion.row, .jumping)
-            XCTAssertEqual(completion.duration, 3)
-            XCTAssertEqual(c.content.cueMark, .celebrate)
-            XCTAssertEqual(choices.calls, [.init(event: .subagentCompleted)])
+            let reaction = try XCTUnwrap(c.content.acknowledgment)
+            XCTAssertEqual(reaction.row, .running)
+            XCTAssertEqual(reaction.duration, 3)
+            XCTAssertEqual(c.content.cueMark, .work)
+            XCTAssertEqual(choices.calls, [.init(event: .workStarted)])
             h.time = h.time.addingTimeInterval(1)
             h.generatedAt = h.time
-            choices.reply(.init(expression: .none, animation: .jump))
+            choices.reply(.init(expression: .focus, animation: .work))
             try await waitUntil { c.content.resumingCue != nil && !controller.hasRequestInFlight }
             let pose = try XCTUnwrap(c.content.resumingCue)
-            XCTAssertEqual(pose.startedAt, completion.startedAt.addingTimeInterval(3))
-            XCTAssertEqual(c.content.resumingMark, .celebrate)
-            XCTAssertEqual(modelEntries(log).map(\.event), [.modelAnimationHeld(.jump)])
+            XCTAssertEqual(pose.startedAt, cueEnd(reaction))
+            XCTAssertEqual(c.content.resumingMark, .work)
+            XCTAssertEqual(modelEntries(log).map(\.event), [.modelAnimationHeld(.work)])
+            XCTAssertNil(c.content.expression)
 
             if stage == "visible" {
                 h.time = pose.startedAt
                 h.generatedAt = h.time
                 h.tickCue()
                 XCTAssertEqual(c.content.acknowledgment, pose)
-                XCTAssertEqual(c.content.cueMark, .celebrate)
+                XCTAssertEqual(c.content.cueMark, .work)
+                XCTAssertEqual(c.content.expression?.expression, .focus)
             }
             h.time = h.time.addingTimeInterval(stage == "visible" ? 0.5 : 1)
             h.generatedAt = h.time
@@ -6380,56 +6426,407 @@ extension FloatingPetC1Tests {
             try await drain()
             if stage == "unchanged" {
                 XCTAssertEqual(log.log.entries, before, "A fresh snapshot with identical tokens is not a new context")
-                XCTAssertEqual(c.content.acknowledgment, completion)
+                XCTAssertEqual(c.content.acknowledgment, reaction)
                 XCTAssertEqual(c.content.resumingCue, pose)
+                XCTAssertNil(c.content.expression)
             } else {
-                var expected: [PetActivityLogEvent] = [.modelAnimationHeld(.jump)]
-                if stage == "visible" { expected.append(.modelAnimationStarted(.jump)) }
-                expected.append(.modelAnimationSkipped(.jump, .replaced))
+                var expected: [PetActivityLogEvent] = [.modelAnimationHeld(.work)]
+                if stage == "visible" { expected.append(.modelAnimationStarted(.work)) }
+                expected.append(.modelAnimationSkipped(.work, .replaced))
                 let entries = modelEntries(log)
                 XCTAssertEqual(entries.map(\.event), expected)
                 XCTAssertEqual(entries.last?.at, h.time, "Cancellation happens at t2, not the previous cue's deadline")
                 XCTAssertTrue(entries.allSatisfy { $0.surface == .desktop && $0.links == [1] && $0.unlinkedSources == 0 })
                 XCTAssertNil(c.content.resumingCue)
                 XCTAssertNil(c.content.resumingMark)
+                XCTAssertNil(c.content.expression)
+                XCTAssertNil(controller.overlay)
                 if stage == "held" {
-                    XCTAssertEqual(c.content.acknowledgment, completion, "The real, non-model completion stays intact")
-                    XCTAssertEqual(c.content.cueMark, .celebrate)
+                    XCTAssertEqual(c.content.acknowledgment, reaction, "The genuine reaction stays intact")
+                    XCTAssertEqual(c.content.cueMark, .work)
                 } else {
                     XCTAssertNil(c.content.acknowledgment)
                     XCTAssertNil(c.content.cueMark)
                 }
                 XCTAssertEqual(log.log.entries.filter { $0.surface == .watcher }.map(\.event),
-                               [.observed(.subagentCompleted), .observedSubagent(.planTest)])
+                               [.observed(.workStarted), .observedSubagent(.planTest)])
+                let accentEnd: [PetActivityLogEvent] = stage == "visible"
+                    ? [.accentShown(.focus), .accentRemoved(.replaced)]
+                    : [.accentSkipped(.replaced)]
                 XCTAssertEqual(log.log.entries.filter { $0.surface == .shared }.map(\.event),
-                               [.accentRequested(.subagentCompleted), .accentAnswered(.animation(.jump, expression: .none))])
+                               [.accentRequested(.workStarted), .accentAnswered(.animation(.work, expression: .focus))] + accentEnd)
                 XCTAssertEqual(log.log.entries.filter {
-                    $0.surface == .desktop && ($0.event == .reactionStarted(.jumping) || $0.event == .reactionSkipped(.cooldown))
-                }.map(\.event), [.reactionStarted(.jumping), .reactionSkipped(.cooldown)])
+                    $0.surface == .desktop && ($0.event == .reactionStarted(.running) || $0.event == .reactionSkipped(.cooldown))
+                }.map(\.event), [.reactionStarted(.running), .reactionSkipped(.cooldown)])
                 XCTAssertFalse(log.log.entries.contains { $0.event == .reactionStopped(.replaced) })
             }
-            h.time = stage == "visible" ? pose.startedAt.addingTimeInterval(3) : pose.startedAt
+            h.time = stage == "visible" ? cueEnd(pose) : pose.startedAt
             h.generatedAt = h.time
             h.tickCue()
             h.activityChanges.send(())
             try await drain()
             if stage == "unchanged" {
                 XCTAssertEqual(c.content.acknowledgment, pose, "The unchanged-snapshot control really renders the held pose")
-                XCTAssertEqual(c.content.cueMark, .celebrate)
-                h.tickCue(after: 3)
-                XCTAssertEqual(modelEntries(log).map(\.event), [.modelAnimationHeld(.jump), .modelAnimationStarted(.jump)])
+                XCTAssertEqual(c.content.cueMark, .work)
+                XCTAssertEqual(c.content.expression?.expiresAt, cueEnd(pose))
+                h.generatedAt = cueEnd(pose)
+                h.tickCue(after: pose.duration)
+                XCTAssertEqual(modelEntries(log).map(\.event), [.modelAnimationHeld(.work), .modelAnimationStarted(.work)])
             } else {
                 XCTAssertNil(c.content.acknowledgment, "No old playback when its original deadline arrives")
                 XCTAssertNil(c.content.cueMark)
                 XCTAssertFalse(modelEntries(log).contains {
-                    $0.event == .modelAnimationStarted(.jump) && $0.at >= contextChangedAt
+                    $0.event == .modelAnimationStarted(.work) && $0.at >= contextChangedAt
                 })
             }
             XCTAssertNil(c.content.acknowledgment)
             XCTAssertNil(c.content.resumingCue)
             XCTAssertNil(c.content.cueMark)
             XCTAssertNil(c.content.resumingMark)
+            XCTAssertNil(c.content.expression)
             XCTAssertEqual(choices.calls.count, 1, "The cooldown cannot turn the replacement into a second immediate request")
+        }
+    }
+
+    @MainActor
+    func testHeldMotionCannotRenderWithoutItsFocusTargetWhenDeadlineCallbackIsLate() async throws {
+        let pets = try await pets(library())
+        let h = FloatingPetC1Harness()
+        let log = PetActivityLogStore()
+        let c = h.coordinator(pets, activityLog: log)
+        let choices = FloatingModelChoiceRequests()
+        let delays = ManualExpressionDelays()
+        let controller = expressionController(h, c, log, choices, delays: delays)
+        defer { controller.shutdown(); delays.wakeAll(); choices.replyAll(); c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        h.activityChanges.send(())
+        try await drain()
+        try await publishLive(.workStarted, token: 1, after: 1, in: h)
+        try await waitUntil { choices.calls.count == 1 }
+        choices.reply(.init(expression: .focus))
+        try await waitUntil { c.content.resumingCue != nil && !controller.hasRequestInFlight }
+        let genuine = try XCTUnwrap(c.content.acknowledgment)
+        let pose = try XCTUnwrap(c.content.resumingCue)
+        let start = cueEnd(genuine)
+        let end = cueEnd(pose)
+        XCTAssertEqual(c.content.expressionDates, [start, end])
+
+        func renderedCue(at date: Date) -> PetVisualAcknowledgment? {
+            FloatingPetGraffitiLayer.visibleCue(
+                cue: c.content.acknowledgment, mark: c.content.cueMark, resuming: c.content.resumingCue,
+                resumingMark: c.content.resumingMark, at: date
+            )?.cue
+        }
+
+        // Use the same date-based accessors as the panel. Neither deadline
+        // callback nor another activity snapshot is delivered at handoff.
+        let beforeStart = start.addingTimeInterval(-0.125)
+        XCTAssertEqual(renderedCue(at: beforeStart), genuine)
+        XCTAssertNil(c.content.expression(at: beforeStart))
+        XCTAssertNil(controller.headerOverlay)
+        for date in [start, start.addingTimeInterval(0.125)] {
+            h.time = date
+            XCTAssertEqual(renderedCue(at: date), pose)
+            XCTAssertEqual(c.content.expression(at: date)?.symbolName, "scope",
+                           "Focus must render with the held pose without its start callback")
+            XCTAssertEqual(c.content.expression(at: date)?.expiresAt, end)
+            XCTAssertNil(controller.overlay, "The controller has not yet received the handoff callback")
+            XCTAssertNil(controller.headerOverlay)
+        }
+
+        let renderedTarget = c.content.expression(at: h.time)
+        h.generatedAt = h.time
+        h.tickCue()
+        try await waitUntil { delays.hasWait(14.875) }
+        XCTAssertEqual(controller.overlay, renderedTarget, "The late callback cannot restart or replace the target")
+        XCTAssertNil(controller.headerOverlay, "The header has no model motion, even after the callback")
+
+        // Likewise, a render at expiry must not depend on either of the
+        // cleanup callbacks arriving before that frame.
+        let beforeEnd = end.addingTimeInterval(-0.125)
+        XCTAssertEqual(renderedCue(at: beforeEnd), pose)
+        XCTAssertEqual(c.content.expression(at: beforeEnd), renderedTarget)
+        h.time = end
+        XCTAssertNil(renderedCue(at: end))
+        XCTAssertNil(c.content.expression(at: end), "Focus cannot outlive its pose when cleanup is late")
+        XCTAssertNil(controller.headerOverlay)
+    }
+
+    @MainActor
+    func testHeldFocusLogsOnlyTheHandoffThatCouldRenderBeforeCleanup() async throws {
+        for ending in ["beforeStart", "reduceMotion", "newContext", "providerOff", "expiry"] {
+            let pets = try await pets(library())
+            let h = FloatingPetC1Harness()
+            let log = PetActivityLogStore()
+            let c = h.coordinator(pets, activityLog: log)
+            let choices = FloatingModelChoiceRequests()
+            let delays = ManualExpressionDelays()
+            let controller = expressionController(h, c, log, choices, delays: delays, headerVisible: true)
+            defer { controller.shutdown(); delays.wakeAll(); choices.replyAll(); c.shutdown(); pets.shutdown() }
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            h.activityChanges.send(())
+            try await drain()
+            try await publishLive(.workStarted, token: 1, after: 1, in: h)
+            try await waitUntil { choices.calls.count == 1 }
+            choices.reply(.init(expression: .focus))
+            try await waitUntil { c.content.resumingCue != nil && !controller.hasRequestInFlight }
+            let held = try XCTUnwrap(c.content.resumingCue)
+            let beforeStart = ending == "beforeStart"
+            h.time = held.startedAt.addingTimeInterval(beforeStart ? -0.125 : 0.125)
+            h.generatedAt = h.time
+            let rendered = FloatingPetGraffitiLayer.visibleCue(
+                cue: c.content.acknowledgment, mark: c.content.cueMark, resuming: c.content.resumingCue,
+                resumingMark: c.content.resumingMark, at: h.time
+            )
+            XCTAssertEqual(rendered?.cue == held, !beforeStart, ending)
+            XCTAssertEqual(c.content.expression(at: h.time)?.symbolName == "scope", !beforeStart, ending)
+            XCTAssertNil(controller.headerOverlay)
+            XCTAssertNil(controller.overlay, "Start callback has not run")
+            XCTAssertEqual(modelEntries(log).map(\.event), [.modelAnimationHeld(.work)])
+            XCTAssertFalse(log.log.entries.contains { $0.event == .accentShown(.focus) })
+
+            var reason: PetActivityLogReason?
+            switch ending {
+            case "beforeStart", "reduceMotion":
+                reason = .reduceMotion
+                h.reducesMotion = true
+                h.reduceMotionChanges.send(())
+            case "newContext":
+                reason = .replaced
+                try await publishLive(.workAdded, token: 2, after: 0.125, in: h)
+            case "providerOff":
+                reason = .settingChanged
+                controller.setProvider(.off)
+            default:
+                h.time = cueEnd(held)
+                h.generatedAt = h.time
+                h.tickCue()
+            }
+            try await drain()
+            var model: [PetActivityLogEvent] = [.modelAnimationHeld(.work)]
+            var accents: [PetActivityLogEvent] = []
+            if !beforeStart {
+                model.append(.modelAnimationStarted(.work))
+                accents.append(.accentShown(.focus))
+            }
+            if let reason {
+                model.append(.modelAnimationSkipped(.work, reason))
+                accents.append(beforeStart ? .accentSkipped(reason) : .accentRemoved(reason))
+            }
+            func accentDecisions() -> [PetActivityLogEvent] {
+                log.log.entries.filter {
+                    switch $0.event {
+                    case .accentShown, .accentRemoved, .accentSkipped: return $0.surface == .shared
+                    default: return false
+                    }
+                }.map(\.event)
+            }
+            // Each surface's ordered chain reflects the verified rendering.
+            XCTAssertEqual(modelEntries(log).map(\.event), model, ending)
+            XCTAssertEqual(accentDecisions(), accents, ending)
+            if let reason, !beforeStart {
+                let events = log.log.entries.map(\.event)
+                let motionStart = try XCTUnwrap(events.firstIndex(of: .modelAnimationStarted(.work)))
+                let focusStart = try XCTUnwrap(events.firstIndex(of: .accentShown(.focus)))
+                let motionEnd = try XCTUnwrap(events.firstIndex(of: .modelAnimationSkipped(.work, reason)))
+                let focusEnd = try XCTUnwrap(events.firstIndex(of: .accentRemoved(reason)))
+                XCTAssertLessThan(max(motionStart, focusStart), min(motionEnd, focusEnd),
+                                  "Log both starts before ending the pair: \(ending)")
+            }
+            XCTAssertNil(controller.headerOverlay)
+            XCTAssertNil(c.content.expression)
+            XCTAssertTrue(c.content.expressionDates.isEmpty)
+
+            h.time = cueEnd(held)
+            h.generatedAt = h.time
+            h.reducesMotion = false
+            h.reduceMotionChanges.send(())
+            h.deliverOldTicks()
+            h.activityChanges.send(())
+            try await drain()
+            XCTAssertNil(c.content.expression)
+            XCTAssertNil(c.content.acknowledgment)
+            XCTAssertNil(c.content.resumingCue)
+            XCTAssertEqual(modelEntries(log).map(\.event), model, ending)
+            XCTAssertEqual(accentDecisions(), accents, ending)
+            XCTAssertEqual(choices.calls.count, 1)
+        }
+    }
+
+    @MainActor
+    func testRefusedFocusPoseLeavesOnlyTheTimedTargetOnAnEligibleSurface() async throws {
+        for reason in [PetActivityLogReason.actionPlaying, .reduceMotion, .hidden] {
+            let pets = try await pets(library())
+            let h = FloatingPetC1Harness()
+            let log = PetActivityLogStore()
+            let c = h.coordinator(pets, activityLog: log)
+            let choices = FloatingModelChoiceRequests()
+            let delays = ManualExpressionDelays()
+            let controller = expressionController(h, c, log, choices, delays: delays, headerVisible: true)
+            defer { controller.shutdown(); delays.wakeAll(); choices.replyAll(); c.shutdown(); pets.shutdown() }
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            h.activityChanges.send(())
+            try await drain()
+            switch reason {
+            case .actionPlaying: XCTAssertTrue(c.playAction(.review))
+            case .reduceMotion: h.reducesMotion = true; h.reduceMotionChanges.send(())
+            default: c.content.isOccluded = true // Header still present; desktop cannot play.
+            }
+            let preview = c.playingAction
+            try await publishLive(.workStarted, token: 1, after: 1, in: h)
+            try await waitUntil { choices.calls.count == 1 }
+            choices.reply(.init(expression: .focus))
+            try await waitUntil { delays.hasWait(15) && !controller.hasRequestInFlight }
+            XCTAssertEqual(modelEntries(log).map(\.event), [.modelAnimationSkipped(.work, reason)])
+            XCTAssertNil(c.content.resumingCue)
+            XCTAssertEqual(c.playingAction, preview)
+            if reason != .actionPlaying { XCTAssertNil(c.content.acknowledgment) }
+            let target = try XCTUnwrap(controller.overlay)
+            XCTAssertEqual(target.symbolName, "scope")
+            XCTAssertFalse(target.bobs)
+            XCTAssertEqual(target.expiresAt, h.time.addingTimeInterval(15))
+            XCTAssertEqual(controller.headerOverlay, target, "The header still shows standalone Focus: \(reason)")
+
+            if reason == .reduceMotion {
+                // Even in reduced motion, a new accepted context supersedes
+                // standalone Focus without waiting for a replacement answer.
+                try await publishLive(.workAdded, token: 2, after: 1, in: h)
+                XCTAssertNil(controller.headerOverlay)
+                XCTAssertNil(c.content.expression)
+                XCTAssertFalse(delays.hasWait(15))
+                let removed = log.log.entries.filter { $0.event == .accentRemoved(.replaced) }
+                XCTAssertEqual(removed.map(\.at), [h.time])
+                h.reducesMotion = false
+                h.reduceMotionChanges.send(())
+            } else {
+                c.content.isOccluded = false
+                h.time = target.expiresAt.addingTimeInterval(-0.125)
+                h.generatedAt = h.time
+                h.tickCue()
+                h.activityChanges.send(())
+                try await drain()
+                XCTAssertEqual(controller.headerOverlay, target)
+            }
+            XCTAssertNil(c.content.acknowledgment)
+            XCTAssertNil(c.content.resumingCue)
+            XCTAssertEqual(modelEntries(log).map(\.event), [.modelAnimationSkipped(.work, reason)], "Refused motion is never replayed")
+
+            h.time = target.expiresAt
+            delays.wake(15)
+            try await drain()
+            XCTAssertNil(controller.overlay)
+            XCTAssertNil(c.content.expression)
+            XCTAssertNil(controller.headerOverlay)
+            XCTAssertEqual(choices.calls.count, 1)
+            XCTAssertEqual(log.log.entries.filter { $0.event == .accentRemoved(.replaced) }.count,
+                           reason == .reduceMotion ? 1 : 0)
+        }
+    }
+
+    @MainActor
+    func testFocusPairEndsTogetherOnInvalidationOrMotionInterruption() async throws {
+        let cases: [(gate: String, held: Bool, reason: PetActivityLogReason)] = [
+            ("reduceMotion", false, .reduceMotion), ("provider", false, .settingChanged),
+            ("hide", true, .hidden), ("occlusion", false, .hidden), ("drag", false, .pointer),
+            ("waiting", false, .statusRow), ("failed", true, .statusRow), ("shutdown", true, .hidden)
+        ]
+        for (gate, held, reason) in cases {
+            let pets = try await pets(library())
+            let h = FloatingPetC1Harness()
+            let log = PetActivityLogStore()
+            let c = h.coordinator(pets, activityLog: log)
+            let choices = FloatingModelChoiceRequests()
+            let delays = ManualExpressionDelays()
+            let controller = expressionController(h, c, log, choices, delays: delays, headerVisible: true)
+            defer { controller.shutdown(); delays.wakeAll(); choices.replyAll(); c.shutdown(); pets.shutdown() }
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            h.activityChanges.send(())
+            try await drain()
+            try await publishLive(.workStarted, token: 1, after: 1, in: h)
+            try await waitUntil { choices.calls.count == 1 }
+            let genuine = try XCTUnwrap(c.content.acknowledgment)
+            if !held {
+                h.generatedAt = cueEnd(genuine)
+                h.tickCue(after: 3)
+                XCTAssertNil(c.content.acknowledgment)
+            }
+            choices.reply(.init(expression: .focus))
+            try await waitUntil { (held ? c.content.resumingCue != nil : delays.hasWait(15)) && !controller.hasRequestInFlight }
+            let pose = try XCTUnwrap(held ? c.content.resumingCue : c.content.acknowledgment)
+            if held {
+                XCTAssertEqual(c.content.acknowledgment, genuine)
+                XCTAssertNil(c.content.expression)
+            } else {
+                XCTAssertEqual(pose.startedAt, h.time, "An immediate pose shares the actual (delayed answer) start")
+                XCTAssertEqual(controller.overlay?.expiresAt, cueEnd(pose))
+                XCTAssertEqual(c.content.expression?.expression, .focus)
+                XCTAssertNil(c.content.resumingCue)
+            }
+            XCTAssertNil(controller.headerOverlay)
+
+            switch gate {
+            case "provider": controller.setProvider(.off)
+            case "hide": c.setEnabled(false)
+            case "occlusion": c.content.isOccluded = true
+            case "drag":
+                let frame = try XCTUnwrap(c.surfaceFrame)
+                h.pointer = CGPoint(x: frame.midX, y: frame.midY)
+                h.buttonDown = true
+                XCTAssertTrue(c.floatingPetDragBegan(at: h.pointer))
+                h.pointer.x -= 20
+                c.floatingPetDragMoved(to: h.pointer)
+                XCTAssertTrue(c.content.isCarried)
+            case "waiting", "failed":
+                h.statusOverride = gate == "waiting" ? .waiting : .failed
+                h.activityChanges.send(())
+            case "shutdown": c.shutdown()
+            default:
+                h.reducesMotion = true
+                h.reduceMotionChanges.send(())
+            }
+            try await drain()
+            XCTAssertNil(controller.overlay)
+            XCTAssertNil(controller.headerOverlay)
+            XCTAssertNil(c.content.expression)
+            XCTAssertNil(c.content.acknowledgment)
+            XCTAssertNil(c.content.resumingCue)
+            XCTAssertFalse(delays.hasWait(15))
+            let expected: [PetActivityLogEvent] = [
+                held ? .modelAnimationHeld(.work) : .modelAnimationStarted(.work), .modelAnimationSkipped(.work, reason)
+            ]
+            XCTAssertEqual(modelEntries(log).map(\.event), expected, gate)
+            let accentEnd: PetActivityLogEvent = held ? .accentSkipped(reason) : .accentRemoved(reason)
+            XCTAssertEqual(log.log.entries.filter { $0.event == accentEnd }.count, 1, gate)
+            XCTAssertEqual(log.log.entries.filter { $0.event == .accentShown(.focus) }.count, held ? 0 : 1, gate)
+
+            if gate == "hide" {
+                c.setEnabled(true)
+                try await waitUntil { c.isShowing }
+            }
+            if gate == "drag" {
+                h.buttonDown = false
+                c.floatingPetDragEnded(at: h.pointer)
+            }
+            c.content.isOccluded = false
+            h.statusOverride = nil
+            h.reducesMotion = false
+            h.reduceMotionChanges.send(())
+            h.time = cueEnd(pose)
+            h.generatedAt = h.time
+            h.deliverOldTicks()
+            h.activityChanges.send(())
+            try await drain()
+            XCTAssertNil(c.content.expression)
+            XCTAssertNil(c.content.acknowledgment)
+            XCTAssertNil(c.content.resumingCue)
+            XCTAssertTrue(c.content.expressionDates.isEmpty)
+            XCTAssertEqual(modelEntries(log).map(\.event), expected, "Interruptions do not leave stale motion: \(gate)")
+            XCTAssertEqual(log.log.entries.filter { $0.event == accentEnd }.count, 1, gate)
+            XCTAssertEqual(choices.calls.count, 1, "No stale model request on recovery")
         }
     }
 

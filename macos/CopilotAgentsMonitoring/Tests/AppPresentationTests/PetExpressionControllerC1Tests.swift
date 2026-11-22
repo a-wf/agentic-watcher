@@ -27,10 +27,12 @@ final class PetExpressionControllerC1Tests: XCTestCase {
             await drainExpressionTasks()
             XCTAssertEqual(choices.calls.first?.query, .init(event: .subagentActive, agentRole: .review))
             if let prompt = choices.calls.first?.prompt { prompts.append(prompt) }
-            choices.reply(0, .init(expression: .focus, animation: .review))
+            choices.reply(0, .init(expression: .focus, animation: .work))
             await drainExpressionTasks()
+            XCTAssertNil(h.controller.overlay, "A requested but unstarted animation has no paired target")
+            sink.start(at: h.clock)
             XCTAssertEqual(h.controller.overlay?.expression, .focus)
-            XCTAssertEqual(sink.requests.map(\.animation), [.review])
+            XCTAssertEqual(sink.requests.map(\.animation), [.work], "An explicit allowed choice beats the role fallback")
             XCTAssertEqual(sink.requests.first?.liveTokens, [1, 2])
             XCTAssertEqual(sink.requests.first?.freshness, 6)
             h.advance(11)
@@ -41,6 +43,7 @@ final class PetExpressionControllerC1Tests: XCTestCase {
             choices.reply(1, .init(expression: .focus, animation: .review))
             await drainExpressionTasks()
             XCTAssertEqual(sink.requests.count, 1)
+            XCTAssertNil(h.controller.overlay)
             XCTAssertEqual(log.log.entries.last?.event, .accentAnswered(.noValidAnswer))
             choices.replyAll()
             await h.finish()
@@ -49,6 +52,157 @@ final class PetExpressionControllerC1Tests: XCTestCase {
         XCTAssertEqual(Set(prompts).count, 1, "One bounded category prompt for all provider selections")
         // This override deliberately bypasses provider routing. Real-center
         // availability/routing is covered in PetLocalModelCenterC1Tests.
+    }
+
+    @MainActor
+    func testStandaloneFocusKeepsSampledLifetimeWithoutASinkOrWhenItsPoseIsUnsupported() async {
+        for (lifetime, refusesPose) in [(15.0, false), (30.0, true)] {
+            // All valid desktop atlases have the known rows. Simulate a sink
+            // refusing the contextual row without constructing an invalid atlas.
+            let sink = refusesPose ? ChoiceAnimationSink(acceptsAnimation: false) : nil
+            var draws: [ClosedRange<Double>] = []
+            let h = ExpressionControllerHarness(animationSink: sink, random: { range in
+                draws.append(range)
+                return draws.count == 1 ? lifetime : (45 - lifetime)
+            })
+            h.publish()
+            await drainExpressionTasks()
+            h.advance(1)
+            h.publish([.subagentActive], agentRole: .planTest)
+            await drainExpressionTasks()
+            h.requests.reply(0, .focus)
+            await drainExpressionTasks()
+
+            let overlay = h.controller.overlay
+            XCTAssertEqual(overlay?.expression, .focus)
+            XCTAssertEqual(overlay?.symbolName, "scope")
+            XCTAssertEqual(overlay?.bobs, false)
+            XCTAssertEqual(overlay?.expiresAt, h.clock.addingTimeInterval(lifetime))
+            XCTAssertEqual(h.content.expression, overlay)
+            XCTAssertEqual(h.controller.headerOverlay, overlay, "Standalone Focus is also visible on the header")
+            XCTAssertEqual(draws, [15...30], "Do not resample when a pose is refused")
+            if let sink { XCTAssertEqual(sink.requests.map(\.animation), [.wait]) }
+            XCTAssertTrue(h.delays.hasWait(lifetime))
+
+            h.advance(lifetime - 0.125)
+            XCTAssertEqual(h.content.expression, overlay, "The target is still present just before its deadline")
+            h.advance(0.125)
+            h.delays.wake(lifetime)
+            await drainExpressionTasks()
+            XCTAssertNil(h.controller.overlay)
+            XCTAssertNil(h.controller.headerOverlay)
+            XCTAssertNil(h.content.expression)
+            XCTAssertEqual(h.controller.requestsStarted, 1)
+            await h.finish()
+        }
+    }
+
+    @MainActor
+    func testOnlyAnAcceptedNewContextClearsStandaloneFocusEvenWhenItCannotRequest() async {
+        for (accent, allowsNewRequest) in [(PetExpression.focus, true), (.focus, false), (.nod, true)] {
+            let log = PetActivityLogStore()
+            let h = ExpressionControllerHarness(activityLog: log)
+            h.completions = false
+            h.publish()
+            await drainExpressionTasks()
+            h.advance(1)
+            h.publish([.workStarted])
+            await drainExpressionTasks()
+            h.requests.reply(0, accent)
+            await drainExpressionTasks()
+            let original = h.controller.headerOverlay
+            let lifetime = accent == .focus ? 15.0 : 2.5
+            XCTAssertEqual(original?.expression, accent)
+            XCTAssertTrue(h.delays.hasWait(lifetime))
+
+            h.publish() // Exact duplicate.
+            h.advance(0.5)
+            h.publish() // New snapshot, same observation tokens.
+            h.advance(0.5)
+            h.publish([.subagentCompleted]) // Dropped: completion reactions are off.
+            await drainExpressionTasks()
+            XCTAssertEqual(h.controller.headerOverlay, original)
+            XCTAssertTrue(h.delays.hasWait(lifetime))
+            XCTAssertFalse(log.log.entries.contains { $0.event == .accentRemoved(.replaced) })
+
+            // No gate-change notification yet: exercise the accepted snapshot
+            // path, including replacement before its own presentation check.
+            h.allowsAccent = allowsNewRequest
+            h.advance(0.5)
+            h.publish([.workAdded])
+            await drainExpressionTasks()
+            XCTAssertEqual(h.requests.calls.count, 1, "The new context is on cooldown or ineligible")
+            if accent == .focus {
+                XCTAssertNil(h.controller.headerOverlay)
+                XCTAssertNil(h.content.expression)
+                XCTAssertFalse(h.delays.hasWait(lifetime))
+            } else {
+                XCTAssertEqual(h.controller.headerOverlay, original)
+                XCTAssertEqual(h.content.expression, original)
+                XCTAssertTrue(h.delays.hasWait(lifetime))
+            }
+            let shared = log.log.entries.filter { $0.surface == .shared }.map(\.event)
+            var expected: [PetActivityLogEvent] = [.accentRequested(.workStarted), .accentAnswered(.accent(accent)), .accentShown(accent)]
+            if accent == .focus { expected.append(.accentRemoved(.replaced)) }
+            if !allowsNewRequest { expected.append(.accentSkipped(.notPresentable)) }
+            XCTAssertEqual(shared, expected)
+
+            h.advance(lifetime)
+            h.publish() // Same tokens at the original target deadline.
+            h.delays.wake(lifetime)
+            await drainExpressionTasks()
+            XCTAssertNil(h.controller.headerOverlay)
+            XCTAssertNil(h.content.expression)
+            XCTAssertEqual(log.log.entries.filter { $0.event == .accentRemoved(.replaced) }.count, accent == .focus ? 1 : 0)
+            XCTAssertEqual(h.requests.calls.count, 1)
+            await h.finish()
+        }
+    }
+
+    @MainActor
+    func testNotPresentableStartCancelsOnlyItsOwnStillLivePose() async {
+        for replaced in [false, true] {
+            let choices = ControlledChoiceRequester()
+            let sink = ChoiceAnimationSink()
+            let log = PetActivityLogStore()
+            let h = ExpressionControllerHarness(
+                choiceRequester: { query, prompt in await choices.request(query, prompt) },
+                animationSink: sink, activityLog: log
+            )
+            h.publish()
+            await drainExpressionTasks()
+            h.advance(1)
+            h.publish([.workStarted])
+            await drainExpressionTasks()
+            choices.reply(0, .init(expression: .focus))
+            await drainExpressionTasks()
+            XCTAssertEqual(sink.active?.animation, .work)
+            XCTAssertNil(h.controller.overlay)
+
+            // The sink reports a rendered start, but the controller can no
+            // longer present. No change notification has invalidated it yet.
+            h.visible = false
+            sink.start(at: h.clock)
+            if replaced {
+                // Same main-actor turn: the renderer has already ended this
+                // pair and installed another pose by the deferred cancel.
+                XCTAssertTrue(sink.playModelAnimation(.init(
+                    animation: .review, detectedAt: h.clock, freshness: 6, liveTokens: []
+                )))
+            }
+            await drainExpressionTasks()
+            XCTAssertEqual(sink.active?.animation, replaced ? .review : nil)
+            XCTAssertEqual(sink.interruptions, replaced ? [] : [.notPresentable])
+            XCTAssertNil(h.controller.headerOverlay)
+            XCTAssertNil(h.content.expression)
+            XCTAssertFalse(h.delays.hasWait(15))
+            XCTAssertEqual(log.log.entries.filter { $0.surface == .shared }.map(\.event), [
+                .accentRequested(.workStarted), .accentAnswered(.accent(.focus)),
+                .accentShown(.focus), .accentRemoved(.notPresentable)
+            ])
+            choices.replyAll()
+            await h.finish()
+        }
     }
 
     @MainActor
@@ -78,7 +232,8 @@ final class PetExpressionControllerC1Tests: XCTestCase {
             XCTAssertNil(h.content.expression)
             XCTAssertNil(h.content.expression?.symbolName)
             XCTAssertFalse(h.content.expression?.bobs ?? false)
-            XCTAssertFalse(h.delays.hasWait(2.5), "A replaced answer never schedules an accent lifetime")
+            XCTAssertFalse(h.delays.hasWait(2.5) || h.delays.hasWait(15),
+                           "A replaced answer never schedules an accent lifetime")
             XCTAssertEqual(choices.calls.count, 1, "No concurrent replacement; existing cooldown/join protections remain")
             var expected: [PetActivityLogEvent] = [
                 .accentRequested(.subagentActive), .accentAnswered(.animation(.review, expression: expression))
@@ -434,10 +589,10 @@ final class PetExpressionControllerC1Tests: XCTestCase {
             h.publish([.workStarted])
             await drainExpressionTasks()
             h.advance(age)
-            h.requests.reply(0, .focus)
+            h.requests.reply(0, .nod)
             await drainExpressionTasks()
             if age == 6 {
-                XCTAssertEqual(h.controller.overlay?.expression, .focus)
+                XCTAssertEqual(h.controller.overlay?.expression, .nod)
                 XCTAssertEqual(h.controller.overlay?.expiresAt, h.clock.addingTimeInterval(2.5))
                 XCTAssertTrue(h.delays.hasWait(2.5))
                 h.advance(2.5)
@@ -570,7 +725,7 @@ final class PetActivityLogControllerC1Tests: XCTestCase {
                     h.requests.reply(0, .focus)
                     await drainExpressionTasks()
                     XCTAssertEqual(h.controller.overlay?.expression, .focus)
-                    XCTAssertTrue(h.delays.hasWait(2.5))
+                    XCTAssertTrue(h.delays.hasWait(15))
                 } else {
                     XCTAssertTrue(h.controller.hasRequestInFlight)
                 }
@@ -588,7 +743,7 @@ final class PetActivityLogControllerC1Tests: XCTestCase {
                 XCTAssertNil(h.controller.overlay)
                 XCTAssertNil(h.content.expression)
                 XCTAssertEqual(h.content.state, .idle, "A provider switch cannot change the factual row")
-                XCTAssertFalse(h.delays.hasWait(2.5))
+                XCTAssertFalse(h.delays.hasWait(15))
                 XCTAssertEqual(h.controller.timeline.count, 0)
                 XCTAssertEqual(h.controller.provider, provider)
                 XCTAssertEqual(PresentationPreferences.loadPetExpressionProvider(defaults: h.defaults), provider)
@@ -653,8 +808,8 @@ final class PetActivityLogControllerC1Tests: XCTestCase {
             XCTAssertEqual(h.requests.maximumActive, 1)
             XCTAssertEqual(log.log.entries, saved)
             if answer == .focus {
-                h.advance(2.5)
-                h.delays.wake(2.5)
+                h.advance(15)
+                h.delays.wake(15)
                 await drainExpressionTasks()
                 XCTAssertNil(h.controller.overlay)
                 XCTAssertEqual(log.log.entries, saved, "Natural expiry does not fabricate an activity or early cancellation")
@@ -704,8 +859,8 @@ final class PetActivityLogControllerC1Tests: XCTestCase {
             XCTAssertTrue(finished, "Injected real validator request \(index) did not settle")
             guard finished else { return }
             if index == 0 {
-                h.advance(2.5)
-                h.delays.wake(2.5)
+                h.advance(15)
+                h.delays.wake(15)
                 await drainExpressionTasks()
             }
         }
@@ -876,7 +1031,7 @@ private final class ExpressionControllerHarness {
     init(
         enabled: Bool = true, requester external: PetExpressionRequester? = nil, injectRequester: Bool = true,
         choiceRequester: PetExpressionChoiceRequester? = nil, animationSink: PetModelAnimationSink? = nil,
-        activityLog: PetActivityLogStore? = nil
+        activityLog: PetActivityLogStore? = nil, random: @escaping (ClosedRange<Double>) -> Double = { $0.lowerBound }
     ) {
         defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
@@ -897,7 +1052,8 @@ private final class ExpressionControllerHarness {
             requester: injectRequester ? (external ?? { event, prompt in await requests.request(event, prompt) }) : nil,
             choiceRequester: choiceRequester, animationSink: animationSink,
             sleeper: { seconds in await delays.sleep(seconds) },
-            defaults: defaults, now: { [weak self] in self?.clock ?? .distantPast }, activityLog: activityLog
+            defaults: defaults, now: { [weak self] in self?.clock ?? .distantPast }, activityLog: activityLog,
+            random: random
         )
     }
 
@@ -944,8 +1100,28 @@ private final class ExpressionControllerHarness {
 @MainActor
 private final class ChoiceAnimationSink: PetModelAnimationSink {
     private(set) var requests: [PetModelAnimationRequest] = []
-    func playModelAnimation(_ request: PetModelAnimationRequest) -> Bool { requests.append(request); return true }
-    func cancelModelAnimation(reason: PetActivityLogReason) {}
+    private(set) var active: PetModelAnimationRequest?
+    private(set) var interruptions: [PetActivityLogReason] = []
+    private let acceptsAnimation: Bool
+
+    init(acceptsAnimation: Bool = true) { self.acceptsAnimation = acceptsAnimation }
+
+    func playModelAnimation(_ request: PetModelAnimationRequest) -> Bool {
+        requests.append(request)
+        guard acceptsAnimation else { return false }
+        active?.pairing?.ended(reason: .replaced)
+        active = request
+        return true
+    }
+
+    func start(at date: Date) { active?.pairing?.started(at: date) }
+
+    func cancelModelAnimation(reason: PetActivityLogReason) {
+        guard let pose = active else { return }
+        interruptions.append(reason)
+        active = nil
+        pose.pairing?.ended(reason: reason)
+    }
 }
 
 @MainActor
@@ -1009,7 +1185,7 @@ private final class ControlledExpressionRequester {
 }
 
 @MainActor
-private final class ManualExpressionDelays {
+final class ManualExpressionDelays {
     private struct Wait { let seconds: TimeInterval; let continuation: CheckedContinuation<Void, Never> }
     private var nextID = 0
     private var waits: [Int: Wait] = [:]

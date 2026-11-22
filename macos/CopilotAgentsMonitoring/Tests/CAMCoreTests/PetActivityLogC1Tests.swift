@@ -45,6 +45,23 @@ final class PetActivityLogC1Tests: XCTestCase {
         XCTAssertEqual(next.unlinkedSources, 1)
     }
 
+    func testExpressionAndModelPoseDetailsDescribeTheirDifferentDisplayTimes() {
+        var log = PetActivityLog()
+        log.record(.accentShown(.focus), surface: .shared, at: date(1))
+        log.record(.accentShown(.sparkle), surface: .shared, at: date(2))
+        log.record(.modelAnimationStarted(.wait), surface: .desktop, at: date(3))
+        let details = log.entries.map(\.event.detail)
+        guard details.count == 3 else { return XCTFail("Expected focus, sparkle and model-pose details") }
+        XCTAssertTrue(details[0].contains("15–30 s"))
+        XCTAssertTrue(details[0].contains("ends with its paired pose"))
+        XCTAssertFalse(details[0].contains("2.5 s"))
+        XCTAssertTrue(details[1].contains("2.5 s"))
+        XCTAssertFalse(details[1].contains("15–30 s"))
+        XCTAssertTrue(details[2].contains("3 s on the desktop pet"))
+        XCTAssertTrue(details[2].contains("15–30 s with Focus"))
+        XCTAssertTrue(details[2].contains("changes no status"))
+    }
+
     func testFiveHundredAndFirstEntryEvictsOldestWithoutWallClockReordering() {
         var log = PetActivityLog()
         for index in 1...501 {

@@ -101,13 +101,77 @@ struct PetModelAnimationRequest: Equatable {
     let freshness: TimeInterval
     /// Anonymous live tokens of the batch (activity log links only).
     let liveTokens: [UInt64]
+    /// Set when a Focus accent is paired with this pose: the pose then lasts
+    /// `pairing.duration` (instead of `PetVisualRhythm.eventDuration`) and
+    /// the renderer reports its actual start and its removal.
+    var pairing: PetModelAnimationPairing? = nil
+}
+
+/// Ties a Focus accent to the model pose it is paired with, so both begin at
+/// the pose's actual start (after any event cue it was held behind) and end
+/// together at one shared expiry, or both end early. The renderer calls
+/// `started(at:)` once when the pose really begins (with its start) and
+/// `ended(reason:)` once when it is removed (nil: it ran its course).
+/// Handlers never call back into the renderer synchronously.
+@MainActor
+final class PetModelAnimationPairing {
+    /// Shared lifetime of the pose and the accent (sampled once).
+    let duration: TimeInterval
+    /// The paired accent and the overlay id reserved for it, so the
+    /// renderer can draw the identical target on the pose's own timeline.
+    let target: PetExpression
+    let targetID: UInt64
+    /// The renderer still holds the pose (not ended).
+    private(set) var isLive = true
+    /// When the renderer will start (or started) the accepted pose; from
+    /// then on it draws the pose and its target on its own timeline.
+    var scheduledStart: Date?
+    private var onStart: ((PetModelAnimationPairing, Date) -> Void)?
+    private var onEnd: ((PetModelAnimationPairing, PetActivityLogReason?) -> Void)?
+
+    init(
+        duration: TimeInterval,
+        target: PetExpression,
+        targetID: UInt64,
+        onStart: @escaping (PetModelAnimationPairing, Date) -> Void,
+        onEnd: @escaping (PetModelAnimationPairing, PetActivityLogReason?) -> Void
+    ) {
+        self.duration = duration
+        self.target = target
+        self.targetID = targetID
+        self.onStart = onStart
+        self.onEnd = onEnd
+    }
+
+    /// The pose began at `date` (once; ignored after `ended`).
+    func started(at date: Date) {
+        guard let handler = onStart else { return }
+        onStart = nil
+        handler(self, date)
+    }
+
+    /// The pose was removed (once): `reason` nil when it ran its course.
+    func ended(reason: PetActivityLogReason?) {
+        isLive = false
+        onStart = nil
+        guard let handler = onEnd else { return }
+        onEnd = nil
+        handler(self, reason)
+    }
+}
+
+extension PetModelAnimationPairing: Equatable {
+    nonisolated static func == (lhs: PetModelAnimationPairing, rhs: PetModelAnimationPairing) -> Bool {
+        lhs === rhs
+    }
 }
 
 /// The renderer side of model animations. It decides (and logs) whether
 /// and when a request plays; it never changes status, placement or events.
 @MainActor
 protocol PetModelAnimationSink: AnyObject {
-    /// Returns whether the animation was accepted (started or held).
+    /// Returns whether the animation was accepted (started or held). A
+    /// paired request (`pairing`) is reported started/ended through it.
     @discardableResult
     func playModelAnimation(_ request: PetModelAnimationRequest) -> Bool
     /// Drops a held or playing model animation (engine switched, surface
@@ -157,6 +221,21 @@ typealias PetExpressionSleeper = @Sendable (TimeInterval) async -> Void
 ///   action, interaction or reaction). Invalidation also drops it there.
 ///   Without an engine nothing of this runs: the deterministic reactions
 ///   (`PetVisualRhythm`) remain the fallback.
+/// - Focus: its accent lasts one random 15–30 s (`focusLifetime`; every
+///   other accent keeps `accentLifetime`). With an animation sink it is
+///   paired with a pose: the answer's own (validated) animation, else the
+///   context's existing one (`PetExpressionQuery.contextualAnimation`).
+///   The pose then uses that same sampled lifetime; the accent appears only
+///   when the pose actually starts (after any event cue it is held behind)
+///   and both share one expiry. When the pose is dropped (held or playing:
+///   a newer context, an event cue, Reduce Motion, hiding, a blocker,
+///   invalidation), the accent goes with it; nothing resumes or replays.
+///   When no pose is identifiable or the sink does not accept it (no sink,
+///   e.g. the header pet alone, a hidden desktop pet, Reduce Motion, an
+///   unsupported row, ...), Focus shows alone for its 15–30 s. Any newer
+///   accepted context ends a Focus (paired or alone); other accents keep
+///   their short life. The header pet plays no model pose, so it never
+///   shows a paired Focus (`headerOverlay`), only standalone accents.
 /// - Activity log (optional `activityLog`): only actual decisions on events
 ///   this controller accepted (no accent attempted and why, a request
 ///   started, its validated answer — `none` and "no valid answer" told apart,
@@ -169,10 +248,22 @@ final class PetExpressionController: ObservableObject {
     static let cooldown: TimeInterval = 10
     static let applyFreshness: TimeInterval = 6
     static let accentLifetime: TimeInterval = 2.5
+    /// Lifetime of a Focus accent (and of the pose paired with it).
+    static let focusLifetime: ClosedRange<TimeInterval> = 15...30
 
     @Published private(set) var provider: PetExpressionProvider
     @Published private(set) var overlay: PetExpressionOverlay? {
         didSet { floatingContent?.expression = overlay }
+    }
+
+    /// The accent for the header pet: the shared one, except a Focus target
+    /// paired with a desktop pose. The header plays no model pose, so a
+    /// paired target belongs to the desktop pet only (drawn there on the
+    /// pose's own timeline); the header never shows it without its motion.
+    var headerOverlay: PetExpressionOverlay? {
+        guard let overlay else { return nil }
+        if let pair = focusPair, pair.handle.targetID == overlay.id { return nil }
+        return overlay
     }
 
     private let inputs: PetExpressionInputs
@@ -215,6 +306,20 @@ final class PetExpressionController: ObservableObject {
     private var inFlight: Task<Void, Never>?
     private var drainTask: Task<Void, Never>?
     private var clearTask: Task<Void, Never>?
+    /// A Focus accent paired with a pose handed to the sink (held or
+    /// playing). Its overlay (`overlayID`) exists only while the pose plays.
+    private struct FocusPair {
+        let handle: PetModelAnimationPairing
+        let liveTokens: [UInt64]
+        var overlayID: UInt64?
+    }
+    private var focusPair: FocusPair?
+    /// `invalidate` is ending a held pair that has already rendered through
+    /// the renderer (its start report is then recorded, not re-judged).
+    private var endingRenderedPair = false
+    /// Draws a value in the range (test seam; out-of-range or non-finite
+    /// values are clamped).
+    private let random: (ClosedRange<Double>) -> Double
     private var lastStartAt: Date?
     private var generation: UInt64 = 0
     private var overlayCounter: UInt64 = 0
@@ -234,9 +339,11 @@ final class PetExpressionController: ObservableObject {
         },
         defaults: UserDefaults = .standard,
         now: @escaping @MainActor () -> Date = { Date() },
-        activityLog: PetActivityLogStore? = nil
+        activityLog: PetActivityLogStore? = nil,
+        random: @escaping (ClosedRange<Double>) -> Double = { Double.random(in: $0) }
     ) {
         self.inputs = inputs
+        self.random = random
         self.floatingContent = floatingContent
         self.activityLog = activityLog
         self.localModels = localModels
@@ -343,6 +450,18 @@ final class PetExpressionController: ObservableObject {
         // the old context and is dropped there too (logged as replaced).
         context &+= 1
         animationSink?.cancelModelAnimation(reason: .replaced)
+        // A paired Focus goes with its pose (already ended by the sink's
+        // report; this also covers a sink that never reported).
+        endFocusPair(reason: .replaced)
+        // A standalone Focus (15–30 s) answers the old context too: it ends
+        // here rather than lasting into the new one (even when the new event
+        // gets no request or answer). Other accents keep their short life.
+        if let stale = overlay, stale.expression == .focus {
+            if now() < stale.expiresAt { audit(.accentRemoved(.replaced), at: now()) }
+            clearTask?.cancel()
+            clearTask = nil
+            overlay = nil
+        }
         let query = PetExpressionQuery(event: chosen.kind, agentRole: chosen.agentRole)
         let tokens = batch.accepted.map(\.token)
         let at = now()
@@ -455,6 +574,18 @@ final class PetExpressionController: ObservableObject {
             audit(.accentSkipped(.notPresentable), at: at, tokens: tokens)
             return
         }
+        // A previous paired Focus never outlives a newly applied answer
+        // (normally already ended with its context); neither half remains.
+        if focusPair != nil {
+            endFocusPair(reason: .replaced)
+            animationSink?.cancelModelAnimation(reason: .replaced)
+        }
+        if choice.expression == .focus,
+           let paired = choice.animation != .none ? choice.animation : candidate.query.contextualAnimation,
+           let sink = animationSink {
+            applyPairedFocus(paired, sink: sink, candidate: candidate, at: at)
+            return
+        }
         if choice.expression != .none {
             show(choice.expression, at: at)
             audit(.accentShown(choice.expression), at: at, tokens: tokens)
@@ -468,17 +599,124 @@ final class PetExpressionController: ObservableObject {
         }
     }
 
-    private func show(_ expression: PetExpression, at: Date) {
+    /// Hands Focus and its pose to the sink as one pair sharing a single
+    /// sampled lifetime: the accent shows when the pose actually starts
+    /// (`focusPairStarted`) and ends with it (`focusPairEnded`). When the
+    /// sink does not accept the pose, Focus shows alone (same lifetime).
+    private func applyPairedFocus(
+        _ animation: PetModelAnimation, sink: PetModelAnimationSink, candidate: Candidate, at: Date
+    ) {
+        let lifetime = focusLifetimeSample()
         overlayCounter &+= 1
-        let id = overlayCounter
-        overlay = PetExpressionOverlay(id: id, expression: expression, expiresAt: at.addingTimeInterval(Self.accentLifetime))
+        let handle = PetModelAnimationPairing(
+            duration: lifetime, target: .focus, targetID: overlayCounter,
+            onStart: { [weak self] in self?.focusPairStarted($0, at: $1) },
+            onEnd: { [weak self] in self?.focusPairEnded($0, reason: $1) }
+        )
+        focusPair = FocusPair(handle: handle, liveTokens: candidate.liveTokens)
+        // The renderer arbitrates and logs the pose (desktop surface).
+        let accepted = sink.playModelAnimation(PetModelAnimationRequest(
+            animation: animation, detectedAt: candidate.detectedAt,
+            freshness: Self.applyFreshness, liveTokens: candidate.liveTokens, pairing: handle
+        ))
+        // Accepted (held or playing), or accepted and already dropped again
+        // (reported and logged by `focusPairEnded`): nothing more here.
+        guard !accepted, focusPair?.handle === handle else { return }
+        focusPair = nil
+        show(.focus, at: at, lifetime: lifetime)
+        audit(.accentShown(.focus), at: at, tokens: candidate.liveTokens)
+    }
+
+    /// The paired pose really began at `start`. The renderer has drawn the
+    /// target with it since then (on the pose's own timeline), so it is
+    /// recorded as shown; it is set here until the pose's own end (one
+    /// shared expiry), or cleared at once (with the pose) when it may no
+    /// longer show, or recorded as already over when reported that late.
+    private func focusPairStarted(_ handle: PetModelAnimationPairing, at start: Date, checkPresentable: Bool = true) {
+        guard var pair = focusPair, pair.handle === handle, pair.overlayID == nil else { return }
+        let at = now()
+        let expiry = start.addingTimeInterval(handle.duration)
+        audit(.accentShown(handle.target), at: at, tokens: pair.liveTokens)
+        guard expiry > at else {
+            // Reported only after the shared expiry: it ran its course.
+            focusPair = nil
+            return
+        }
+        pair.overlayID = show(handle.target, at: at, expiresAt: expiry, id: handle.targetID)
+        focusPair = pair
+        guard !checkPresentable || endingRenderedPair || canPresent(at: at) else {
+            endFocusPair(reason: .notPresentable)
+            // Never a half: the pose is dropped too, after the renderer's
+            // current update (only if it still holds this very pose).
+            Task { @MainActor [weak self] in
+                guard handle.isLive else { return }
+                self?.animationSink?.cancelModelAnimation(reason: .notPresentable)
+            }
+            return
+        }
+    }
+
+    /// The paired pose was removed: Focus goes with it (`reason` nil: the
+    /// pose ran its course at the shared expiry).
+    private func focusPairEnded(_ handle: PetModelAnimationPairing, reason: PetActivityLogReason?) {
+        guard focusPair?.handle === handle else { return }
+        endFocusPair(reason: reason ?? .replaced, completed: reason == nil)
+    }
+
+    /// Detaches the paired Focus (no further reports apply) and clears its
+    /// accent if shown; logged unless it completed. Never touches the sink.
+    private func endFocusPair(reason: PetActivityLogReason, completed: Bool = false) {
+        guard let pair = focusPair else { return }
+        focusPair = nil
+        let at = now()
+        guard let id = pair.overlayID else {
+            if !completed { audit(.accentSkipped(reason), at: at, tokens: pair.liveTokens) }
+            return
+        }
+        guard overlay?.id == id else { return }
+        if !completed, let expiresAt = overlay?.expiresAt, at < expiresAt { audit(.accentRemoved(reason), at: at) }
+        clearTask?.cancel()
+        clearTask = nil
+        overlay = nil
+    }
+
+    /// One Focus lifetime in `focusLifetime` (clamped).
+    private func focusLifetimeSample() -> TimeInterval {
+        let range = Self.focusLifetime
+        let value = random(range)
+        return value.isFinite ? min(max(value, range.lowerBound), range.upperBound) : range.upperBound
+    }
+
+    /// Shows a standalone accent: Focus for one sampled `focusLifetime`
+    /// (unless `lifetime` is given), any other for `accentLifetime`.
+    private func show(_ expression: PetExpression, at: Date, lifetime: TimeInterval? = nil) {
+        let lifetime = lifetime ?? (expression == .focus ? focusLifetimeSample() : Self.accentLifetime)
+        show(expression, at: at, expiresAt: at.addingTimeInterval(lifetime))
+    }
+
+    /// Sets the accent until `expiresAt` (`id`: a reserved overlay id, else
+    /// a new one) and schedules its clearing.
+    @discardableResult
+    private func show(_ expression: PetExpression, at: Date, expiresAt: Date, id reserved: UInt64? = nil) -> UInt64 {
+        let id: UInt64
+        if let reserved {
+            id = reserved
+        } else {
+            overlayCounter &+= 1
+            id = overlayCounter
+        }
+        overlay = PetExpressionOverlay(id: id, expression: expression, expiresAt: expiresAt)
         clearTask?.cancel()
         let sleeper = self.sleeper
+        let lifetime = expiresAt.timeIntervalSince(at)
         clearTask = Task { [weak self] in
-            await sleeper(Self.accentLifetime)
+            await sleeper(lifetime)
             guard !Task.isCancelled, let self, self.overlay?.id == id else { return }
             self.overlay = nil
+            // A paired Focus ends with its pose at the same expiry.
+            if self.focusPair?.overlayID == id { self.focusPair = nil }
         }
+        return id
     }
 
     /// Something changed: drop everything that is no longer presentable.
@@ -495,13 +733,36 @@ final class PetExpressionController: ObservableObject {
     /// one may start), drops pending work and clears the accent. `reason`
     /// only describes it in the activity log.
     private func invalidate(reason: PetActivityLogReason) {
+        // A held pair whose pose (and target) the renderer has already
+        // started drawing, before its late start report arrived, is ended
+        // through the renderer first: it records the pose's start, then its
+        // target's (shown), then drops both with this reason, in that order.
+        // A renderer that does not report leaves it to be recorded as shown
+        // here, so it is removed below rather than "not shown".
+        if let held = focusPair, held.overlayID == nil, let start = held.handle.scheduledStart, now() >= start {
+            endingRenderedPair = true
+            animationSink?.cancelModelAnimation(reason: reason)
+            endingRenderedPair = false
+            if focusPair?.handle === held.handle {
+                focusPairStarted(held.handle, at: start, checkPresentable: false)
+            }
+        }
+        // Detached first: the sink's report of the dropped pose (below)
+        // then changes nothing here and is not logged twice.
+        let pair = focusPair
+        focusPair = nil
         if activityLog != nil {
             let at = now()
             if inFlight != nil, let tokens = loggedRequestTokens {
                 audit(.accentCancelled(reason), at: at, tokens: tokens)
             }
             if let dropped = pending { audit(.accentSkipped(reason), at: at, tokens: dropped.liveTokens) }
-            if overlay != nil { audit(.accentRemoved(reason), at: at) }
+            if overlay != nil {
+                audit(.accentRemoved(reason), at: at)
+            } else if let pair, pair.overlayID == nil {
+                // A paired Focus still held behind an event cue.
+                audit(.accentSkipped(reason), at: at, tokens: pair.liveTokens)
+            }
         }
         loggedRequestTokens = nil
         generation &+= 1

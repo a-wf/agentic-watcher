@@ -160,32 +160,37 @@ struct FloatingPetView: View {
             let motion = reduceMotion || content.isOccluded ? nil : content.dragMotion
             let showsCues = !reduceMotion && !content.isOccluded && !content.isCarried
                 && content.sheet != nil && content.state != .waiting && content.state != .failed
-            TimelineView(FloatingPetDragMotionSchedule(motion: motion)) { context in
-                PetSpriteView(
-                    sheet: content.sheet, state: content.state, animate: !reduceMotion && !content.isOccluded,
-                    acknowledgment: content.isCarried ? nil : content.acknowledgment,
-                    resuming: content.isCarried ? nil : content.resumingCue
-                )
-                    .frame(width: geometry.size.width, height: geometry.size.height)
-                    .transformEffect(motion?.swiftUITransform(at: context.date) ?? .identity)
-            }
-                .frame(width: geometry.size.width, height: geometry.size.height)
-                // Small drawings of the cue's established context (inside
-                // the panel; never hit-tested; none for rest or walks).
-                .overlay {
-                    if showsCues {
-                        FloatingPetGraffitiLayer(
-                            cue: content.acknowledgment, mark: content.cueMark,
-                            resuming: content.resumingCue, resumingMark: content.resumingMark
-                        )
+            // The accent is evaluated on the paired pose's own timeline (its
+            // start and end), so a Focus target and its pose switch together.
+            TimelineView(.explicit(content.expressionDates)) { accentContext in
+                TimelineView(FloatingPetDragMotionSchedule(motion: motion)) { context in
+                    PetSpriteView(
+                        sheet: content.sheet, state: content.state, animate: !reduceMotion && !content.isOccluded,
+                        acknowledgment: content.isCarried ? nil : content.acknowledgment,
+                        resuming: content.isCarried ? nil : content.resumingCue
+                    )
                         .frame(width: geometry.size.width, height: geometry.size.height)
-                    }
+                        .transformEffect(motion?.swiftUITransform(at: context.date) ?? .identity)
                 }
-                // Optional local-model accent; never during a drag.
-                .modifier(PetExpressionAccent(
-                    overlay: content.isDragging ? nil : content.expression, reduceMotion: reduceMotion,
-                    symbolSize: max(10, geometry.size.width * 0.18), bobHeight: 3
-                ))
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                    // Small drawings of the cue's established context (inside
+                    // the panel; never hit-tested; none for rest or walks).
+                    .overlay {
+                        if showsCues {
+                            FloatingPetGraffitiLayer(
+                                cue: content.acknowledgment, mark: content.cueMark,
+                                resuming: content.resumingCue, resumingMark: content.resumingMark
+                            )
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                        }
+                    }
+                    // Optional local-model accent; never during a drag.
+                    .modifier(PetExpressionAccent(
+                        overlay: content.isDragging ? nil : content.expression(at: accentContext.date),
+                        reduceMotion: reduceMotion,
+                        symbolSize: max(10, geometry.size.width * 0.18), bobHeight: 3
+                    ))
+            }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
