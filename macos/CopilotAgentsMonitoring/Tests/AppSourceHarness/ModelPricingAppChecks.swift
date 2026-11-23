@@ -1,5 +1,8 @@
 import Foundation
 @testable import CAMCore
+#if MENU_BAR_PROBE
+import AppKit
+#endif
 
 enum AccountingProbeClock {
     private static let lock = NSLock()
@@ -66,6 +69,12 @@ enum ModelPricingAppChecks {
         let pricingService = ModelPricingService(storeLocation: .inMemory, sessionConfiguration: config, now: { now })
         let transport = PricingRecordingService()
         let app = PricingAppProbe(transport, pricingService: pricingService)
+        #if MENU_BAR_PROBE
+        if CommandLine.arguments.contains("--menu-bar") {
+            await checkMenuBar(app, transport: transport)
+            return
+        }
+        #endif
         let refreshed = ModelPricingSnapshot(revision: 1, source: .modelsDev, fetchedAt: now,
                                              coverage: ModelsDevCatalog.Coverage(), entries: [:])
         func usage(_ request: PricingRecordingService.Request, pricing: ModelPricingSnapshot? = nil,
@@ -556,4 +565,216 @@ enum ModelPricingAppChecks {
         print("PASS pricing-app: visible/hidden requery, revision gates, reset, manual failure, shutdown")
 
     }
+
+    #if MENU_BAR_PROBE
+    @MainActor
+    private static func checkMenuBar(_ app: PricingAppProbe, transport: PricingRecordingService) async {
+        defer { ProbePreferences.defaults.removePersistentDomain(forName: ProbePreferences.suite) }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/New_York")!
+        let beforeMidnight = calendar.date(from: DateComponents(year: 2026, month: 7, day: 15, hour: 23))!
+        let midnight = calendar.startOfDay(for: calendar.date(byAdding: .day, value: 1, to: beforeMidnight)!)
+        AccountingProbeClock.override = beforeMidnight
+        app.headerCalendar = calendar
+        app.panelTab = .agents
+        let status = MenuBarStatusProbe(app)
+        let button = status.statusItem.button!
+
+        func expectButton(
+            _ title: String, help: String, spoken: String, stacked: [String]? = nil,
+            iconOnly: Bool = false, afterRender: Int = 0,
+            file: StaticString = #file, line: UInt = #line
+        ) async {
+            let stackedSize = stacked.map {
+                MenuBarStackedLabel.layout(lines: $0, iconSize: status.statusIcon.size, height: status.statusBarHeight).size
+            }
+            func matches() -> Bool {
+                guard let image = button.image, image.isTemplate else { return false }
+                let expectedImage = stackedSize.map { image !== status.statusIcon && image.size == $0 }
+                    ?? (image === status.statusIcon)
+                return expectedImage && !status.popover.isShown && button.renderCount > afterRender
+                    && button.title == title
+                    && button.imagePosition == (iconOnly || stacked != nil ? .imageOnly : .imageLeading)
+                    && button.toolTip?.contains(help) == true && button.accessibilityLabel?.contains(spoken) == true
+            }
+            let deadline = Date().addingTimeInterval(3)
+            while !matches(), Date() < deadline {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            assert(matches(),
+                   "Expected title '\(title)', help '\(help)', accessibility '\(spoken)', stacked \(stacked ?? []), icon-only \(iconOnly); got title '\(button.title)', help '\(button.toolTip ?? "nil")', accessibility '\(button.accessibilityLabel ?? "nil")', position \(button.imagePosition), image size \(String(describing: button.image?.size))",
+                   file: file, line: line)
+        }
+
+        func expectStacked(
+            _ tokens: String, cost: String, help: String, afterRender: Int = 0,
+            file: StaticString = #file, line: UInt = #line
+        ) async {
+            await expectButton("", help: help, spoken: "\(tokens) · \(cost)", stacked: [tokens, cost],
+                               afterRender: afterRender, file: file, line: line)
+        }
+
+        func assertTodayMatchesHeader(
+            tokens: Int64, cost: String, file: StaticString = #file, line: UInt = #line
+        ) {
+            let now = AccountingProbeClock.current()
+            guard let header = app.checkedDisplayedHeader(now: now) else {
+                assertionFailure("Expected a displayable Today header", file: file, line: line)
+                return
+            }
+            assert(header.period == .day && header == app.headerSummary, file: file, line: line)
+            assert(header.periodStart == app.headerCalendar.startOfDay(for: now), file: file, line: line)
+            let headerCost = TokenFormat.headerCost(header.cost)
+            assert(header.tokens == tokens && headerCost == cost,
+                   "Unexpected Today header: \(header.tokens) tokens, \(headerCost)", file: file, line: line)
+            let menu = app.menuBarPresentation(now: now)
+            let headerValues = [TokenFormat.compact(header.tokens), headerCost]
+            assert(menu.lines == headerValues && menu.title == headerValues.joined(separator: " · "),
+                   "Menu must stack the header's tokens above its cost: \(String(describing: menu.lines))",
+                   file: file, line: line)
+            let since = header.periodStart.map { "Since \(TokenFormat.shortDate($0, calendar: app.headerCalendar))" }!
+            assert(menu.help.contains(since) && menu.accessibility.contains(since), file: file, line: line)
+        }
+
+        func frame(
+            _ tokens: Int64?, history: Bool = false, model: String = "",
+            billed: Bool = true, outputKnown: Bool = true
+        ) -> AccountingFrame {
+            let now = AccountingProbeClock.current()
+            let calendar = app.headerCalendar
+            func row(_ key: String, tokens: Int64, at date: Date) -> StoredRecordUsage {
+                var counts = TokenCounts()
+                counts.calls = 1
+                counts.input = TokenStat(sum: tokens, known: 1)
+                counts.output = TokenStat(sum: 0, known: outputKnown ? 1 : 0)
+                counts.cacheRead = TokenStat(sum: 0, known: 1)
+                counts.cacheWrite = TokenStat(sum: 0, known: 1)
+                if billed { counts.addBilled(nanoAiu: 456_000_000_000, tokens: tokens) }
+                return StoredRecordUsage(
+                    quarter: QuarterBucket.of(date), sessionKey: key, provider: "", model: model,
+                    counts: counts, latestAt: date
+                )
+            }
+            var rows = tokens.map { [row("today", tokens: $0, at: now)] } ?? []
+            if history {
+                rows.append(row("yesterday", tokens: 333, at: calendar.date(byAdding: .day, value: -1, to: now)!))
+                rows.append(row("last-month", tokens: 500, at: calendar.date(byAdding: .month, value: -1, to: now)!))
+            }
+            var lane = TokenLaneStatus()
+            lane.state = .caughtUp
+            return TokenUsageBuilder.accountingFrame(
+                periods: [.day, .month, .total], selected: nil, calendar: calendar, now: now, pricing: app.pricing,
+                rows: rows, tools: [], quotas: [], earliestQuarter: rows.map(\.quarter).min(), hasAnyData: !rows.isEmpty,
+                lane: lane, retentionDays: 180, title: { _ in nil }
+            )
+        }
+
+        assert(!status.popover.isShown)
+        await expectButton("AW", help: "Agentic Watcher, starting", spoken: "Agentic Watcher, starting")
+        var coverage = SourceCoverage(kind: .sessionEvents, rootStatus: .available)
+        coverage.enumerationTruncated = true
+        coverage.finalize()
+        let openMain = SessionSnapshot(
+            key: "synthetic-main", firstEventAt: beforeMidnight, lastEventAt: beforeMidnight, records: 1,
+            latestSelectedModel: nil, models: [], shutdownRecords: 0, lastShutdownAt: nil,
+            invocations: [], perCallUsage: [], summaryUsage: [], subagentSelfReportedTotal: TokenStat(),
+            readState: .caughtUp
+        )
+        app.snapshot = MonitorSnapshot(
+            generatedAt: beforeMidnight, passDuration: 0, lastNewDataAt: nil, sessions: [openMain],
+            unmatchedMeasuredUsage: [], todayPerCall: [], todaySubagentSelfReported: TokenStat(),
+            daily: [], coverage: [coverage], store: .inMemory, backfillInProgress: false, settings: .default
+        )
+        await expectButton("1 session ·", help: "1 main session without a shutdown record", spoken: "coverage partial")
+        assert(button.toolTip == button.accessibilityLabel, "Session count still uses its original help")
+
+        app.menuBarDisplay = .todayUsage
+        let dailyHeading = "Daily usage (local day)"
+        await expectButton("…", help: "\(dailyHeading)\nLoading…", spoken: "daily usage (local day): Loading…")
+        assert(app.checkedDisplayedHeader(now: beforeMidnight) == nil && !app.headerSummaryUnavailable)
+        assert(app.menuBarPresentation(now: beforeMidnight).lines == nil)
+        assert(PresentationPreferences.loadMenuBarDisplay(defaults: ProbePreferences.defaults) == .todayUsage)
+        assert(transport.requests.isEmpty, "A text preference change must not query accounting")
+        app.checkedHeaderRequest()
+        transport.requests.last!.completion(nil)
+        await expectButton("—", help: "\(dailyHeading)\nUnavailable", spoken: "daily usage (local day): Unavailable")
+        assert(app.checkedDisplayedHeader(now: beforeMidnight) == nil && app.headerSummaryUnavailable)
+        assert(app.menuBarPresentation(now: beforeMidnight).lines == nil)
+
+        app.checkedRestart()
+        transport.requests.last!.completion(frame(40, history: true))
+        await expectStacked("40", cost: "$4.56", help: "$4.56 (Copilot billed)")
+        assertTodayMatchesHeader(tokens: 40, cost: "$4.56")
+        let dayLabel = app.menuBarPresentation(now: beforeMidnight)
+        assert(dayLabel.help.contains(dailyHeading) && !dayLabel.help.contains("Today's tokens"))
+        let requestsBeforeSelection = transport.requests.count
+        let dayRender = button.renderCount
+        app.toggleHeaderTokenPeriod()
+        let month = app.checkedDisplayedHeader(now: beforeMidnight)
+        assert(month?.period == .month && month?.tokens == 373, "The selected Month has different usage from Today")
+        assert(month.map { TokenFormat.headerCost($0.cost) } == "$9.12", "Month also has a different billed cost")
+        app.tokenPeriod = .total
+        assert(app.tokenUsage?.totals.displayedTokens == 873, "Total also differs from Today")
+        await expectStacked("40", cost: "$4.56", help: "$4.56 (Copilot billed)", afterRender: dayRender)
+        assert(app.menuBarPresentation(now: beforeMidnight) == dayLabel)
+        assert(transport.requests.count == requestsBeforeSelection)
+
+        app.iconOnly = true
+        await expectButton("", help: "40 tokens", spoken: "40 · $4.56", iconOnly: true)
+        app.requestAccountingAfterManualRefresh()
+        transport.requests.last!.completion(frame(61))
+        await expectButton("", help: "61 tokens", spoken: "61 · $4.56", iconOnly: true)
+        app.iconOnly = false
+        await expectStacked("61", cost: "$4.56", help: "61 tokens")
+        app.toggleHeaderTokenPeriod()
+        assertTodayMatchesHeader(tokens: 61, cost: "$4.56")
+
+        let previousDayRequest = transport.requests.last!
+        AccountingProbeClock.override = midnight
+        assert(app.menuBarPresentation(now: midnight).title == "…", "Yesterday must be hidden before rollover runs")
+        assert(app.checkedDisplayedHeader(now: midnight) == nil)
+        await expectButton("…", help: "\(dailyHeading)\nLoading…", spoken: "daily usage (local day): Loading…")
+        let nextDayRequest = transport.requests.last!
+        nextDayRequest.completion(frame(72))
+        await expectStacked("72", cost: "$4.56", help: "72 tokens")
+        assertTodayMatchesHeader(tokens: 72, cost: "$4.56")
+        previousDayRequest.completion(frame(999))
+
+        // Same instant and midnight, distinct zone IDs. The old frame must
+        // not survive even when the local date and offset did not change.
+        calendar.timeZone = TimeZone(identifier: "America/Toronto")!
+        assert(calendar.startOfDay(for: midnight) == midnight)
+        app.headerCalendar = calendar
+        assert(app.menuBarPresentation(now: midnight).title == "…")
+        assert(app.checkedDisplayedHeader(now: midnight) == nil)
+        await expectButton("…", help: "\(dailyHeading)\nLoading…", spoken: "daily usage (local day): Loading…")
+        transport.requests.last!.completion(frame(83))
+        await expectStacked("83", cost: "$4.56", help: "83 tokens")
+        assert(app.accounting?.timeZoneIdentifier == "America/Toronto")
+        assertTodayMatchesHeader(tokens: 83, cost: "$4.56")
+
+        let outcomes: [(AccountingFrame, Int64, String, String, String)] = [
+            (frame(1_000_000, model: "claude-sonnet-4-6", billed: false),
+             1_000_000, "1M", "$3.00 est.", "estimated from API list prices"),
+            (frame(1_000_000, model: "claude-sonnet-4-6", billed: false, outputKnown: false),
+             1_000_000, "1M", "$3.00* est.", "Some estimated calls lacked token fields"),
+            (frame(25, model: "synthetic-unpriced", billed: false),
+             25, "25", "—", "Cost unavailable"),
+            (frame(nil), 0, "0", "—", "0 tokens (input 0, output 0)")
+        ]
+        for (frame, tokens, compact, cost, detail) in outcomes {
+            app.requestAccountingAfterManualRefresh()
+            transport.requests.last!.completion(frame)
+            await expectStacked(compact, cost: cost, help: detail)
+            assert(button.accessibilityLabel?.contains(detail) == true)
+            assertTodayMatchesHeader(tokens: tokens, cost: cost)
+        }
+
+        app.menuBarDisplay = .sessionCount
+        await expectButton("1 session ·", help: "1 main session without a shutdown record", spoken: "coverage partial")
+        app.menuBarDisplay = .todayUsage
+        await expectStacked("0", cost: "—", help: "0 tokens (input 0, output 0)")
+        print("PASS menu bar: stacked Today header parity, loading/empty/unavailable, count and icon-only round trips with closed popover, day/zone rollover")
+    }
+    #endif
 }

@@ -192,6 +192,67 @@ enum TokenFormat {
         return whole + "." + (fraction < 10 ? "0" : "") + "\(fraction)"
     }
 
+    // MARK: Menu bar (daily usage)
+
+    /// Status-item text, multi-line help and one-line accessibility label
+    /// for the menu-bar choice. `lines` (daily usage with a summary only):
+    /// the visible text stacked top to bottom beside the icon (tokens, then
+    /// cost); `nil` shows `title` as the ordinary one-line button title.
+    /// `title` is always the one-line form of the same text.
+    struct MenuBarUsage: Equatable {
+        let title: String
+        let help: String
+        let accessibility: String
+        var lines: [String]? = nil
+    }
+
+    /// Menu-bar daily usage with the popup header's Today values
+    /// (`PanelView.headerSummary`): `summary` is the header's
+    /// `HeaderTokenSummary` for the local day from the frame displayable now
+    /// (`nil` while loading or unavailable), always the day whatever the
+    /// header's period. Same limitations as the header; no extra markers.
+    ///
+    /// Visible text: only the header's compact tokens and cost, no labels,
+    /// on two stacked `lines`: ["76M", "$23.33"] (Copilot billed),
+    /// ["76M", "$23.33 est."], ["76M", "$23.33* est."], ["76M", "—"] (cost
+    /// unavailable), ["0", "—"] (no usage records); one-line `title`
+    /// "76M · $23.33" etc. While loading "…" and when unavailable "—"
+    /// (one line, `lines` nil).
+    /// Help: "Daily usage (local day)" plus the header's detail lines
+    /// (without its period label and click hint). Accessibility: the same
+    /// context with the title (or state word), then those lines.
+    static func menuBarToday(_ summary: HeaderTokenSummary?, unavailable: Bool, calendar: Calendar) -> MenuBarUsage {
+        let heading = "Daily usage (local day)"
+        let title: String
+        let state: String
+        let details: [String]
+        var lines: [String]?
+        if let summary {
+            let stacked = [compact(summary.tokens), headerCost(summary.cost)]
+            lines = stacked
+            title = stacked.joined(separator: " · ")
+            state = title
+            details = [
+                summary.periodStart.map { "Since \(shortDate($0, calendar: calendar))" } ?? "Current local day",
+                "\(grouped(summary.tokens)) tokens (input \(grouped(summary.input)), output \(grouped(summary.output)))",
+                calls(summary.calls),
+            ] + costDetails(summary.cost, updatingBilling: summary.billingUpdating) + [
+                "Usage records · updated \(Format.dateTime(summary.generatedAt))",
+            ]
+        } else {
+            title = unavailable ? "—" : "…"
+            state = unavailable ? "Unavailable" : "Loading…"
+            details = [state]
+        }
+        return MenuBarUsage(
+            title: title,
+            help: (["Agentic Watcher · \(heading)"] + details).joined(separator: "\n"),
+            accessibility: (["Agentic Watcher, daily usage (local day): \(state)"]
+                + (summary == nil ? [] : details)).joined(separator: "; "),
+            lines: lines
+        )
+    }
+
     // MARK: Rates
 
     /// Cache hit (cache-read share of input): "56%"; `nil` when unknown.

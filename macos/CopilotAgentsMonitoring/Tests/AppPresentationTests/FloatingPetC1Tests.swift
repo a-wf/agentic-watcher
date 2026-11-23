@@ -1610,6 +1610,208 @@ final class FloatingPetC1Tests: XCTestCase {
         }
     }
 
+    func testShortestWalkPreferenceValidatesWithoutWritesAndPersistsOnlyItsOwnKey() {
+        let key = FloatingPetPreference.minimumWalkDurationKey
+        let defaults = FloatingPetC1Defaults()
+        XCTAssertEqual(FloatingPetPreference.loadMinimumWalkDuration(defaults: defaults), 3)
+        XCTAssertNil(defaults.values[key], "Reading the default must not persist it")
+        let invalidValues: [Any] = [1.999, 10.001, Double.nan, Double.infinity, "5", true]
+        for invalid in invalidValues {
+            defaults.values[key] = invalid
+            XCTAssertEqual(FloatingPetPreference.loadMinimumWalkDuration(defaults: defaults), 3, "\(invalid)")
+        }
+        XCTAssertTrue(defaults.writes.isEmpty, "Malformed stored values are not repaired on load")
+
+        for (requested, expected) in [(1.0, 2.0), (6.0, 6.0), (11.0, 10.0)] {
+            FloatingPetPreference.saveMinimumWalkDuration(requested, defaults: defaults)
+            let reloaded = FloatingPetC1Defaults(initialValues: defaults.values)
+            XCTAssertEqual(FloatingPetPreference.loadMinimumWalkDuration(defaults: reloaded), expected)
+        }
+        XCTAssertEqual(defaults.writes.map(\.key), [key, key, key])
+    }
+
+    @MainActor
+    func testShortestWalkSettingAppliesToNextPlanButNotToMovingOrPausedWalk() async throws {
+        let pets = try await pets(library())
+        let h = FloatingPetC1Harness()
+        h.frame = .empty
+        h.roamConfiguration.speed = 16
+        h.roamConfiguration.halfRange = 40
+        h.roamConfiguration.speedMultipliers = FloatingPetRoamConfiguration.standard.speedMultipliers
+        h.companionCoin = 0.5 // In non-companion mode the unit draw is only used for speed.
+        FloatingPetPreference.savePlacement(
+            .init(displayID: 1, anchor: try XCTUnwrap(FloatingPetAnchor(x: 0.5, y: 0.5))), defaults: h.defaults
+        )
+        let c = h.coordinator(pets)
+        defer { c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        c.setRoams(true)
+        let writesBefore = h.defaults.writes.count
+        let home = try XCTUnwrap(c.homeFrame)
+        XCTAssertEqual(c.minimumWalkDuration, 3)
+        c.setMinimumWalkDuration(.nan)
+        c.setMinimumWalkDuration(3)
+        XCTAssertEqual(h.defaults.writes.count, writesBefore)
+
+        companionStep(in: h)
+        companionStep(after: 1, in: h)
+        let first = c.roam.phase
+        XCTAssertEqual(first, .walking(target: -72), "A 40 pt baseline walk is extended to 3 s at 24 pt/s")
+        companionStep(after: 0.125, in: h)
+        let moving = try XCTUnwrap(c.surfaceFrame)
+        XCTAssertEqual(moving.minX, home.minX - 3)
+        c.setMinimumWalkDuration(6)
+
+        h.reducesMotion = true
+        h.reduceMotionChanges.send(())
+        try await waitUntil { !c.isRoaming }
+        c.setMinimumWalkDuration(5)
+        XCTAssertEqual(c.minimumWalkDuration, 5)
+        XCTAssertEqual(FloatingPetPreference.loadMinimumWalkDuration(defaults: h.defaults), 5)
+        companionStep(after: 30, in: h)
+        XCTAssertEqual(c.surfaceFrame, moving)
+        XCTAssertEqual(c.roam.phase, first)
+
+        h.reducesMotion = false
+        h.reduceMotionChanges.send(())
+        try await waitUntil { c.isRoaming }
+        companionStep(in: h)
+        XCTAssertEqual(c.surfaceFrame, moving, "Resume must not catch up")
+        for _ in 2..<24 { companionStep(after: 0.125, in: h) }
+        XCTAssertEqual(c.roam.phase, first)
+        companionStep(after: 0.125, in: h)
+        XCTAssertEqual(c.surfaceFrame?.minX, home.minX - 72, "The original 3 s walk arrives as planned")
+        guard case .resting = c.roam.phase else { return XCTFail("First walk did not finish") }
+        XCTAssertEqual(h.randomRanges.filter { $0 == 0...1 }.count, 1)
+
+        companionStep(after: 1, in: h)
+        XCTAssertEqual(c.roam.phase, .walking(target: 48), "The next walk extends to 5 s at 24 pt/s")
+        for _ in 1..<40 { companionStep(after: 0.125, in: h) }
+        XCTAssertEqual(c.roam.phase, .walking(target: 48))
+        companionStep(after: 0.125, in: h)
+        XCTAssertEqual(c.surfaceFrame?.minX, home.minX + 48)
+        guard case .resting = c.roam.phase else { return XCTFail("Next walk did not finish") }
+        XCTAssertEqual(h.randomRanges.filter { $0 == 0...1 }.count, 2)
+        XCTAssertEqual(h.defaults.writes.dropFirst(writesBefore).map(\.key), [
+            FloatingPetPreference.minimumWalkDurationKey, FloatingPetPreference.minimumWalkDurationKey
+        ])
+    }
+
+    func testVariableRoamSpeedUsesEqualDrawBinsAndPreservesBaselineMovingTime() {
+        var config = FloatingPetRoamConfiguration.standard
+        config.initialPause = 0...0
+        config.maximumStep = 0.25
+        let range = -config.roamingHalfRange...config.roamingHalfRange
+        let start = FloatingPetC1Harness.epoch
+        let bins: [(Double, CGFloat)] = [
+            (0, 1), ((1.0 / 3).nextDown, 1), (1.0 / 3, 1.5),
+            ((2.0 / 3).nextDown, 1.5), (2.0 / 3, 2), (1, 2)
+        ]
+        for (draw, multiplier) in bins {
+            var roam = FloatingPetRoamState()
+            var speedDraws = 0
+            func step(_ seconds: TimeInterval) {
+                roam.step(now: start.addingTimeInterval(seconds), range: range, configuration: config) {
+                    if $0 == 0...1 {
+                        speedDraws += 1
+                        return draw
+                    }
+                    return $0 == 0...192 ? 56 : $0.lowerBound // Baseline destination -64 pt.
+                }
+            }
+            step(0)
+            step(0)
+            XCTAssertEqual(roam.phase, .walking(target: -64 * multiplier))
+            XCTAssertEqual(roam.offset, 0, "Planning never moves the panel")
+            step(0.25)
+            XCTAssertEqual(roam.offset, -4 * multiplier)
+            roam.pause()
+            step(100)
+            XCTAssertEqual(roam.offset, -4 * multiplier, "First resumed tick moves zero")
+            step(200)
+            XCTAssertEqual(roam.offset, -8 * multiplier, "Late tick counts as only 0.25 s of movement")
+            for tick in 1...13 { step(200 + Double(tick) / 4) }
+            XCTAssertEqual(roam.phase, .walking(target: -64 * multiplier), "Not done at 3.75 moving seconds")
+            XCTAssertEqual(roam.offset, -60 * multiplier)
+            step(203.5)
+            XCTAssertEqual(roam.offset, -64 * multiplier, "Each multiplier arrives at 4 moving seconds")
+            guard case .resting = roam.phase else { return XCTFail("Walk did not finish") }
+            XCTAssertEqual(speedDraws, 1, "The multiplier is not sampled again at a late tick or resume")
+        }
+    }
+
+    func testVariableRoamPrefersFeasibleRaysThenDiscreteSpeedsWithoutShorteningWalk() {
+        let start = FloatingPetC1Harness.epoch
+        let diagonal = 72 / CGFloat(2).squareRoot()
+        let cases: [(
+            name: String, left: CGFloat, right: CGFloat, up: CGFloat, angle: Double, distanceDraw: Double?,
+            minimum: TimeInterval, duration: TimeInterval, multiplier: CGFloat, target: CGPoint?
+        )] = [
+            ("opposite corner ray at 1.5×", 82, 0, 62, 7 * .pi / 4, nil, 3, 3, 1.5,
+             CGPoint(x: -diagonal, y: diagonal)),
+            ("narrow horizontal fallback at 1×", 0, 70, 4, .pi / 2, nil, 3, 3, 1, CGPoint(x: 48, y: 0)),
+            ("opposite ray fits 2× for the full 4 s baseline", 150, 70, 60, 0, 64, 3, 4, 2, CGPoint(x: -128, y: 0)),
+            ("1× keeps the 5 s baseline at an edge", 0, 100, 4, 0, 80, 3, 5, 1, CGPoint(x: 80, y: 0)),
+            ("vertical-only screen fits exactly 10 s at 1×", 0, 0, 160, .pi / 2, nil, 10, 10, 1,
+             CGPoint(x: 0, y: 160)),
+            ("old 24 pt walk would fit but 3 s at baseline would not", 0, 47, 4, .pi / 2, nil, 3, 3, 1, nil)
+        ]
+        for fixture in cases {
+            var config = FloatingPetRoamConfiguration.standard
+            config.initialPause = 0...0
+            config.maximumStep = 0.125
+            config.minimumWalkDuration = fixture.minimum
+            let area = CGRect(x: -300, y: -200, width: 48 + fixture.left + fixture.right, height: 48 + fixture.up)
+            let home = CGRect(x: area.minX + fixture.left, y: area.minY, width: 48, height: 48)
+            let range = FloatingPetRoamState.offsetRange(home: home, visibleFrame: area, halfRange: config.roamingHalfRange)
+            let vertical = FloatingPetRoamState.verticalOffsetRange(
+                home: home, visibleFrame: area, halfRange: config.roamingVerticalHalfRange
+            )
+            var roam = FloatingPetRoamState()
+            var speedDraws = 0
+            func step(_ seconds: TimeInterval) {
+                roam.step(now: start.addingTimeInterval(seconds), range: range, verticalRange: vertical,
+                          configuration: config) {
+                    if $0 == 0...(2 * Double.pi) { return fixture.angle }
+                    if $0 == 0...1 { speedDraws += 1; return 1 }
+                    return $0.lowerBound == 24 ? (fixture.distanceDraw ?? $0.lowerBound) : $0.lowerBound
+                }
+            }
+            step(0)
+            step(0)
+            guard let target = fixture.target else {
+                guard case .resting = roam.phase else { return XCTFail(fixture.name) }
+                for tick in 1...24 { step(Double(tick) / 8) }
+                XCTAssertEqual(roam.offset, 0)
+                XCTAssertEqual(roam.verticalOffset, 0)
+                XCTAssertNil(roam.locomotion)
+                XCTAssertEqual(speedDraws, 0, "No viable walk means no speed draw")
+                continue
+            }
+            XCTAssertEqual(roam.walkDuration, fixture.duration, accuracy: 0.000001, fixture.name)
+            XCTAssertEqual(roam.walkMultiplier, fixture.multiplier, fixture.name)
+            XCTAssertEqual(roam.walkSpeed, 16 * fixture.multiplier, fixture.name)
+            let ticks = Int(fixture.duration * 8)
+            for tick in 1...ticks {
+                step(Double(tick) / 8)
+                let panel = home.offsetBy(dx: roam.offset, dy: roam.verticalOffset)
+                XCTAssertTrue(area.contains(panel), fixture.name)
+                XCTAssertEqual(hypot(roam.offset, roam.verticalOffset), 16 * fixture.multiplier * CGFloat(tick) / 8,
+                               accuracy: 0.000001, fixture.name)
+                if tick < ticks {
+                    guard case .walking = roam.phase else { return XCTFail("Walk ended ahead of plan: \(fixture.name)") }
+                }
+            }
+            XCTAssertEqual(roam.offset, target.x, accuracy: 0.000001, fixture.name)
+            XCTAssertEqual(roam.verticalOffset, target.y, accuracy: 0.000001, fixture.name)
+            // A rounded diagonal may need one final zero-distance settle tick.
+            if case .walking = roam.phase { step(fixture.duration + 0.125) }
+            guard case .resting = roam.phase else { return XCTFail("Walk did not finish: \(fixture.name)") }
+            XCTAssertEqual(speedDraws, 1)
+        }
+    }
+
     func testOpacityMaskUsesThresholdFrameUnionSelectedRowAndSmallestBlock() throws {
         let image = try FloatingPetC1Fixture.atlas(pixels: [
             (0, 0, 40, 20, 27), (0, 5, 120, 140, 255),
@@ -4846,7 +5048,7 @@ extension FloatingPetC1Tests {
     func testEightDirectionWalkingUsesVectorNormBoundsAndNoLateTickCatchUp() throws {
         let config = FloatingPetRoamConfiguration(
             speed: 20, halfRange: 120, verticalHalfRange: 80,
-            minimumWalk: 24, pause: 10...10, initialPause: 0...0, maximumStep: 0.2
+            minimumWalk: 24, speedMultipliers: [1], pause: 10...10, initialPause: 0...0, maximumStep: 0.2
         )
         for direction in 0..<8 {
             var roam = FloatingPetRoamState()
@@ -5589,6 +5791,390 @@ extension FloatingPetC1Tests {
                 XCTAssertEqual(c.surfaceFrame, saved)
             }
         }
+    }
+
+    @MainActor
+    private func observeIdleHeader(
+        _ header: inout PetHeaderRhythm, in h: FloatingPetC1Harness, lease: PetAmbientIdleLease,
+        frame: PetActivityFrame? = nil,
+        random: (ClosedRange<Double>) -> Double = { _ in 9 }
+    ) {
+        header.observe(
+            .init(frame: frame ?? h.frame, generatedAt: h.time, backfillInProgress: h.backfillInProgress),
+            factualState: .idle, completionReactions: h.completionReactions, canAnimate: true,
+            now: h.time, reactionCooldown: h.frequency.cooldown, ambientInterval: h.frequency.ambientInterval,
+            log: nil, idleLease: lease, random: random
+        )
+    }
+
+    @MainActor
+    func testSharedIdleDefersWhileHeaderPausesAndResumesThenHandsOffAtExactExpiry() async throws {
+        let pets = try await pets(library())
+        let h = FloatingPetC1Harness()
+        h.frame = .empty
+        h.frequency = .frequent
+        h.ambientLife = 9
+        let lease = PetAmbientIdleLease()
+        let desktop = h.coordinator(pets, idleLease: lease)
+        var header = PetHeaderRhythm()
+        var headerSamples = 0
+        func checkHeader(event token: UInt64? = nil) {
+            // These refreshes are intentionally independent: accepting the event on both
+            // surfaces would also restart the desktop's interval, masking the lease check.
+            let frame = token.map {
+                PetActivityFrame(sessions: [], ingestionPaused: false,
+                                 liveEvents: [.init(kind: .workAdded, at: h.time, token: $0)])
+            }
+            observeIdleHeader(&header, in: h, lease: lease, frame: frame, random: { _ in headerSamples += 1; return 9 })
+        }
+        defer { desktop.shutdown(); pets.shutdown() }
+        desktop.setEnabled(true)
+        try await waitUntil { desktop.isShowing }
+        h.tick() // Make the first eligible desktop check at t=0, not the t=5 poll.
+        checkHeader()
+        for _ in 0..<3 {
+            tickActivity(after: 5, in: h)
+            checkHeader()
+        }
+        h.time = h.time.addingTimeInterval(5)
+        checkHeader()
+        tickActivity(after: 0, in: h)
+        let original = try XCTUnwrap(header.displayedCue)
+        XCTAssertEqual(original.row, .idle, "The desktop's still Idle frame cannot block the header")
+        XCTAssertNil(desktop.content.acknowledgment)
+        XCTAssertEqual(h.ambientSamples, 0)
+
+        tickActivity(after: 4, in: h)
+        checkHeader(event: 1)
+        let eventEnd = h.time.addingTimeInterval(3)
+        let paused = try XCTUnwrap(header.resumingCue)
+        XCTAssertEqual(header.displayedCue?.row, .running)
+        XCTAssertNil(desktop.content.acknowledgment, "Pausing Idle does not release the header's hold")
+        XCTAssertEqual(paused.frameIndex(at: eventEnd), original.frameIndex(at: h.time))
+        let shiftedEnd = eventEnd.addingTimeInterval(5)
+        XCTAssertEqual(lease.idleEnd(of: .header, at: h.time), shiftedEnd)
+        tickActivity(after: 3, in: h)
+        checkHeader()
+        XCTAssertEqual(header.displayedCue, paused, "The event resumes the same Idle life, not a new random one")
+        XCTAssertNil(desktop.content.acknowledgment)
+        for delta in [2.0, 2.875] { // The original expiry, then just before the shifted expiry.
+            tickActivity(after: delta, in: h)
+            checkHeader()
+            XCTAssertEqual(header.displayedCue?.state(at: h.time), .idle)
+            XCTAssertNil(desktop.content.acknowledgment)
+        }
+        XCTAssertEqual(h.ambientSamples, 0, "Deferring doesn't draw or stack up Idle cues")
+        tickActivity(after: 0.125, in: h)
+        XCTAssertEqual(h.time, shiftedEnd)
+        XCTAssertNil(header.displayedCue?.state(at: h.time), "No header check is needed to expire its stale hold")
+        XCTAssertEqual(desktop.content.acknowledgment?.row, .idle)
+        XCTAssertEqual(desktop.content.acknowledgment?.startedAt, shiftedEnd)
+        XCTAssertEqual(h.ambientSamples, 1)
+
+        tickActivity(after: 4, in: h)
+        checkHeader(event: 2)
+        XCTAssertEqual(header.displayedCue?.row, .running, "The desktop's hold cannot block a header event")
+        XCTAssertEqual(desktop.content.acknowledgment?.state(at: h.time), .idle)
+        XCTAssertEqual(headerSamples, 1, "The header resumed the original life without an extra draw")
+        desktop.setEnabled(false)
+        XCTAssertNil(lease.idleEnd(of: .desktop, at: h.time), "Hide releases before natural expiry")
+        h.deliverOldTicks()
+        XCTAssertNil(desktop.content.acknowledgment, "Late callbacks from the hidden surface cannot revive Idle")
+        XCTAssertEqual(h.ambientSamples, 1)
+    }
+
+    @MainActor
+    func testSharedIdleInterruptedDesktopCannotResumeOldLifeAfterHeaderAcquires() async throws {
+        let pets = try await pets(library())
+        let h = FloatingPetC1Harness()
+        h.frame = .empty
+        h.frequency = .frequent
+        h.ambientLife = 9
+        let lease = PetAmbientIdleLease()
+        let desktop = h.coordinator(pets, idleLease: lease)
+        var header = PetHeaderRhythm()
+        defer { desktop.shutdown(); pets.shutdown() }
+        desktop.setEnabled(true)
+        try await waitUntil { desktop.isShowing }
+        h.tick()
+        observeIdleHeader(&header, in: h, lease: lease)
+        for _ in 0..<4 {
+            tickActivity(after: 5, in: h)
+            observeIdleHeader(&header, in: h, lease: lease)
+        }
+        XCTAssertEqual(desktop.content.acknowledgment?.row, .idle)
+        XCTAssertNil(header.displayedCue)
+        try await publishLive(.workAdded, token: 1, after: 4, in: h)
+        // Keep the header's snapshot event-free so it stays due throughout the
+        // desktop's pause and interruption instead of resetting its own wait.
+        observeIdleHeader(&header, in: h, lease: lease, frame: .empty)
+        XCTAssertEqual(desktop.content.resumingCue?.row, .idle)
+        XCTAssertNil(header.displayedCue, "A paused desktop still reserves Idle")
+        let oldCueDeadline = try XCTUnwrap(h.oldTicks.last)
+        tickActivity(after: 1, in: h)
+        h.reducesMotion = true
+        h.reduceMotionChanges.send(())
+        try await waitUntil { desktop.content.resumingCue == nil }
+        XCTAssertNil(lease.idleEnd(of: .desktop, at: h.time), "Interrupting an event also releases its paused Idle")
+        observeIdleHeader(&header, in: h, lease: lease, frame: .empty)
+        XCTAssertEqual(header.displayedCue?.state(at: h.time), .idle, "No stale desktop hold may delay the header")
+
+        tickActivity(after: 2, in: h)
+        h.reducesMotion = false
+        h.reduceMotionChanges.send(())
+        try await drain()
+        oldCueDeadline()
+        tickActivity(after: 1, in: h)
+        XCTAssertNil(desktop.content.acknowledgment)
+        XCTAssertNil(desktop.content.resumingCue, "Recovery must not replay the previously paused life or event")
+        XCTAssertNil(lease.idleEnd(of: .desktop, at: h.time))
+        XCTAssertEqual(header.displayedCue?.state(at: h.time), .idle)
+        XCTAssertEqual(h.ambientSamples, 1)
+        try await publishLive(.workAdded, token: 2, after: 2, in: h)
+        XCTAssertEqual(desktop.content.acknowledgment?.row, .running,
+                       "A header Idle life cannot block a later desktop event")
+        XCTAssertEqual(header.displayedCue?.state(at: h.time), .idle)
+    }
+
+    @MainActor
+    private func startDeferredCompanionIdle(
+        _ desktop: FloatingPetCoordinator, in h: FloatingPetC1Harness, lease: PetAmbientIdleLease
+    ) async throws -> PetHeaderRhythm {
+        h.frame = .empty
+        h.frequency = .frequent
+        h.companionExpectations = true
+        h.companionCoin = 0.5
+        var header = PetHeaderRhythm()
+        desktop.setEnabled(true)
+        try await waitUntil { desktop.isShowing }
+        observeIdleHeader(&header, in: h, lease: lease)
+        for delta in [5.0, 5, 5, 1] {
+            tickActivity(after: delta, in: h)
+            observeIdleHeader(&header, in: h, lease: lease)
+        }
+        desktop.setRoams(true)
+        companionStep(in: h)
+        tickActivity(after: 4, in: h)
+        observeIdleHeader(&header, in: h, lease: lease)
+        let original = try XCTUnwrap(header.displayedCue)
+        XCTAssertEqual(original.row, .idle)
+        companionStep(after: 2, in: h)
+        XCTAssertNil(desktop.content.acknowledgment)
+        XCTAssertEqual(h.companionDrawCount, 1)
+        XCTAssertEqual(h.ambientSamples, 0)
+        XCTAssertEqual(desktop.roam.phase, .living)
+        XCTAssertTrue(desktop.deferredIdleLife)
+        return header
+    }
+
+    @MainActor
+    func testSharedIdleStartsExactlyOneDeferredCompanionLifeAtExpiryOrHeaderDisappearance() async throws {
+        let pets = try await pets(library())
+        defer { pets.shutdown() }
+        for disappears in [false, true] {
+            let h = FloatingPetC1Harness()
+            let lease = PetAmbientIdleLease()
+            let desktop = h.coordinator(pets, idleLease: lease)
+            defer { desktop.shutdown() }
+            var header = try await startDeferredCompanionIdle(desktop, in: h, lease: lease)
+            let draws = h.randomRanges
+            tickActivity(after: 2, in: h)
+            let event = PetLiveEvent(kind: .workAdded, at: h.time, token: 1)
+            observeIdleHeader(&header, in: h, lease: lease, frame: .init(
+                sessions: [], ingestionPaused: false, liveEvents: [event]
+            ))
+            let paused = try XCTUnwrap(header.resumingCue)
+            let expiry = paused.startedAt.addingTimeInterval(paused.duration)
+            for delta in [1.0, 3, 3.875] { // Through the next nominal choice at t=28 until t=31.875.
+                tickActivity(after: delta, in: h)
+                observeIdleHeader(&header, in: h, lease: lease)
+                companionStep(in: h)
+                XCTAssertNil(desktop.content.acknowledgment)
+                XCTAssertTrue(desktop.deferredIdleLife)
+                XCTAssertEqual(h.randomRanges, draws, "The blocked opportunity never draws again")
+                if disappears { break }
+            }
+            if disappears {
+                header.disappear(now: h.time, log: nil, idleLease: lease)
+                XCTAssertNil(header.displayedCue)
+                XCTAssertNil(lease.idleEnd(of: .header, at: h.time))
+                XCTAssertLessThan(h.time, expiry)
+                companionStep(in: h)
+            } else {
+                companionStep(after: 0.125, in: h)
+                XCTAssertEqual(h.time, expiry)
+                XCTAssertNil(header.displayedCue?.state(at: h.time), "No refresh required to release the expired hold")
+            }
+            XCTAssertEqual(desktop.content.acknowledgment?.startedAt, h.time, "No catch-up or extra rest")
+            XCTAssertEqual(desktop.content.acknowledgment?.row, .idle)
+            XCTAssertFalse(desktop.deferredIdleLife)
+            XCTAssertEqual(h.companionDrawCount, 1)
+            XCTAssertEqual(h.ambientSamples, 1)
+            companionStep(after: 0.125, in: h)
+            XCTAssertEqual(h.companionDrawCount, 1)
+            XCTAssertEqual(h.ambientSamples, 1)
+            desktop.shutdown()
+            XCTAssertNil(lease.idleEnd(of: .desktop, at: h.time), "Teardown releases an unexpired idle")
+        }
+    }
+
+    @MainActor
+    func testSharedIdleDropsWaitingCompanionLifeWhenRoamingIsInterrupted() async throws {
+        enum Interruption: CaseIterable { case event, action, hidden, reduceMotion, hover, stopsWandering }
+        let pets = try await pets(library(sparse: true))
+        defer { pets.shutdown() }
+        for interruption in Interruption.allCases {
+            let h = FloatingPetC1Harness()
+            let lease = PetAmbientIdleLease()
+            let desktop = h.coordinator(pets, idleLease: lease)
+            defer { desktop.shutdown() }
+            var header = try await startDeferredCompanionIdle(desktop, in: h, lease: lease)
+            switch interruption {
+            case .event:
+                try await publishLive(.workAdded, token: 1, after: 0.125, in: h)
+                XCTAssertEqual(desktop.content.acknowledgment?.row, .running)
+            case .action:
+                XCTAssertTrue(desktop.playAction(.waving))
+                XCTAssertEqual(desktop.content.acknowledgment?.row, .waving)
+            case .hidden:
+                desktop.setEnabled(false)
+                XCTAssertFalse(desktop.isShowing)
+            case .reduceMotion:
+                h.reducesMotion = true
+                h.reduceMotionChanges.send(())
+            case .hover:
+                let frame = try XCTUnwrap(desktop.surfaceFrame)
+                h.pointer = CGPoint(x: frame.midX, y: frame.midY)
+                h.tickMotion(interval: FloatingPetClock.probeFarInterval)
+                XCTAssertTrue(desktop.capturesPointer)
+            case .stopsWandering:
+                desktop.setRoams(false)
+            }
+            try await waitUntil { !desktop.isRoaming }
+            XCTAssertFalse(desktop.deferredIdleLife, "\(interruption)")
+            header.disappear(now: h.time, log: nil, idleLease: lease)
+            switch interruption {
+            case .event, .action:
+                h.tickCue(after: 3)
+            case .hidden:
+                desktop.setEnabled(true)
+                try await waitUntil { desktop.isShowing }
+            case .reduceMotion:
+                h.reducesMotion = false
+                h.reduceMotionChanges.send(())
+            case .hover:
+                h.pointer = CGPoint(x: -5000, y: 5000)
+                h.tickMotion(interval: FloatingPetClock.probeNearInterval)
+                XCTAssertFalse(desktop.capturesPointer)
+            case .stopsWandering:
+                desktop.setRoams(true)
+            }
+            try await waitUntil { desktop.isRoaming }
+            companionStep(in: h)
+            companionStep(after: 5.875, in: h)
+            XCTAssertNil(desktop.content.acknowledgment, "\(interruption): no replay before a fresh rest")
+            XCTAssertEqual(h.ambientSamples, 0, "\(interruption)")
+            XCTAssertEqual(h.companionDrawCount, 1, "\(interruption)")
+            companionStep(after: 0.125, in: h)
+            XCTAssertEqual(desktop.content.acknowledgment?.startedAt, h.time, "\(interruption): a fresh opportunity works")
+            XCTAssertEqual(desktop.content.acknowledgment?.row, .idle, "\(interruption)")
+            XCTAssertEqual(h.ambientSamples, 1, "\(interruption)")
+            XCTAssertEqual(h.companionDrawCount, 2, "\(interruption)")
+        }
+    }
+
+    @MainActor
+    func testSharedIdleDeferredStartChecksFreshEventAtLeaseExpiryBeforeAnimating() async throws {
+        let pets = try await pets(library())
+        let h = FloatingPetC1Harness()
+        let lease = PetAmbientIdleLease()
+        let desktop = h.coordinator(pets, idleLease: lease)
+        defer { desktop.shutdown(); pets.shutdown() }
+        let header = try await startDeferredCompanionIdle(desktop, in: h, lease: lease)
+        tickActivity(after: 3, in: h)
+        let cue = try XCTUnwrap(header.displayedCue)
+        h.time = cue.startedAt.addingTimeInterval(cue.duration)
+        h.generatedAt = h.time
+        h.frame.liveEvents.append(.init(kind: .workAdded, at: h.time, token: 1))
+        // Only the movement tick runs, just as on an ordinary due opportunity.
+        h.tickMotion(interval: FloatingPetClock.roamInterval)
+        XCTAssertEqual(desktop.content.acknowledgment?.row, .running, "The fresh event wins before the deferred Idle starts")
+        XCTAssertEqual(desktop.content.acknowledgment?.startedAt, h.time)
+        XCTAssertFalse(desktop.deferredIdleLife)
+        XCTAssertEqual(h.ambientSamples, 0, "A fresh verified event must not wait behind new Idle protection")
+        XCTAssertEqual(h.companionDrawCount, 1)
+    }
+
+    @MainActor
+    func testSharedIdleDeferredStartDropsLifeIfCollectorPausesAtLeaseExpiry() async throws {
+        let pets = try await pets(library())
+        let h = FloatingPetC1Harness()
+        let lease = PetAmbientIdleLease()
+        let desktop = h.coordinator(pets, idleLease: lease)
+        defer { desktop.shutdown(); pets.shutdown() }
+        let header = try await startDeferredCompanionIdle(desktop, in: h, lease: lease)
+        let cue = try XCTUnwrap(header.displayedCue)
+        h.time = cue.startedAt.addingTimeInterval(cue.duration)
+        h.generatedAt = h.time
+        h.frame.ingestionPaused = true
+        // The movement tick sees the fresh health snapshot before any activity notification.
+        h.tickMotion(interval: FloatingPetClock.roamInterval)
+        XCTAssertEqual(desktop.content.state, .failed)
+        XCTAssertNil(desktop.content.acknowledgment)
+        XCTAssertFalse(desktop.isRoaming)
+        XCTAssertFalse(desktop.deferredIdleLife)
+        XCTAssertEqual(h.ambientSamples, 0)
+        XCTAssertEqual(h.companionDrawCount, 1)
+    }
+
+    @MainActor
+    func testSharedIdleClockReversalPreservesOnlyUnexpiredTimeIncludingPausedLife() throws {
+        let lease = PetAmbientIdleLease()
+        let h = FloatingPetC1Harness()
+        h.frame = .empty
+        h.frequency = .frequent
+        var header = PetHeaderRhythm()
+        for _ in 0..<4 {
+            observeIdleHeader(&header, in: h, lease: lease)
+            h.time = h.time.addingTimeInterval(5)
+        }
+        observeIdleHeader(&header, in: h, lease: lease)
+        let cue = try XCTUnwrap(header.displayedCue)
+        h.time = h.time.addingTimeInterval(4)
+        let event = PetLiveEvent(kind: .workAdded, at: h.time, token: 1)
+        observeIdleHeader(&header, in: h, lease: lease, frame: .init(
+            sessions: [], ingestionPaused: false, liveEvents: [event]
+        ))
+        XCTAssertEqual(header.resumingCue?.row, .idle)
+        h.time = cue.startedAt.addingTimeInterval(cue.duration)
+        XCTAssertFalse(lease.allowsIdle(for: .desktop, at: h.time), "Old expiry does not cut paused life")
+        XCTAssertEqual(lease.idleEnd(of: .header, at: h.time), h.time.addingTimeInterval(3))
+
+        h.time = h.time.addingTimeInterval(-100)
+        let shiftedEnd = h.time.addingTimeInterval(3)
+        XCTAssertEqual(lease.idleEnd(of: .header, at: h.time), shiftedEnd)
+        XCTAssertFalse(lease.allowsIdle(for: .desktop, at: shiftedEnd.addingTimeInterval(-0.125)))
+        XCTAssertTrue(lease.allowsIdle(for: .desktop, at: shiftedEnd))
+        h.time = shiftedEnd.addingTimeInterval(-1)
+        XCTAssertNil(lease.idleEnd(of: .header, at: h.time), "A reached deadline cannot be crossed backwards")
+        XCTAssertTrue(lease.allowsIdle(for: .desktop, at: h.time))
+    }
+
+    @MainActor
+    func testSharedIdleBoundsStaleReportFromBeforeClockReversal() {
+        let lease = PetAmbientIdleLease()
+        var rhythm = PetVisualRhythm()
+        var now = FloatingPetC1Harness.epoch
+        rhythm.observeAmbient(interval: 20, factualState: .idle, canAnimate: true, now: now, startsOnInterval: false)
+        XCTAssertTrue(rhythm.startAmbientLife(now: now, random: { _ in 9 }))
+        lease.update(.header, rhythm: rhythm, at: now)
+        now = now.addingTimeInterval(-100)
+        // Re-report the old rhythm before its owner notices the jump.
+        lease.update(.header, rhythm: rhythm, at: now)
+        let cap = now.addingTimeInterval(10 + 3)
+        XCTAssertEqual(lease.idleEnd(of: .header, at: now), cap, "At most one full Idle life and one event pause")
+        XCTAssertFalse(lease.allowsIdle(for: .desktop, at: cap.addingTimeInterval(-0.125)))
+        XCTAssertTrue(lease.allowsIdle(for: .desktop, at: cap))
     }
 
     @MainActor
@@ -7060,7 +7646,7 @@ extension FloatingPetC1Tests {
     func testTwoDimensionalAsymmetricEdgesCornersZeroAxesAndFallbacksSettleWithinBoundsAtConstantSpeed() throws {
         let config = FloatingPetRoamConfiguration(
             speed: 20, halfRange: 80, verticalHalfRange: 80,
-            minimumWalk: 24, pause: 10...10, initialPause: 0...0, maximumStep: 0.2
+            minimumWalk: 24, speedMultipliers: [1], pause: 10...10, initialPause: 0...0, maximumStep: 0.2
         )
         let cases: [(String, ClosedRange<CGFloat>, ClosedRange<CGFloat>, Double, Bool)] = [
             ("bottom-left opposite", 0...70, 0...50, 5 * .pi / 4, true),
@@ -7096,10 +7682,12 @@ extension FloatingPetC1Tests {
                 XCTAssertEqual(target.x > initial.x, name == "bottom-left opposite")
             }
             if name.contains("horizontal fallback") {
-                XCTAssertEqual(target, CGPoint(x: 24, y: 0), "Both diagonal rays are too short; horizontal room remains")
+                XCTAssertEqual(target, CGPoint(x: 60, y: 0), "Both diagonal rays are too short; horizontal room remains")
             }
-            if name == "zero horizontal axis" { XCTAssertEqual(target, CGPoint(x: 0, y: 24)) }
-            if name == "zero vertical axis" { XCTAssertEqual(target, CGPoint(x: -40, y: 0)) }
+            if name == "zero horizontal axis" { XCTAssertEqual(target, CGPoint(x: 0, y: 60)) }
+            if name == "zero vertical axis" {
+                XCTAssertEqual(target, CGPoint(x: 60, y: 0), "Only the right-hand side can fit 3 s at baseline")
+            }
             var previous = initial
             for step in 1...30 {
                 roam.step(now: origin.addingTimeInterval(Double(step) * 0.2),
@@ -7321,9 +7909,9 @@ private final class FloatingPetC1Harness {
     nonisolated static let epoch = Date(timeIntervalSince1970: 1_700_000_000)
     nonisolated static let roaming = FloatingPetRoamConfiguration(
         // Existing exact horizontal/drag tests retain the supported no-Y-room
-        // fallback. New multidirectional integration cases explicitly enable Y.
+        // fallback and 1× speed. Tests opt into variable speeds or Y explicitly.
         speed: 20, halfRange: 80, verticalHalfRange: 0,
-        minimumWalk: 24, pause: 1...1, initialPause: 1...1, maximumStep: 0.2
+        minimumWalk: 24, speedMultipliers: [1], pause: 1...1, initialPause: 1...1, maximumStep: 0.2
     )
     let defaults = FloatingPetC1Defaults()
     let activityChanges = PassthroughSubject<Void, Never>()
@@ -7384,7 +7972,9 @@ private final class FloatingPetC1Harness {
         return FloatingPetDisplay(id: id, frame: area, visibleFrame: area)
     }
 
-    func coordinator(_ pets: PetController, activityLog: PetActivityLogStore? = nil) -> FloatingPetCoordinator {
+    func coordinator(
+        _ pets: PetController, activityLog: PetActivityLogStore? = nil, idleLease: PetAmbientIdleLease? = nil
+    ) -> FloatingPetCoordinator {
         if let activityLog {
             activityLog.observeLiveEvents(frame.liveEvents)
             activityLog.observeLiveEvents(from: activityChanges
@@ -7475,7 +8065,7 @@ private final class FloatingPetC1Harness {
                 },
                 roaming: roamConfiguration
             ),
-            activityLog: activityLog
+            activityLog: activityLog, idleLease: idleLease
         )
     }
 

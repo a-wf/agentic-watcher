@@ -14,6 +14,15 @@ final class AppModel: ObservableObject {
     @Published var iconOnly: Bool {
         didSet { PresentationPreferences.saveIconOnly(iconOnly) }
     }
+    /// Menu-bar text: main-session count (default) or Today's tokens and
+    /// cost; persisted as `menuBarDisplay.v1`. Presentation only: Today
+    /// comes from the shared accounting frame (no separate query).
+    @Published var menuBarDisplay: MenuBarDisplay {
+        didSet {
+            guard menuBarDisplay != oldValue else { return }
+            PresentationPreferences.saveMenuBarDisplay(menuBarDisplay)
+        }
+    }
     @Published private(set) var isRefreshing = false
     @Published private(set) var refreshStatus: String?
     @Published private(set) var lastManualRefreshAt: Date?
@@ -264,6 +273,7 @@ final class AppModel: ObservableObject {
     init() {
         settings = SettingsPersistence.load()
         iconOnly = PresentationPreferences.loadIconOnly()
+        menuBarDisplay = PresentationPreferences.loadMenuBarDisplay()
         panelTab = PresentationPreferences.loadChoice(PresentationPreferences.panelTabKey, fallback: PanelTab.agents)
         tokensView = PresentationPreferences.loadChoice(PresentationPreferences.tokensViewKey, fallback: TokensView.home)
         tokenPeriod = PresentationPreferences.loadChoice(PresentationPreferences.tokensPeriodKey, fallback: TokenPeriod.day)
@@ -551,6 +561,31 @@ final class AppModel: ObservableObject {
     }
 
     // MARK: - Menu bar
+
+    /// Status-item title, help and accessibility label for the chosen
+    /// `menuBarDisplay`. The session count uses `menuBarText` /
+    /// `menuBarAccessibilityLabel` unchanged (help = accessibility label, as
+    /// before). Today's usage uses the frame displayable at `now` (a previous
+    /// day's or time zone's frame is never shown; seeing one queues the
+    /// usual rollover check), its Today projection regardless of the header
+    /// or Tokens-tab period. "Menu bar icon only" hides the title in the
+    /// status item; help and accessibility keep the chosen content.
+    func menuBarPresentation(now: Date) -> TokenFormat.MenuBarUsage {
+        switch menuBarDisplay {
+        case .sessionCount:
+            return TokenFormat.MenuBarUsage(
+                title: menuBarText, help: menuBarAccessibilityLabel, accessibility: menuBarAccessibilityLabel
+            )
+        case .todayUsage:
+            // Exactly the header's Today summary (same frame filter,
+            // projection and HeaderTokenSummary), whatever the header period.
+            let period = HeaderTokenPeriod.day
+            let summary = displayedAccounting(now: now)
+                .flatMap { $0.projection(period.tokenPeriod) }
+                .map { HeaderTokenSummary($0, period: period) }
+            return TokenFormat.menuBarToday(summary, unavailable: headerSummaryUnavailable, calendar: headerCalendar)
+        }
+    }
 
     var menuBarText: String {
         guard let snapshot else { return "AW" }

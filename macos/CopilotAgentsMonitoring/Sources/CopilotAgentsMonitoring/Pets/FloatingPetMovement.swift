@@ -5,7 +5,9 @@ import Foundation
 // Pure, AppKit-free roaming rules for the optional floating pet. Roaming is
 // a transient 2D offset from the pet's home frame (default corner or
 // dragged anchor): walks go in any direction — left/right, up/down and the
-// diagonals — at one constant speed along a straight line, within a bounded
+// diagonals — at one constant speed per walk (1×, 1.5× or 2× the baseline,
+// drawn once) along a straight line, lasting at least the user's shortest
+// walk duration, within a bounded
 // neighbourhood of home that stays inside the display's visible area (the
 // whole panel). It is never persisted and never changes the home.
 // `FloatingPetCoordinator` drives it from its own injected movement tick
@@ -13,16 +15,41 @@ import Foundation
 
 /// Conservative defaults: a slow walk within a short distance of home,
 /// with long rests in between.
+///
+/// Walk planning (see `FloatingPetRoamState.step`): each walk first takes
+/// the baseline draws at `speed` within the baseline neighbourhood
+/// (`halfRange`/`verticalHalfRange`), which give its baseline duration
+/// (distance ÷ `speed`). That duration is kept, raised to
+/// `minimumWalkDuration` when shorter. One speed multiplier is then drawn
+/// (`speedMultipliers`, equal likelihood) and the pet covers proportionally
+/// more ground in the same time, inside the larger roaming neighbourhood
+/// (`roamingHalfRange`/`roamingVerticalHalfRange`, the half ranges times
+/// the largest multiplier) and the display. A walk always moves at exactly
+/// its reported multiplier and for its whole planned duration: where the
+/// drawn speed has no room for that duration, another direction, then a
+/// lower multiplier is used (the duration is never shortened).
 struct FloatingPetRoamConfiguration: Equatable {
-    /// Walking speed, points per second.
+    /// Baseline walking speed (1×), points per second.
     var speed: CGFloat = 16
-    /// Farthest horizontal distance from home either way, points.
+    /// Baseline farthest horizontal distance from home either way, points
+    /// (the actual roaming range is `roamingHalfRange`).
     var halfRange: CGFloat = 120
-    /// Farthest vertical distance from home either way, points (0: walks
-    /// stay horizontal, exactly as before 2D walking).
+    /// Baseline farthest vertical distance from home either way, points (0:
+    /// walks stay horizontal, exactly as before 2D walking; the actual
+    /// roaming range is `roamingVerticalHalfRange`).
     var verticalHalfRange: CGFloat = 80
-    /// Shortest walk worth taking, points.
+    /// Shortest baseline walk worth taking, points.
     var minimumWalk: CGFloat = 24
+    /// Speed multipliers of `speed`, one drawn per walk with equal
+    /// likelihood (no draw for a single value) and kept for the whole walk,
+    /// across pauses. Non-finite or non-positive values are ignored, values
+    /// below 1 count as 1; none left means 1×.
+    var speedMultipliers: [CGFloat] = [1, 1.5, 2]
+    /// Shortest planned walk duration, seconds: a shorter baseline walk is
+    /// stretched to it (the user's "Shortest walk" setting, applied by the
+    /// coordinator). Non-finite or negative values mean no minimum. A walk
+    /// is only taken where the display leaves room for it at 1× or faster.
+    var minimumWalkDuration: TimeInterval = FloatingPetWalkDuration.standard
     /// Rest after each walk, seconds.
     var pause: ClosedRange<Double> = 6...15
     /// Rest before the first walk after starting or a reset, seconds.
@@ -50,6 +77,35 @@ struct FloatingPetRoamConfiguration: Equatable {
     var gestureSpacing: TimeInterval = 20
 
     static let standard = FloatingPetRoamConfiguration()
+
+    /// The usable multipliers (see `speedMultipliers`), never empty.
+    var validSpeedMultipliers: [CGFloat] {
+        let valid = speedMultipliers.filter { $0.isFinite && $0 > 0 }.map { max($0, 1) }
+        return valid.isEmpty ? [1] : valid
+    }
+
+    /// The largest usable multiplier (at least 1).
+    var maximumSpeedMultiplier: CGFloat { validSpeedMultipliers.max() ?? 1 }
+
+    /// Actual farthest horizontal distance from home either way, points
+    /// (the caller's `offsetRange` half range).
+    var roamingHalfRange: CGFloat { halfRange * maximumSpeedMultiplier }
+
+    /// Actual farthest vertical distance from home either way, points (the
+    /// caller's `verticalOffsetRange` half range).
+    var roamingVerticalHalfRange: CGFloat { verticalHalfRange * maximumSpeedMultiplier }
+
+    /// `minimumWalkDuration` as used (0 when not a finite positive value).
+    var validMinimumWalkDuration: TimeInterval {
+        minimumWalkDuration.isFinite && minimumWalkDuration > 0 ? minimumWalkDuration : 0
+    }
+}
+
+/// Bounds of the user's "Shortest walk" setting, seconds.
+enum FloatingPetWalkDuration {
+    static let range: ClosedRange<TimeInterval> = 2...10
+    static let standard: TimeInterval = 3
+    static let step: TimeInterval = 1
 }
 
 /// What one companion-life opportunity chose (one random draw each).
@@ -93,6 +149,17 @@ struct FloatingPetRoamState: Equatable {
     private(set) var verticalOffset: CGFloat = 0
     /// Vertical target of the current walk (meaningful only while walking).
     private(set) var verticalTarget: CGFloat = 0
+    /// Speed of the current walk, points per second: planned once when it
+    /// starts (`walkMultiplier` × `speed`) and kept until it ends, across
+    /// pauses.
+    private(set) var walkSpeed: CGFloat = 0
+    /// Multiplier the current walk moves at: the drawn one, or a lower one
+    /// when the drawn one had no room (1 before any walk).
+    private(set) var walkMultiplier: CGFloat = 1
+    /// Planned moving time of the current walk, seconds: the baseline
+    /// duration, raised to the minimum (time paused or lost to late ticks
+    /// is not counted).
+    private(set) var walkDuration: TimeInterval = 0
     /// Facing kept across walks (a purely vertical walk keeps it).
     private(set) var facing: FloatingPetLocomotion = .right
     private(set) var phase: Phase = .resting(until: nil)
@@ -184,10 +251,13 @@ struct FloatingPetRoamState: Equatable {
     ///
     /// `verticalRange` (from `verticalOffsetRange`; default `0...0`) enables
     /// 2D walks: a destination is a direction (any angle: cardinal, diagonal
-    /// or in between) and a distance of at least `minimumWalk` that stays in
-    /// both ranges; the pet then moves in a straight line at `speed` (the
-    /// norm of each step, never more than `speed * maximumStep`). With no
-    /// vertical room it walks horizontally exactly as before.
+    /// or in between) and a baseline distance of at least `minimumWalk`;
+    /// the walk is then planned once (see `beginWalk` and `plan`): its
+    /// duration is the baseline one (distance ÷ `speed`), raised to
+    /// `minimumWalkDuration`, and it moves in a straight line at one of the
+    /// multipliers of `speed` (each step's norm is at most that speed ×
+    /// `maximumStep`). Ranges are the roaming ranges
+    /// (`roamingHalfRange`). With no vertical room it walks horizontally.
     @discardableResult
     mutating func step(
         now: Date, range: ClosedRange<CGFloat>,
@@ -250,7 +320,9 @@ struct FloatingPetRoamState: Equatable {
             let targetY = min(max(verticalTarget, verticalRange.lowerBound), verticalRange.upperBound)
             let dx = target - offset, dy = targetY - verticalOffset
             let distance = (dx * dx + dy * dy).squareRoot()
-            let stride = configuration.speed * CGFloat(elapsed)
+            // The walk's own planned speed (never re-drawn mid-walk).
+            let speed = walkSpeed.isFinite && walkSpeed > 0 ? walkSpeed : configuration.speed
+            let stride = speed * CGFloat(elapsed)
             guard stride.isFinite, stride > 0, distance.isFinite else { return nil }
             if distance <= stride {
                 offset = target
@@ -274,36 +346,195 @@ struct FloatingPetRoamState: Equatable {
     /// Horizontal remainder below which a step does not change the facing.
     static let facingThreshold: CGFloat = 0.01
 
-    /// Picks a destination and enters `walking`; false when there is no room.
-    /// With vertical room: one direction draw (0...2π) and one distance draw;
-    /// if that ray has less than `minimumWalk` of room, the opposite ray,
-    /// then the horizontal-only rule. Without: the horizontal-only rule.
+    /// Plans a walk and enters `walking`; false when there is no viable
+    /// room (nothing changes then; the caller rests or, in companion mode,
+    /// plays the Idle life as before).
+    ///
+    /// Draw order (all from `random`): with vertical room, one direction
+    /// (0...2π); the first viable ray of that one and its opposite gets one
+    /// baseline distance draw; otherwise (or without vertical room) the
+    /// horizontal-only rule (`target`, one draw). Then one multiplier draw
+    /// (only with several multipliers). Nothing is re-drawn during the walk.
+    /// That first viable ray (or side) and its baseline distance fix the
+    /// walk's duration; `plan` then fits the drawn speed (see there).
+    ///
+    /// Baseline distances are drawn exactly as before the speeds existed:
+    /// in the baseline neighbourhood (`halfRange`/`verticalHalfRange`) and
+    /// the display. Farther from home than that (only after a faster walk),
+    /// the neighbourhood is scaled just to contain the pet and its room is
+    /// divided by that scale, so baseline durations never exceed the old
+    /// longest ones and outward rays have no room (the pet drifts back).
+    ///
+    /// A ray (or side) is viable with at least `minimumWalk` of baseline
+    /// room and, in the roaming ranges, room for a walk of
+    /// `minimumWalkDuration` at `speed` (1×); a ray without it is skipped
+    /// like one without room, so a walk never leaves the ranges.
     private mutating func beginWalk(
         range: ClosedRange<CGFloat>, verticalRange: ClosedRange<CGFloat>,
         configuration: FloatingPetRoamConfiguration, random: (ClosedRange<Double>) -> Double
     ) -> Bool {
         let walk = max(configuration.minimumWalk, 0)
+        let base = configuration.speed
+        // Roaming room a walk of the minimum duration needs at 1×.
+        let needed = base.isFinite && base > 0 ? base * CGFloat(configuration.validMinimumWalkDuration) : 0
+        let origin = CGPoint(x: offset, y: verticalOffset)
+        let neighbourhood = Self.baselineNeighbourhood(
+            origin: origin, range: range, verticalRange: verticalRange, configuration: configuration
+        )
         if verticalRange.lowerBound < verticalRange.upperBound {
             let angle = Self.pick(0...(2 * Double.pi), random)
-            for direction in [angle, angle + Double.pi] {
+            let rays = [angle, angle + Double.pi].map { direction -> Ray in
                 let ux = CGFloat(cos(direction)), uy = CGFloat(sin(direction))
-                let room = Self.room(from: CGPoint(x: offset, y: verticalOffset), ux: ux, uy: uy,
-                                     range: range, verticalRange: verticalRange)
-                guard room >= walk, room > 0 else { continue }
-                let length = CGFloat(Self.pick(Double(walk)...Double(room), random))
-                let x = min(max(offset + ux * length, range.lowerBound), range.upperBound)
-                let y = min(max(verticalOffset + uy * length, verticalRange.lowerBound), verticalRange.upperBound)
-                phase = .walking(target: x)
-                verticalTarget = y
+                return Ray(ux: ux, uy: uy, room: Self.room(
+                    from: origin, ux: ux, uy: uy, range: range, verticalRange: verticalRange
+                ))
+            }
+            for (index, ray) in rays.enumerated() {
+                let baselineRoom = Self.room(
+                    from: origin, ux: ray.ux, uy: ray.uy,
+                    range: neighbourhood.range, verticalRange: neighbourhood.verticalRange
+                ) / neighbourhood.scale
+                let budget = min(baselineRoom, ray.room)
+                guard budget >= walk, budget > 0, ray.room >= needed else { continue }
+                let length = CGFloat(Self.pick(Double(walk)...Double(budget), random))
+                // Alternatives for the drawn speed: the opposite ray, then
+                // horizontally (its own side first; usually the most room).
+                let leftRoom = max(offset - range.lowerBound, 0), rightRoom = max(range.upperBound - offset, 0)
+                let left = Ray(ux: -1, uy: 0, room: leftRoom), right = Ray(ux: 1, uy: 0, room: rightRoom)
+                let sides = ray.ux < 0 ? [left, right] : [right, left]
+                plan(
+                    length: length, rays: [ray, rays[1 - index]] + sides,
+                    range: range, verticalRange: verticalRange, configuration: configuration, random: random
+                )
                 return true
             }
         }
-        guard let target = Self.target(from: offset, in: range, minimumWalk: configuration.minimumWalk, random: random) else {
-            return false
-        }
-        phase = .walking(target: target)
-        verticalTarget = verticalOffset
+        // Horizontal-only: the old rule on the baseline range, a side
+        // without room for the minimum duration closed.
+        let leftRoom = max(offset - range.lowerBound, 0), rightRoom = max(range.upperBound - offset, 0)
+        let leftViable = leftRoom >= needed, rightViable = rightRoom >= needed
+        let leftBudget = leftViable
+            ? min(max(offset - neighbourhood.range.lowerBound, 0) / neighbourhood.scale, leftRoom) : 0
+        let rightBudget = rightViable
+            ? min(max(neighbourhood.range.upperBound - offset, 0) / neighbourhood.scale, rightRoom) : 0
+        guard leftViable || rightViable,
+              let target = Self.target(
+                from: offset, in: (offset - leftBudget)...(offset + rightBudget),
+                minimumWalk: configuration.minimumWalk, random: random
+              ) else { return false }
+        // A zero-length draw (only with `minimumWalk` 0) goes to a viable side.
+        let ux: CGFloat = target < offset ? -1 : target > offset ? 1 : (rightViable ? 1 : -1)
+        guard ux < 0 ? leftViable : rightViable else { return false }
+        let left = Ray(ux: -1, uy: 0, room: leftRoom), right = Ray(ux: 1, uy: 0, room: rightRoom)
+        plan(
+            length: abs(target - offset), rays: ux < 0 ? [left, right] : [right, left],
+            range: range, verticalRange: verticalRange, configuration: configuration, random: random
+        )
         return true
+    }
+
+    /// A unit direction from the pet and its room in the roaming ranges.
+    private struct Ray {
+        let ux: CGFloat
+        let uy: CGFloat
+        let room: CGFloat
+    }
+
+    /// Enters `walking` for a baseline walk of `length` whose first ray,
+    /// `rays[0]`, was drawn and is viable (room for `length` and for the
+    /// minimum duration at 1×); the other rays are alternatives in order.
+    ///
+    /// Duration: the baseline one (`length` ÷ `speed`), raised to
+    /// `minimumWalkDuration` — never shortened. One multiplier draw, then,
+    /// for each multiplier from the drawn one down through the smaller
+    /// valid ones, that speed for the whole duration along the first ray
+    /// with room for it (the drawn ray first, so the walk is unchanged when
+    /// it fits; then the alternatives in order). A speed without room on
+    /// any ray is downgraded, never fitted by shortening the walk. 1× along
+    /// the drawn ray always fits (it was accepted with room for the full
+    /// duration at 1×), and is the last resort also when 1× is not among
+    /// the multipliers. The walk moves at exactly the multiplier it reports
+    /// (`walkMultiplier` × `speed`), never leaves the ranges and is never
+    /// skipped here; the plan is fixed for the whole walk.
+    private mutating func plan(
+        length: CGFloat, rays: [Ray],
+        range: ClosedRange<CGFloat>, verticalRange: ClosedRange<CGFloat>,
+        configuration: FloatingPetRoamConfiguration, random: (ClosedRange<Double>) -> Double
+    ) {
+        let base = configuration.speed
+        let drawn = Self.speedMultiplier(configuration, random)
+        guard let first = rays.first else { return }
+        guard base.isFinite, base > 0 else {
+            // Unusable speed: the old behaviour (the baseline distance; no movement).
+            enterWalk(ray: first, distance: length, duration: 0, multiplier: drawn, speed: base,
+                      range: range, verticalRange: verticalRange)
+            return
+        }
+        let duration = max(Double(length / base), configuration.validMinimumWalkDuration)
+        func fits(_ distance: CGFloat, _ room: CGFloat) -> Bool {
+            distance <= room + max(room, 1) * 1e-9
+        }
+        let multipliers = [drawn] + configuration.validSpeedMultipliers
+            .filter { $0 < drawn }.sorted(by: >)
+        for multiplier in multipliers {
+            let speed = multiplier * base
+            let distance = speed * CGFloat(duration)
+            if let ray = rays.first(where: { fits(distance, $0.room) }) {
+                enterWalk(ray: ray, distance: min(distance, ray.room), duration: duration, multiplier: multiplier,
+                          speed: speed, range: range, verticalRange: verticalRange)
+                return
+            }
+        }
+        // Only when no valid multiplier is 1× (custom configurations): the
+        // drawn ray always has room for 1× over the full duration.
+        enterWalk(ray: first, distance: min(base * CGFloat(duration), first.room), duration: duration,
+                  multiplier: 1, speed: base, range: range, verticalRange: verticalRange)
+    }
+
+    /// Enters `walking` along `ray` for `distance` (within its room).
+    private mutating func enterWalk(
+        ray: Ray, distance: CGFloat, duration: TimeInterval, multiplier: CGFloat, speed: CGFloat,
+        range: ClosedRange<CGFloat>, verticalRange: ClosedRange<CGFloat>
+    ) {
+        let x = min(max(offset + ray.ux * distance, range.lowerBound), range.upperBound)
+        let y = min(max(verticalOffset + ray.uy * distance, verticalRange.lowerBound), verticalRange.upperBound)
+        phase = .walking(target: x)
+        verticalTarget = y
+        walkMultiplier = multiplier
+        walkDuration = duration
+        walkSpeed = speed
+    }
+
+    /// One multiplier of `validSpeedMultipliers`, equally likely (one draw
+    /// in 0...1; none when there is a single one).
+    static func speedMultiplier(
+        _ configuration: FloatingPetRoamConfiguration, _ random: (ClosedRange<Double>) -> Double
+    ) -> CGFloat {
+        let choices = configuration.validSpeedMultipliers
+        guard choices.count > 1 else { return choices.first ?? 1 }
+        let index = Int(pick(0...1, random) * Double(choices.count))
+        return choices[min(max(index, 0), choices.count - 1)]
+    }
+
+    /// The neighbourhood baseline distances are drawn in: `scale` (≥ 1) is
+    /// the smallest factor of the baseline half ranges that contains the
+    /// pet (1 within them), with the ranges ±half range × `scale`. An axis
+    /// without a usable half range uses the given range.
+    static func baselineNeighbourhood(
+        origin: CGPoint, range: ClosedRange<CGFloat>, verticalRange: ClosedRange<CGFloat>,
+        configuration: FloatingPetRoamConfiguration
+    ) -> (scale: CGFloat, range: ClosedRange<CGFloat>, verticalRange: ClosedRange<CGFloat>) {
+        let half = configuration.halfRange, verticalHalf = configuration.verticalHalfRange
+        let horizontalValid = half.isFinite && half > 0, verticalValid = verticalHalf.isFinite && verticalHalf > 0
+        var scale: CGFloat = 1
+        if horizontalValid { scale = max(scale, abs(origin.x) / half) }
+        if verticalValid { scale = max(scale, abs(origin.y) / verticalHalf) }
+        guard scale.isFinite else { return (1, range, verticalRange) }
+        return (
+            scale,
+            horizontalValid ? (-half * scale)...(half * scale) : range,
+            verticalValid ? (-verticalHalf * scale)...(verticalHalf * scale) : verticalRange
+        )
     }
 
     /// How far a ray from `origin` in unit direction (`ux`, `uy`) stays in

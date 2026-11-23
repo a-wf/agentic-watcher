@@ -24,6 +24,7 @@ struct PetHeaderButton: View {
     let now: Date
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.petActivityLog) private var activityLog
+    @Environment(\.petAmbientIdleLease) private var idleLease
     @State private var rhythm = PetHeaderRhythm()
 
     static let size = CGSize(width: 22, height: 24)
@@ -66,7 +67,7 @@ struct PetHeaderButton: View {
                            ? "Returns to the Agents page."
                            : "Shows the Pets page: load, select, hide or remove pets.")
         .onAppear { observeRhythm(canAnimate: false) }
-        .onDisappear { rhythm.disappear(now: Date(), log: activityLog) }
+        .onDisappear { rhythm.disappear(now: Date(), log: activityLog, idleLease: idleLease) }
         .onChange(of: model.snapshot?.generatedAt) { _ in observeRhythm(canAnimate: canAnimate) }
         .onChange(of: pets.popoverVisible) { _ in observeRhythm(canAnimate: false) }
         .onChange(of: pets.library.selectedID) { _ in observeRhythm(canAnimate: false) }
@@ -96,7 +97,7 @@ struct PetHeaderButton: View {
             completionReactions: model.petCompletionReactions, canAnimate: canAnimate, now: date,
             reactionCooldown: model.petReactionFrequency.cooldown,
             ambientInterval: model.petReactionFrequency.ambientInterval,
-            log: activityLog
+            log: activityLog, idleLease: idleLease
         )
     }
 
@@ -144,6 +145,12 @@ struct PetHeaderButton: View {
 /// and any ambient are cleared (reason "hidden"), then reported likewise.
 /// Nothing here schedules, observes or requests anything; without a log the
 /// reports are simply discarded.
+///
+/// With the shared `idleLease`, an interval Idle life waits (deferred, not
+/// consumed) while the desktop pet's Idle life runs or is paused, and the
+/// header's own Idle life is reported after every check and on `disappear`
+/// (released), so the two surfaces' Idle lives never overlap. Event cues
+/// are never affected.
 struct PetHeaderRhythm {
     private(set) var rhythm = PetVisualRhythm(reportsTransitions: true)
 
@@ -156,6 +163,7 @@ struct PetHeaderRhythm {
         completionReactions: Bool, canAnimate: Bool, now: Date,
         reactionCooldown: TimeInterval, ambientInterval: TimeInterval?,
         log: PetActivityLogStore?,
+        idleLease: PetAmbientIdleLease? = nil,
         random: (ClosedRange<Double>) -> Double = { Double.random(in: $0) }
     ) {
         rhythm.observe(
@@ -164,15 +172,18 @@ struct PetHeaderRhythm {
         )
         rhythm.observeAmbient(
             interval: ambientInterval, factualState: factualState, canAnimate: canAnimate, now: now,
+            idleAllowed: idleLease?.allowsIdle(for: .header, at: now) ?? true,
             random: random
         )
+        idleLease?.update(.header, rhythm: rhythm, at: now)
         record(to: log)
     }
 
     @MainActor
-    mutating func disappear(now: Date, log: PetActivityLogStore?) {
+    mutating func disappear(now: Date, log: PetActivityLogStore?, idleLease: PetAmbientIdleLease? = nil) {
         rhythm.suspend(at: now, reason: .hidden)
         rhythm.resetAmbient(at: now, reason: .hidden)
+        idleLease?.release(.header)
         record(to: log)
     }
 
@@ -427,6 +438,21 @@ struct PetManagerView: View {
                 note(model.petReactionFrequency.wandersOften
                      ? "At Frequent it comes alive every 6–10 seconds: about half the time a short walk near its spot, otherwise its resting animation, also while Copilot works. This is not activity; reactions to fresh activity come first. Pauses while the watcher is starting, stale or paused, during imports, while you point at or drag it, while hidden, and with Reduce Motion."
                      : "Walks a short way while Copilot is idle. Pauses during activity, imports, while you point at or drag it, while hidden, and with Reduce Motion.")
+                Stepper(
+                    value: Binding(
+                        get: { floatingPet.minimumWalkDuration },
+                        set: { floatingPet.setMinimumWalkDuration($0) }
+                    ),
+                    in: FloatingPetWalkDuration.range,
+                    step: FloatingPetWalkDuration.step
+                ) {
+                    Text(verbatim: "Shortest walk: \(Int(floatingPet.minimumWalkDuration.rounded())) s")
+                        .font(.system(size: 11))
+                }
+                .accessibilityLabel("Shortest walk")
+                .accessibilityValue("\(Int(floatingPet.minimumWalkDuration.rounded())) seconds")
+                .accessibilityHint("Each walk lasts at least this long; the pet walks at normal, 1.5× or double speed, so faster walks go farther. Applies from the next walk.")
+                note("Each walk lasts at least this long (2–10 s) and goes at normal, 1.5× or double speed, so faster walks cover more ground. Where the screen leaves no room for a walk that long, the pet skips that walk.")
             }
         }
         .padding(.leading, 18)

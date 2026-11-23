@@ -44,13 +44,14 @@ open "build/Agentic Watcher.app"
 
 Omit `--no-install` to install to `/Applications` (or `~/Applications` when needed); `--dest DIR` selects another directory. The script does not remove older differently named apps. SwiftPM product/module names and existing data locations retain `CopilotAgentsMonitoring` for compatibility.
 
-To prepare the beta ZIP locally without installing or publishing:
+From `macos/CopilotAgentsMonitoring`, fetch the pinned runtime before packaging either the beta or a stable release. To prepare the default beta ZIP locally without installing or publishing, run:
 
 ```sh
+./scripts/fetch-llama-runtime.sh
 ./scripts/package-release.sh
 ```
 
-The no-argument default remains `0.1.0-beta.1`. To prepare the stable `0.3.1` release, pass `./scripts/package-release.sh 0.3.1`; it creates `macos/CopilotAgentsMonitoring/build/releases/v0.3.1/Agentic-Watcher-v0.3.1-macos-arm64.zip` and `SHA256SUMS`, with numeric bundle version `0.3.1`, build `1`, and exact release identity `0.3.1`. Only `0.1.0`, `0.2.0`, `0.2.1`, `0.3.0` and `0.3.1` cores with optional validated ASCII SemVer prereleases are supported, with a 128-byte label limit; build metadata is rejected. Stable packaging uses the same pinned runtime and ad-hoc signing checks, not Developer ID signing or notarization, and does not imply publication.
+The no-argument default remains `0.1.0-beta.1`. To prepare the stable `0.4.0` release, pass `./scripts/package-release.sh 0.4.0`; it creates `macos/CopilotAgentsMonitoring/build/releases/v0.4.0/Agentic-Watcher-v0.4.0-macos-arm64.zip` and `SHA256SUMS`, with numeric bundle version `0.4.0`, build `1`, and exact release identity `0.4.0`. Only `0.1.0`, `0.2.0`, `0.2.1`, `0.3.0`, `0.3.1`, `0.3.2` and `0.4.0` cores with optional validated ASCII SemVer prereleases are supported, with a 128-byte label limit; `v` prefixes and build metadata are rejected. Stable packaging uses the same pinned runtime and ad-hoc signing checks, not Developer ID signing or notarization, and does not imply publication.
 
 Output goes under the ignored `macos/CopilotAgentsMonitoring/build/releases/` directory. Packaging checks the bundle, arm64 executable, macOS 13 deployment minimum, license notices, and signature. It is not a GUI or privacy-publication approval, nor a promise of byte-identical builds across toolchains.
 

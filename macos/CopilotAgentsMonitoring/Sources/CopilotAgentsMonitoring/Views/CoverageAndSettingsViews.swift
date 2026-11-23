@@ -188,9 +188,22 @@ struct SettingsCard: View {
                 .buttonStyle(.plain)
 
                 if expanded {
+                    HStack {
+                        Text("Menu bar shows").font(.system(size: 11, design: .rounded))
+                        Spacer()
+                        Picker("Menu bar shows", selection: $model.menuBarDisplay) {
+                            ForEach(MenuBarDisplay.allCases, id: \.self) { choice in
+                                Text(choice.label).tag(choice)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 180)
+                    }
+                    .help("Main session count (default), or today's tokens and cost for the local calendar day, shown exactly as in the popup header's Today summary (even when the header shows Month). Applies right away and is remembered.")
                     Toggle("Menu bar icon only", isOn: $model.iconOnly)
                         .font(.system(size: 11, design: .rounded))
-                        .help("Hide the session count and coverage dot; details remain in the menu bar help and accessibility label.")
+                        .help("Hide the menu bar text (the session count and coverage dot, or today's tokens and cost); details remain in the menu bar help and accessibility label.")
                     Toggle("RTK diagnostics card (Tokens › Home)", isOn: $model.rtkDiagnosticsEnabled)
                         .font(.system(size: 11, design: .rounded))
                         .help("Optional card with RTK's global command-tracking summary. Off by default; enabling it runs nothing. RTK runs only when you approve it and press Refresh RTK on the card, and may then create or modify its own database. Agentic Watcher works without RTK.")

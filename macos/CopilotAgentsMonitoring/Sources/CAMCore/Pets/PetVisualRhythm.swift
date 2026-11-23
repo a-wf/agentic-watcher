@@ -27,6 +27,10 @@ import Foundation
 ///   or hop after a walk): same rules, a different row, reported as a
 ///   gesture; it carries no meaning, is never a completion and never a
 ///   request for attention.
+///   Across surfaces (header and desktop pet are separate rhythms), the
+///   caller may defer an Idle life with `idleAllowed: false` while another
+///   surface's animated Idle life runs or is paused (`activeIdleLifeEnd`),
+///   so the two never overlap; gestures and event cues are not affected.
 ///
 /// Ambient protection, pause and resume: the first `ambientProtectedTime`
 /// (3 s) of ambient activity is never taken over. A fresh event arriving
@@ -121,6 +125,16 @@ public struct PetVisualRhythm: Sendable {
 
     /// The cue to render first: an event cue always wins over ambient.
     public var displayedCue: PetVisualAcknowledgment? { acknowledgment ?? ambient }
+
+    /// End of this surface's animated ambient Idle life at `date` — running,
+    /// or paused behind an event cue (then the shifted end, after which it
+    /// would resume) — or nil: no ambient, an ended one, or a gesture. The
+    /// still resting frame is never an Idle life. Used only to keep Idle
+    /// lives of separate surfaces from overlapping (`idleAllowed`).
+    public func activeIdleLifeEnd(at date: Date) -> Date? {
+        guard let ambient, ambient.row == .idle, Self.isLive(ambient, at: date) else { return nil }
+        return ambient.startedAt.addingTimeInterval(ambient.duration)
+    }
 
     /// The paused ambient cue to render after the event cue ends (nil
     /// unless an event has paused ambient).
@@ -375,10 +389,17 @@ public struct PetVisualRhythm: Sendable {
     /// (`gestureLoops` cycles, no random draw, same rules; reported as a
     /// gesture). Returns true only when such a gesture started, so the caller
     /// can restart its own gap. Same clock, never an extra start.
+    ///
+    /// `idleAllowed` false (another surface's animated Idle life is running
+    /// or paused, see `PetAmbientIdleLease` in the app): a due interval Idle
+    /// life is deferred, not consumed — the wait is kept and the next
+    /// eligible check starts it once allowed (at most this one life, never
+    /// a backlog). Everything else (eligibility, retirement, suppression, a
+    /// due gesture, which is not an Idle life) is unchanged.
     @discardableResult
     public mutating func observeAmbient(
         interval: TimeInterval?, factualState: PetAnimationState, canAnimate: Bool, now: Date,
-        startsOnInterval: Bool = true, gesture: PetAnimationState? = nil,
+        startsOnInterval: Bool = true, gesture: PetAnimationState? = nil, idleAllowed: Bool = true,
         random: (ClosedRange<Double>) -> Double = { Double.random(in: $0) }
     ) -> Bool {
         // Retire an ended event cue (a paused ambient then resumes exactly
@@ -420,6 +441,9 @@ public struct PetVisualRhythm: Sendable {
             startGesture(gesture, now: now)
             return true
         }
+        // Deferred while another surface's Idle life is active: no draw, the
+        // anchor stays, so a later check starts it (no extra or caught-up life).
+        guard idleAllowed else { return false }
         let life = PetVisualAcknowledgment(row: .idle, startedAt: now, duration: Self.ambientDuration(random))
         ambient = life
         ambientAnchor = now
@@ -441,23 +465,37 @@ public struct PetVisualRhythm: Sendable {
     /// meaningless gesture of that row for `gestureLoops` atlas cycles (no
     /// random draw), under exactly the same conditions and rules; reported
     /// as a gesture (never as an event, a completion or a reaction).
+    ///
+    /// `idleAllowed` false (another surface's animated Idle life is active):
+    /// an Idle life is refused like any other refusal (nothing changes, no
+    /// draw); a gesture is not an Idle life and is unaffected.
     @discardableResult
     public mutating func startAmbientLife(
-        now: Date, gesture: PetAnimationState? = nil,
+        now: Date, gesture: PetAnimationState? = nil, idleAllowed: Bool = true,
         random: (ClosedRange<Double>) -> Double = { Double.random(in: $0) }
     ) -> Bool {
-        guard ambientInterval != nil, ambientAnchor != nil, let checked = ambientCheckedAt,
-              now >= checked, now.timeIntervalSince(checked) <= Self.ambientMaximumCheckGap,
-              acknowledgment == nil, pending == nil else { return false }
-        if let ambient, now.timeIntervalSince(ambient.startedAt) < ambient.duration { return false }
+        guard mayStartAmbientLife(now: now) else { return false }
         if let gesture, gesture != .idle {
             startGesture(gesture, now: now)
             return true
         }
+        guard idleAllowed else { return false }
         let life = PetVisualAcknowledgment(row: .idle, startedAt: now, duration: Self.ambientDuration(random))
         ambient = life
         ambientAnchor = now
         report(.restingStarted(seconds: Int(life.duration.rounded())), at: now)
+        return true
+    }
+
+    /// Whether `startAmbientLife(now:)` would start a life at `now` apart
+    /// from `idleAllowed` (the latest ambient check eligible and continuous,
+    /// no event cue shown or pending, no ambient running or paused). Pure:
+    /// lets a caller tell a cross-surface deferral from any other refusal.
+    public func mayStartAmbientLife(now: Date) -> Bool {
+        guard ambientInterval != nil, ambientAnchor != nil, let checked = ambientCheckedAt,
+              now >= checked, now.timeIntervalSince(checked) <= Self.ambientMaximumCheckGap,
+              acknowledgment == nil, pending == nil else { return false }
+        if let ambient, now.timeIntervalSince(ambient.startedAt) < ambient.duration { return false }
         return true
     }
 

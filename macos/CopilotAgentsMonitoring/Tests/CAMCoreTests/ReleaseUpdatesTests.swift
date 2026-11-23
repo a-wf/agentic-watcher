@@ -209,7 +209,7 @@ final class ReleaseUpdatesTests: XCTestCase {
                      "The numeric bundle version is still not an exact release identity")
     }
 
-    func testReleasePreparationParsersSupportSixCoresKeepDefaultsAndRejectUnsafeLabels() throws {
+    func testReleasePreparationParsersKeepSupportedCoresDefaultsAndRejectUnsafeLabels() throws {
         let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let home = try SyntheticHome(createRoots: false)
@@ -220,6 +220,10 @@ final class ReleaseUpdatesTests: XCTestCase {
             ("install-app.sh", "\ncd \"$package_dir\"\n"),
             ("package-release.sh", "\n[[ \"$(uname -s)\"")
         ]
+        let maximumZeroFourLabel = "0.4.0-" + String(repeating: "a", count: 122)
+        let overlongZeroFourLabel = maximumZeroFourLabel + "a"
+        XCTAssertEqual(maximumZeroFourLabel.utf8.count, 128)
+        XCTAssertEqual(overlongZeroFourLabel.utf8.count, 129)
         for (name, boundary) in scripts {
             let source = try String(contentsOf: package.appendingPathComponent("scripts/\(name)"), encoding: .utf8)
             let end = try XCTUnwrap(source.range(of: boundary), "Missing safe preamble boundary for \(name)")
@@ -252,7 +256,8 @@ final class ReleaseUpdatesTests: XCTestCase {
                 "0.2.0-0", "0.2.0-beta.01a", "0.2.0-" + String(repeating: "a", count: 122),
                 "0.3.0", "0.3.0-beta.1", "0.3.0-0", "0.3.0-beta.01a", "0.3.0-x-y.Z",
                 "0.3.0--", "0.3.0-" + String(repeating: "a", count: 122),
-                "0.3.1", "0.3.1-beta.1", "0.3.2", "0.3.2-beta.1"
+                "0.3.1", "0.3.1-beta.1", "0.3.2", "0.3.2-beta.1",
+                "0.4.0", "0.4.0-rc.1", maximumZeroFourLabel
             ] {
                 let result = try run(arguments(label))
                 let core = String(label.prefix(5))
@@ -266,15 +271,17 @@ final class ReleaseUpdatesTests: XCTestCase {
                 "0.2.0-" + String(repeating: "a", count: 123),
                 "0.3.3", "0.3.3-beta.1", "0.03.2", "0.3.02", "v0.3.2",
                 "0.3.2+build.1", "0.3.2-beta+build.1", "0.3.2-beta.01",
-                "0.03.1", "0.4.0", "0.03.0", "v0.3.0", "0.3.0+build.1",
+                "0.03.1", "0.03.0", "v0.3.0", "0.3.0+build.1",
                 "0.3.0-beta+build.1", "0.3.0-", "0.3.0-01", "0.3.0-beta.01",
                 "0.3.0-.beta", "0.3.0-beta.", "0.3.0-beta..1", "0.3.0-beta_1",
                 "0.3.0-β", " 0.3.0", "0.3.0\n", "0.3.0-../../other",
-                "0.3.0-" + String(repeating: "a", count: 123)
+                "0.3.0-" + String(repeating: "a", count: 123),
+                "0.4.1", "0.4.0-rc.01", "0.4.0+build.1", "v0.4.0", overlongZeroFourLabel
             ] {
                 let result = try run(arguments(label))
                 XCTAssertEqual(result.0, 1, "\(name) must reject \(label): \(result.1)")
-                XCTAssertTrue(result.1.contains("Error:"), result.1)
+                XCTAssertTrue(result.1.hasPrefix("Error:") && result.1.contains("optional ASCII SemVer prerelease"),
+                              "\(name) must reject \(label) during version validation: \(result.1)")
             }
             let malformed = try run(name == "install-app.sh" ? ["--release-version"] : ["0.3.0", "extra"])
             XCTAssertEqual(malformed.0, 1, malformed.1)

@@ -15,6 +15,7 @@ enum FloatingPetPreference {
     static let sizeKey = "floatingPetSize.v1"
     static let roamsKey = "floatingPetRoams.v1"
     static let placementKey = "floatingPetPlacement.v1"
+    static let minimumWalkDurationKey = "floatingPetMinimumWalkSeconds.v1"
 
     /// Exact key set of the stored placement dictionary.
     static let placementDisplayField = "displayID"
@@ -49,6 +50,26 @@ enum FloatingPetPreference {
 
     static func saveRoams(_ value: Bool, defaults: UserDefaults = .standard) {
         defaults.set(value, forKey: roamsKey)
+    }
+
+    /// A finite, non-boolean number of seconds in
+    /// `FloatingPetWalkDuration.range`; anything else (absent, out of range,
+    /// strings, booleans) is the default, 3 s. Loading never persists.
+    static func loadMinimumWalkDuration(defaults: UserDefaults = .standard) -> TimeInterval {
+        guard let seconds = number(defaults.object(forKey: minimumWalkDurationKey)),
+              FloatingPetWalkDuration.range.contains(seconds) else { return FloatingPetWalkDuration.standard }
+        return seconds
+    }
+
+    static func saveMinimumWalkDuration(_ seconds: TimeInterval, defaults: UserDefaults = .standard) {
+        defaults.set(clampedMinimumWalkDuration(seconds), forKey: minimumWalkDurationKey)
+    }
+
+    /// Into `FloatingPetWalkDuration.range` (non-finite: the default).
+    static func clampedMinimumWalkDuration(_ seconds: TimeInterval) -> TimeInterval {
+        guard seconds.isFinite else { return FloatingPetWalkDuration.standard }
+        let range = FloatingPetWalkDuration.range
+        return min(max(seconds, range.lowerBound), range.upperBound)
     }
 
     /// A dictionary with exactly `displayID` (integral, 0...UInt32.max) and

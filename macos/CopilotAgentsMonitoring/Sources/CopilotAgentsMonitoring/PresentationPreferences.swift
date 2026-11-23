@@ -123,6 +123,29 @@ enum PetReactionFrequency: String, CaseIterable, Equatable, Sendable {
     }
 }
 
+/// What the menu-bar status item shows beside its icon (Settings).
+/// Foundation-only so preference harnesses do not need CAMCore. Only the raw
+/// value is stored; absent, wrongly typed or unknown values load as the
+/// original main-session count. "Menu bar icon only" still hides the text
+/// visually; the chosen content stays in the help and accessibility label.
+enum MenuBarDisplay: String, CaseIterable, Equatable, Sendable {
+    /// Main sessions without a shutdown record plus the coverage dot
+    /// (the original and default presentation).
+    case sessionCount = "session-count"
+    /// Today's (local calendar day) usage-record tokens and cost, from the
+    /// shared accounting frame (the same Today as the header and Tokens tab).
+    case todayUsage = "today-usage"
+
+    static let defaultValue: MenuBarDisplay = .sessionCount
+
+    var label: String {
+        switch self {
+        case .sessionCount: return "Main session count"
+        case .todayUsage: return "Today's tokens & cost"
+        }
+    }
+}
+
 /// Presentation only; independent of numeric collector settings and history.
 /// Injectable defaults keep synthetic preference checks out of the user's suite.
 enum PresentationPreferences {
@@ -291,6 +314,20 @@ enum PresentationPreferences {
 
     static func saveIconOnly(_ value: Bool, defaults: UserDefaults = .standard) {
         defaults.set(value, forKey: iconOnlyKey)
+    }
+
+    /// Menu-bar text choice (`MenuBarDisplay` raw string only; no usage
+    /// data, identifiers or content). Independent of `menuBarIconOnly.v1`.
+    static let menuBarDisplayKey = "menuBarDisplay.v1"
+
+    /// Stored choice; absent, non-string or unknown values load as the main
+    /// session count. Loading never persists anything.
+    static func loadMenuBarDisplay(defaults: UserDefaults = .standard) -> MenuBarDisplay {
+        loadChoice(menuBarDisplayKey, fallback: MenuBarDisplay.defaultValue, defaults: defaults)
+    }
+
+    static func saveMenuBarDisplay(_ value: MenuBarDisplay, defaults: UserDefaults = .standard) {
+        saveChoice(value, key: menuBarDisplayKey, defaults: defaults)
     }
 
     /// Stored choice, or `fallback` when absent, not a string, or not a

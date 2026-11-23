@@ -48,7 +48,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.activityLog = activityLog
         let pets = PetController()
         self.pets = pets
-        let floatingPet = FloatingPetCoordinator(pets: pets, activity: .model(model), activityLog: activityLog)
+        // Shared by the header and desktop pets: their Idle lives never overlap.
+        let idleLease = PetAmbientIdleLease()
+        let floatingPet = FloatingPetCoordinator(
+            pets: pets, activity: .model(model), activityLog: activityLog, idleLease: idleLease
+        )
         self.floatingPet = floatingPet
         let expressions = PetExpressionController(
             inputs: .app(model: model, pets: pets, floatingPet: floatingPet), floatingContent: floatingPet.content,
@@ -56,7 +60,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         self.expressions = expressions
         statusController = StatusPopoverController(
-            model: model, pets: pets, floatingPet: floatingPet, expressions: expressions, activityLog: activityLog
+            model: model, pets: pets, floatingPet: floatingPet, expressions: expressions, activityLog: activityLog,
+            idleLease: idleLease
         )
     }
 
@@ -93,6 +98,7 @@ private struct PopoverPanel: View {
     let floatingPet: FloatingPetCoordinator
     let expressions: PetExpressionController
     let activityLog: PetActivityLogStore
+    let idleLease: PetAmbientIdleLease
     let togglePin: () -> Void
 
     var body: some View {
@@ -102,6 +108,8 @@ private struct PopoverPanel: View {
             .environmentObject(expressions)
             // Unobserved: only the Pets page's log section observes it.
             .environment(\.petActivityLog, activityLog)
+            // Unobserved: the header pet coordinates its Idle life with the desktop pet.
+            .environment(\.petAmbientIdleLease, idleLease)
     }
 }
 
@@ -162,6 +170,11 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = NSPopover()
     private var labelUpdates: AnyCancellable?
+    /// The status icon; the stacked daily-usage image is drawn from it.
+    private var statusIcon: NSImage?
+    /// Last stacked image and the inputs it was drawn for (redrawn only
+    /// when the lines or the status bar thickness change).
+    private var stackedImage: (lines: [String], height: CGFloat, image: NSImage)?
     private var escapeMonitor: Any?
     private var openingAnchor: OpeningAnchor?
     private var anchorPanel: PopoverAnchorPanel?
@@ -169,7 +182,8 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
 
     init(
         model: AppModel, pets: PetController, floatingPet: FloatingPetCoordinator,
-        expressions: PetExpressionController, activityLog: PetActivityLogStore
+        expressions: PetExpressionController, activityLog: PetActivityLogStore,
+        idleLease: PetAmbientIdleLease
     ) {
         self.model = model
         self.pets = pets
@@ -181,7 +195,7 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
         popover.contentViewController = NSHostingController(rootView:
             PopoverPanel(
                 model: model, presentation: presentation, pets: pets, floatingPet: floatingPet,
-                expressions: expressions, activityLog: activityLog
+                expressions: expressions, activityLog: activityLog, idleLease: idleLease
             ) { [weak self] in
                 self?.togglePin()
             }
@@ -190,12 +204,14 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
         if let button = statusItem.button {
             button.image = NSImage(systemSymbolName: "rectangle.stack", accessibilityDescription: nil)
             button.image?.isTemplate = true
+            statusIcon = button.image
             button.target = self
             button.action = #selector(togglePopover)
         }
         updateMenuBarLabel()
         // objectWillChange precedes the mutation. Deliver on the next main-run-
-        // loop turn to read the updated count, coverage, and icon-only setting.
+        // loop turn to read the updated count, coverage, accounting frame
+        // (including its rollover clear) and menu-bar display settings.
         labelUpdates = model.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.updateMenuBarLabel() }
@@ -209,10 +225,30 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
 
     private func updateMenuBarLabel() {
         guard let button = statusItem.button else { return }
-        button.title = model.iconOnly ? "" : model.menuBarText
-        button.imagePosition = model.iconOnly ? .imageOnly : .imageLeading
-        button.toolTip = model.menuBarAccessibilityLabel
-        button.setAccessibilityLabel(model.menuBarAccessibilityLabel)
+        // Session count (default) or daily usage; icon-only hides either
+        // visually while help/accessibility keep the chosen content.
+        let label = model.menuBarPresentation(now: Date())
+        if !model.iconOnly, let lines = label.lines {
+            // Daily usage: tokens over cost beside the icon, in one image.
+            let height = NSStatusBar.system.thickness
+            let image: NSImage
+            if let cached = stackedImage, cached.lines == lines, cached.height == height {
+                image = cached.image
+            } else {
+                image = MenuBarStackedLabel.image(icon: statusIcon, lines: lines, height: height)
+                stackedImage = (lines, height, image)
+            }
+            if button.image !== image { button.image = image }
+            button.title = ""
+            button.imagePosition = .imageOnly
+        } else {
+            stackedImage = nil
+            if button.image !== statusIcon { button.image = statusIcon }
+            button.title = model.iconOnly ? "" : label.title
+            button.imagePosition = model.iconOnly ? .imageOnly : .imageLeading
+        }
+        button.toolTip = label.help
+        button.setAccessibilityLabel(label.accessibility)
     }
 
     @objc private func togglePopover() {

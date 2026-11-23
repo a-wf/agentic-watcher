@@ -288,11 +288,24 @@ final class FloatingPetContent: ObservableObject {
 ///   occluded, hovered, dragged, busy, Reduce Motion or a new sheet clears
 ///   them at once (no resume); an actual roaming step clears ambient. Cues
 ///   never change status, placement, roaming eligibility or the event
-///   cooldown (ambient).
+///   cooldown (ambient). With the shared `idleLease`, an Idle life (interval
+///   or companion opportunity) is not started while the header pet's Idle
+///   life runs or is paused: an interval one waits for a later check, a
+///   companion opportunity's Idle life waits on the movement tick
+///   (`deferredIdleLife`; dropped like a cleared life if roaming stops or
+///   any other rule refuses it). The
+///   desktop Idle life is reported to the lease after every publication and
+///   released on hide/shutdown. Gestures, event cues, poses and walks are
+///   never held back by it.
 /// - Roaming (opt-in): a transient 2D walk near home (left/right, up/down
-///   and diagonals; constant speed, straight lines; at most 120 pt
-///   horizontally and 80 pt vertically from home, always inside the
-///   display's visible area) on its own movement tick, only while Copilot
+///   and diagonals; straight lines at one constant speed per walk, 1×,
+///   1.5× or 2× of 16 pt/s drawn once; the baseline walk's duration, raised
+///   to the user's shortest walk (`minimumWalkDuration`, 2–10 s, default
+///   3 s), so faster walks go farther in the same time; at most 240 pt
+///   horizontally and 160 pt vertically from home, always inside the
+///   display's visible area: without room for the drawn speed over the
+///   whole duration it turns or walks at a lower multiplier — the duration
+///   is never shortened — never leaving it) on its own movement tick, only while Copilot
 ///   is idle and the pet is shown, unoccluded, not hovered or dragged, no
 ///   event cue, Oops or local-model pose plays, no import is busy and Reduce
 ///   Motion is off. Never persisted; `runningLeft`/`runningRight` are shown
@@ -388,6 +401,9 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     @Published private(set) var isEnabled: Bool
     @Published private(set) var size: FloatingPetSize
     @Published private(set) var roams: Bool
+    /// The user's shortest walk, seconds (`FloatingPetWalkDuration.range`;
+    /// default 3): shorter planned walks are stretched to it.
+    @Published private(set) var minimumWalkDuration: TimeInterval
     /// The dragged position; nil uses the default corner.
     @Published private(set) var savedPlacement: FloatingPetSavedPlacement?
     let content = FloatingPetContent()
@@ -402,6 +418,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     private let now: @MainActor () -> Date
     private let motion: FloatingPetMotionEnvironment
     private let activityLog: PetActivityLogStore?
+    /// Shared with the header pet: Idle lives of the two never overlap.
+    private let idleLease: PetAmbientIdleLease?
 
     private var surface: FloatingPetSurface? {
         didSet {
@@ -431,6 +449,14 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     private var cueCheck: AnyCancellable?
     private var cueCheckDeadline: Date?
     private(set) var roam = FloatingPetRoamState()
+    /// Companion life: the Idle life this opportunity drew waits (the roam
+    /// stays `living`) only because the header pet's Idle life is running
+    /// or paused; it starts on the first movement tick the lease allows.
+    /// At most one, never replayed: any other refusal, roaming stopping
+    /// (guards, hover/drag, event cue, hide, Reduce Motion…), a reset or
+    /// leaving companion life drops it, and the next rest follows as for a
+    /// cleared Idle life.
+    private(set) var deferredIdleLife = false
     private var roamTick: AnyCancellable?
     private var reduceMotionChanges: AnyCancellable?
 
@@ -515,10 +541,12 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         ticker: @escaping FloatingPetTicker = FloatingPetClock.system,
         now: @escaping @MainActor () -> Date = { Date() },
         motion: FloatingPetMotionEnvironment = .system,
-        activityLog: PetActivityLogStore? = nil
+        activityLog: PetActivityLogStore? = nil,
+        idleLease: PetAmbientIdleLease? = nil
     ) {
         self.pets = pets
         self.activityLog = activityLog
+        self.idleLease = idleLease
         rhythm = PetVisualRhythm(reportsTransitions: activityLog != nil)
         self.activity = activity
         self.defaults = defaults
@@ -534,6 +562,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         // The retired floatingPetClickThrough.v1 value is deliberately ignored.
         // Every shown pet uses alpha-gated direct dragging, including upgrades.
         roams = FloatingPetPreference.loadRoams(defaults: defaults)
+        minimumWalkDuration = FloatingPetPreference.loadMinimumWalkDuration(defaults: defaults)
         savedPlacement = FloatingPetPreference.loadPlacement(defaults: defaults)
         content.interaction = self
         content.clock = now
@@ -588,6 +617,18 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             manualShiftY = 0
         }
         update()
+    }
+
+    /// Persists the shortest walk duration (clamped to
+    /// `FloatingPetWalkDuration.range`; non-finite values are ignored). It
+    /// applies from the next planned walk: a walk under way, moving or
+    /// paused, keeps its planned duration and speed.
+    func setMinimumWalkDuration(_ value: TimeInterval) {
+        guard !isShutDown, value.isFinite else { return }
+        let clamped = FloatingPetPreference.clampedMinimumWalkDuration(value)
+        guard clamped != minimumWalkDuration else { return }
+        minimumWalkDuration = clamped
+        FloatingPetPreference.saveMinimumWalkDuration(clamped, defaults: defaults)
     }
 
     /// Forgets the dragged position (back to the default corner of the
@@ -812,7 +853,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         let gestured = rhythm.observeAmbient(
             interval: activity.ambientInterval(), factualState: statusState,
             canAnimate: canAnimate && roam.locomotion == nil && modelCue == nil, now: date,
-            startsOnInterval: !companionLife, gesture: gesture,
+            startsOnInterval: !companionLife, gesture: gesture, idleAllowed: idleAllowed(at: date),
             random: { self.motion.random($0) }
         )
         if gestured, let gesture { noteGestureStarted(gesture, at: date) }
@@ -909,6 +950,14 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         if content.resumingMark != resumingMark { content.resumingMark = resumingMark }
         if content.pairedCue != pairedCue { content.pairedCue = pairedCue }
         if content.pairedTarget != pairedTarget { content.pairedTarget = pairedTarget }
+        // Every rhythm decision is followed by this publication: report the
+        // Idle life (started, paused/shifted or cleared) to the shared lease.
+        idleLease?.update(.desktop, rhythm: rhythm, at: date)
+    }
+
+    /// No header Idle life is running or paused (see `PetAmbientIdleLease`).
+    private func idleAllowed(at date: Date) -> Bool {
+        idleLease?.allowsIdle(for: .desktop, at: date) ?? true
     }
 
     private func activityChanged() {
@@ -960,6 +1009,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         let date = activityLog == nil ? nil : now()
         rhythm.suspend(at: date, reason: .hidden)
         rhythm.resetAmbient(at: date, reason: .hidden)
+        idleLease?.release(.desktop)
         recordRhythmReports()
         cancelCueCheck()
         content.acknowledgment = nil
@@ -1141,6 +1191,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         roamTick = nil
         tick?.cancel()
         roam.pause()
+        // A deferred Idle life is dropped: the resumed roam rests (`living` ends).
+        deferredIdleLife = false
         if tick != nil, let reason, isWalking { audit(.walkPaused(reason)) }
         applyDisplayedState()
     }
@@ -1156,6 +1208,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     private func resetRoam(reason: PetActivityLogReason) {
         if isWalking { audit(.walkStopped(reason)) }
         roam.reset()
+        deferredIdleLife = false
     }
 
     /// One desktop entry in the activity log (no-op without a log).
@@ -1177,6 +1230,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     /// rest again. An opportunity re-reads activity first (fresh status,
     /// cues and ambient eligibility), then takes exactly one draw; an Idle
     /// life the rhythm refuses is consumed (a new rest, no redraw per tick).
+    /// One refused only because the header pet's Idle life is active waits
+    /// instead (`deferredIdleLife`) and starts as soon as that ends.
     private func stepRoam() {
         guard roamTick != nil else { return }
         guard mayRoam, homeFrame != nil, homeVisibleFrame != nil else {
@@ -1184,10 +1239,17 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             return
         }
         let companion = companionLife
+        if !companion { deferredIdleLife = false }
         if companion {
             if roam.phase == .living, !ambientLifeIsActive(at: now()) {
-                // The Idle life ended or was cleared: rest; nothing resumes.
-                roam.endLife(now: now(), configuration: motion.roaming, random: { self.motion.random($0) })
+                if deferredIdleLife {
+                    // Still the same opportunity's Idle life: start it once
+                    // allowed, after re-reading activity (a fresh event wins).
+                    guard startDeferredIdleLife() else { return }
+                } else {
+                    // The Idle life ended or was cleared: rest; nothing resumes.
+                    roam.endLife(now: now(), configuration: motion.roaming, random: { self.motion.random($0) })
+                }
             }
             if roam.isOpportunityDue(at: now()) {
                 // A decision step never moves the pet.
@@ -1208,16 +1270,18 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             return
         }
         let date = now()
+        // The roaming neighbourhood (baseline half ranges × the largest
+        // speed multiplier), inside the display's visible area.
         let range = FloatingPetRoamState.offsetRange(
-            home: home, visibleFrame: visible, halfRange: motion.roaming.halfRange
+            home: home, visibleFrame: visible, halfRange: motion.roaming.roamingHalfRange
         )
         let verticalRange = FloatingPetRoamState.verticalOffsetRange(
-            home: home, visibleFrame: visible, halfRange: motion.roaming.verticalHalfRange
+            home: home, visibleFrame: visible, halfRange: motion.roaming.roamingVerticalHalfRange
         )
         let walkedBefore = isWalking
         let settledBefore = roam.isInside(range, vertical: verticalRange)
         let choice = roam.step(
-            now: date, range: range, verticalRange: verticalRange, configuration: motion.roaming,
+            now: date, range: range, verticalRange: verticalRange, configuration: roamConfiguration,
             companion: companion, random: { self.motion.random($0) }
         )
         if !walkedBefore, isWalking {
@@ -1228,7 +1292,12 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             if settledBefore { maybeStartGesture(at: date) }
         }
         if choice == .idle {
-            if rhythm.startAmbientLife(now: date, random: { self.motion.random($0) }) {
+            if rhythm.mayStartAmbientLife(now: date), !idleAllowed(at: date) {
+                // Only the header's Idle life is in the way: wait (`living`).
+                deferredIdleLife = true
+            } else if rhythm.startAmbientLife(
+                now: date, idleAllowed: idleAllowed(at: date), random: { self.motion.random($0) }
+            ) {
                 recordRhythmReports()
                 publishCue()
                 scheduleCueCheck(now: date)
@@ -1244,6 +1313,78 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         }
         applyDisplayedState()
         applyFrame(displayedFrame())
+    }
+
+    /// Companion life: the deferred Idle life starts once the header's Idle
+    /// life no longer holds the lease. While the lease blocks it, a tick
+    /// only checks (no activity refresh, no draw). At the moment it could
+    /// start, activity is re-read first, exactly like an opportunity (fresh
+    /// status, event cues, Focus/model poses, Oops, Actions, hover/drag and
+    /// every roaming guard): anything that now stops roaming wins, roaming
+    /// stops and the deferral is dropped (no Idle draw; the resumed roam
+    /// rests). Otherwise every rule is checked again at that same moment and
+    /// the life starts with one draw of its duration, from now (nothing is
+    /// caught up); any other refusal drops it for a new rest. Returns false
+    /// when the movement step must end here (roaming was stopped).
+    private func startDeferredIdleLife() -> Bool {
+        guard deferredIdleLife, roam.phase == .living else {
+            deferredIdleLife = false
+            return true
+        }
+        let checked = now()
+        guard rhythm.mayStartAmbientLife(now: checked) else {
+            dropDeferredIdleLife(at: checked)
+            return true
+        }
+        // Still blocked by the header's Idle life: keep waiting.
+        guard idleAllowed(at: checked) else { return true }
+        // The promotion moment: re-read activity first (a decision step
+        // never moves the pet).
+        roam.stand()
+        refreshActivity()
+        guard roamTick != nil, mayRoam, companionLife else {
+            // A fresh event cue, pose, guard or mode change wins; stopping
+            // roaming drops the deferral.
+            deferredIdleLife = false
+            updateRoaming()
+            return false
+        }
+        guard deferredIdleLife, roam.phase == .living else {
+            // Reset meanwhile (e.g. an ended Actions preview restarted life).
+            deferredIdleLife = false
+            return true
+        }
+        let date = now()
+        guard !ambientLifeIsActive(at: date), rhythm.mayStartAmbientLife(now: date) else {
+            dropDeferredIdleLife(at: date)
+            return true
+        }
+        guard idleAllowed(at: date) else { return true }
+        deferredIdleLife = false
+        if rhythm.startAmbientLife(now: date, random: { self.motion.random($0) }) {
+            recordRhythmReports()
+            publishCue()
+            scheduleCueCheck(now: date)
+        } else {
+            roam.endLife(now: date, configuration: motion.roaming, random: { self.motion.random($0) })
+        }
+        return true
+    }
+
+    /// Drops the deferred Idle life for a new rest (as a refused life),
+    /// unless an ambient life is already playing (its end starts the rest).
+    private func dropDeferredIdleLife(at date: Date) {
+        deferredIdleLife = false
+        guard roam.phase == .living, !ambientLifeIsActive(at: date) else { return }
+        roam.endLife(now: date, configuration: motion.roaming, random: { self.motion.random($0) })
+    }
+
+    /// The injected roaming rules with the user's shortest walk duration
+    /// (read when a walk is planned; a walk under way keeps its plan).
+    private var roamConfiguration: FloatingPetRoamConfiguration {
+        var configuration = motion.roaming
+        configuration.minimumWalkDuration = minimumWalkDuration
+        return configuration
     }
 
     /// An ambient Idle life is playing, or paused behind an event cue.

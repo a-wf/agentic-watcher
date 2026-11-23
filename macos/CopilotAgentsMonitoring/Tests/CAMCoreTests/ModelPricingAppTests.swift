@@ -18,10 +18,15 @@ final class ModelPricingAppTests: XCTestCase {
         try runProductionChecks(arguments: ["--manual-refresh-accounting"])
     }
 
+    func testMenuBarTracksAccountingAndPreferencesWithoutOpeningPopover() throws {
+        try runProductionChecks(arguments: ["--menu-bar"])
+    }
+
     private func runProductionChecks(arguments: [String] = []) throws {
         let home = try SyntheticHome(createRoots: false)
         let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
+        let checksMenuBar = arguments.contains("--menu-bar")
         let source = try String(contentsOf: package.appendingPathComponent(
             "Sources/CopilotAgentsMonitoring/AppModel.swift"
         ))
@@ -32,9 +37,14 @@ final class ModelPricingAppTests: XCTestCase {
         let header = try XCTUnwrap(source.range(of: "struct HeaderTokenSummary: Equatable {"))
         let stateStart = try XCTUnwrap(source.range(of: "    @Published var panelTab: PanelTab {"))
         let stateEnd = try XCTUnwrap(source.range(of: "    // MARK: Agents tab presentation"))
-        let state = source[stateStart.lowerBound..<stateEnd.lowerBound]
-            .replacingOccurrences(of: "@Published ", with: "")
+        var state = source[stateStart.lowerBound..<stateEnd.lowerBound]
+            .replacingOccurrences(of: "@Published ", with: checksMenuBar ? "@Published " : "")
             .replacingOccurrences(of: "private(set) ", with: "")
+        if checksMenuBar {
+            // Only the simulated zone is injectable. Keep the published
+            // properties and actual rollover/currentness decisions.
+            state = state.replacingOccurrences(of: "let headerCalendar =", with: "var headerCalendar =")
+        }
         let panel = try String(contentsOf: package.appendingPathComponent(
             "Sources/CopilotAgentsMonitoring/Views/PanelView.swift"
         ))
@@ -46,21 +56,35 @@ final class ModelPricingAppTests: XCTestCase {
         // No real AppModel init, defaults, collector, observer or NSApplication.
         var probeSource = """
         import AppKit
+        import Combine
         import Foundation
         @testable import CAMCore
-        // Keep the exact property observers, but never write real defaults.
-        enum PresentationPreferences {
+        // Keep the property observers without touching standard defaults.
+        enum ProbePreferences {
             static let panelTabKey = "panel"
             static let tokensViewKey = "view"
             static let tokensPeriodKey = "period"
             static let headerTokenPeriodKey = "header"
             static func saveChoice<T>(_ value: T, key: String) {}
+        #if MENU_BAR_PROBE
+            static let suite = "MenuBarStatusProbe.\\(UUID().uuidString)"
+            static let defaults = UserDefaults(suiteName: suite)!
+            static func saveIconOnly(_ value: Bool) {
+                PresentationPreferences.saveIconOnly(value, defaults: defaults)
+            }
+            static func saveMenuBarDisplay(_ value: MenuBarDisplay) {
+                PresentationPreferences.saveMenuBarDisplay(value, defaults: defaults)
+            }
+        #endif
         }
         @MainActor
-        final class PricingAppProbe {
+        final class PricingAppProbe\(checksMenuBar ? ": ObservableObject" : "") {
         """
         probeSource += "\n" + state + "\n"
         probeSource += """
+        #if MENU_BAR_PROBE
+            @Published var snapshot: MonitorSnapshot?
+        #endif
             var clockObservers: [NSObjectProtocol] = []
             var expandedSessions: Set<String> = []
             var collapsedSessions: Set<String> = []
@@ -78,6 +102,10 @@ final class ModelPricingAppTests: XCTestCase {
                 tokensView = .home
                 tokenPeriod = .day
                 headerTokenPeriod = .day
+        #if MENU_BAR_PROBE
+                iconOnly = PresentationPreferences.loadIconOnly(defaults: ProbePreferences.defaults)
+                menuBarDisplay = PresentationPreferences.loadMenuBarDisplay(defaults: ProbePreferences.defaults)
+        #endif
             }
             func checkedHeaderRequest() { requestAccounting() }
             func checkedRestart() { restartAccounting(clear: false) }
@@ -94,7 +122,73 @@ final class ModelPricingAppTests: XCTestCase {
         """
         probeSource += "\n" + source[start.lowerBound..<end.lowerBound]
         probeSource += "\n" + source[resetStart.lowerBound..<resetEnd.lowerBound]
+        if checksMenuBar {
+            let iconOnly = try XCTUnwrap(source.range(of: "    @Published var iconOnly: Bool {"))
+            let refresh = try XCTUnwrap(source.range(of: "    @Published private(set) var isRefreshing = false"))
+            let expansion = try XCTUnwrap(source.range(of: "    // MARK: - Expansion"))
+            probeSource += "\n" + source[iconOnly.lowerBound..<refresh.lowerBound]
+            probeSource += "\n" + source[end.lowerBound..<expansion.lowerBound]
+        }
+        // Redirect extracted property observers, not the probe's calls to the
+        // production helpers with explicitly isolated defaults.
+        probeSource = probeSource
+            .replacingOccurrences(of: "PresentationPreferences.saveChoice", with: "ProbePreferences.saveChoice")
+            .replacingOccurrences(of: "key: PresentationPreferences.", with: "key: ProbePreferences.")
+            .replacingOccurrences(of: "PresentationPreferences.saveIconOnly(iconOnly)", with: "ProbePreferences.saveIconOnly(iconOnly)")
+            .replacingOccurrences(of: "PresentationPreferences.saveMenuBarDisplay(menuBarDisplay)",
+                                  with: "ProbePreferences.saveMenuBarDisplay(menuBarDisplay)")
         probeSource += "\n}\n" + source[header.lowerBound...]
+        if checksMenuBar {
+            let status = try String(contentsOf: package.appendingPathComponent(
+                "Sources/CopilotAgentsMonitoring/CopilotAgentsMonitoringApp.swift"
+            ))
+            let subscription = try XCTUnwrap(status.range(of: "        updateMenuBarLabel()\n"))
+            let observers = try XCTUnwrap(status.range(
+                of: "        NotificationCenter.default.addObserver(", range: subscription.upperBound..<status.endIndex
+            ))
+            let update = try XCTUnwrap(status.range(of: "    private func updateMenuBarLabel() {"))
+            let toggle = try XCTUnwrap(status.range(of: "    @objc private func togglePopover()"))
+            // Compile and run the real status binding and renderer against a
+            // button double with a fixed bar height; no native status item is opened.
+            let renderer = String(status[update.lowerBound..<toggle.lowerBound])
+                .replacingOccurrences(of: "NSStatusBar.system.thickness", with: "statusBarHeight")
+            probeSource += """
+
+            @MainActor
+            final class MenuBarStatusProbe {
+                let model: PricingAppProbe
+                let statusItem = StatusItemProbe()
+                let statusBarHeight: CGFloat = 24
+                let statusIcon = NSImage(size: NSSize(width: 16, height: 16))
+                let popover = ClosedPopoverProbe()
+                var stackedImage: (lines: [String], height: CGFloat, image: NSImage)?
+                var labelUpdates: AnyCancellable?
+                init(_ model: PricingAppProbe) {
+                    self.model = model
+                    statusIcon.isTemplate = true
+                    statusItem.button?.image = statusIcon
+            \(status[subscription.lowerBound..<observers.lowerBound])
+                }
+            \(renderer)
+            }
+
+            struct ClosedPopoverProbe { let isShown = false }
+            struct StatusItemProbe { let button: StatusButtonProbe? = StatusButtonProbe() }
+            final class StatusButtonProbe {
+                enum Position { case imageOnly, imageLeading }
+                var title = ""
+                var image: NSImage?
+                var imagePosition: Position = .imageOnly
+                var toolTip: String?
+                private(set) var accessibilityLabel: String?
+                private(set) var renderCount = 0
+                func setAccessibilityLabel(_ value: String?) {
+                    accessibilityLabel = value
+                    renderCount += 1
+                }
+            }
+            """
+        }
         // Move every no-argument wall-clock read together in the midnight
         // fixture (not only the header's explicit timeline date). Relative
         // sleeps remain real, so the actual rollover task still executes.
@@ -113,12 +207,19 @@ final class ModelPricingAppTests: XCTestCase {
         let binary = home.path("pricing-app-checks")
         let compiler = Process()
         compiler.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        let menuBarSources = checksMenuBar ? [
+            "-D", "MENU_BAR_PROBE",
+            package.appendingPathComponent("Sources/CopilotAgentsMonitoring/MenuBarStackedLabel.swift").path,
+            package.appendingPathComponent("Sources/CopilotAgentsMonitoring/PresentationPreferences.swift").path,
+            package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views/Format.swift").path,
+            package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views/TokenFormat.swift").path
+        ] : []
         compiler.arguments = [
             "swiftc", "-Onone", "-I", build.appendingPathComponent("Modules").path,
             package.appendingPathComponent("Sources/CopilotAgentsMonitoring/PanelTabs.swift").path,
             probe.path,
             package.appendingPathComponent("Tests/AppSourceHarness/ModelPricingAppChecks.swift").path
-        ] + objects.map(\.path) + ["-lsqlite3", "-o", binary.path]
+        ] + menuBarSources + objects.map(\.path) + ["-lsqlite3", "-o", binary.path]
         try compiler.run()
         compiler.waitUntilExit()
         XCTAssertEqual(compiler.terminationStatus, 0, "Production pricing methods must compile in harness")

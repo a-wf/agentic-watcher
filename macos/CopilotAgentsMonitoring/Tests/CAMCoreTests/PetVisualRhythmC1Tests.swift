@@ -169,6 +169,37 @@ final class PetVisualRhythmC1Tests: XCTestCase {
         }
     }
 
+    func testOtherSurfaceIdleBlocksIdleButNotIntervalOrCallerDrivenGestures() {
+        for startsOnInterval in [true, false] {
+            var rhythm = PetVisualRhythm(reportsTransitions: true)
+            let noDraw: (ClosedRange<Double>) -> Double = {
+                XCTFail("Refused Idle lives and accepted gestures must not draw an Idle duration")
+                return $0.lowerBound
+            }
+            for time in [0.0, 5, 10, 15, 20] {
+                XCTAssertFalse(rhythm.observeAmbient(
+                    interval: 20, factualState: .idle, canAnimate: true, now: date(time),
+                    startsOnInterval: startsOnInterval, idleAllowed: false, random: noDraw
+                ))
+                XCTAssertNil(rhythm.ambient)
+            }
+            if startsOnInterval {
+                XCTAssertTrue(rhythm.observeAmbient(
+                    interval: 20, factualState: .idle, canAnimate: true, now: date(21),
+                    gesture: .waving, idleAllowed: false, random: noDraw
+                ))
+            } else {
+                XCTAssertFalse(rhythm.startAmbientLife(now: date(21), idleAllowed: false, random: noDraw))
+                XCTAssertTrue(rhythm.startAmbientLife(
+                    now: date(21), gesture: .waving, idleAllowed: false, random: noDraw
+                ))
+            }
+            XCTAssertEqual(rhythm.displayedCue?.state(at: date(21)), .waving)
+            XCTAssertNil(rhythm.activeIdleLifeEnd(at: date(21)), "A running gesture does not reserve Idle")
+            XCTAssertEqual(rhythm.takeReports().map(\.event), [.gestureStarted(.waving)])
+        }
+    }
+
     func testCanonicalCycleVisitsEveryFrameOnceAndNeverWrapsOrRunsBeforeAcceptance() {
         for (row, duration) in [
             (PetAnimationState.running, 0.820), (.waving, 0.700), (.jumping, 0.840), (.idle, 1.100)
