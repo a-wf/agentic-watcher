@@ -4,6 +4,35 @@ import XCTest
 
 // No AppModel, AppKit host, standard defaults, logs or rendered views.
 final class PetReactionPreferencesC1Tests: XCTestCase {
+    func testShortestReactionDefaultsToFiveWithoutWritingMissingOrInvalidValues() {
+        let key = PetReactionPreference.minimumDurationKey
+        let defaults = PetReactionC1Defaults()
+        XCTAssertEqual(PetReactionPreference.load(defaults: defaults), 5)
+        XCTAssertTrue(defaults.values.isEmpty)
+        let invalid: [Any] = [true, false, "12", [12], NSNull(), 2.99, 30.01, Double.nan, Double.infinity, -Double.infinity]
+        for value in invalid {
+            defaults.values[key] = value
+            XCTAssertEqual(PetReactionPreference.load(defaults: defaults), 5, "\(value)")
+        }
+        XCTAssertTrue(defaults.writes.isEmpty, "Loading must not repair or persist a preference")
+    }
+
+    func testShortestReactionPersistsWithinThreeToThirtySecondsInAnIsolatedSuite() throws {
+        let suite = "PetReactionDurationC1-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("frequent", forKey: PresentationPreferences.petReactionFrequencyKey)
+        let cases: [(input: TimeInterval, expected: TimeInterval)] = [(3, 3), (30, 30), (12, 12), (2, 3), (31, 30)]
+        for (input, expected) in cases {
+            PetReactionPreference.save(input, defaults: defaults)
+            let reopened = try XCTUnwrap(UserDefaults(suiteName: suite))
+            XCTAssertEqual(PetReactionPreference.load(defaults: reopened), expected, "\(input)")
+            let stored = try XCTUnwrap(reopened.persistentDomain(forName: suite))
+            XCTAssertEqual(stored["petMinimumReactionSeconds.v1"] as? Double, expected)
+            XCTAssertEqual(stored[PresentationPreferences.petReactionFrequencyKey] as? String, "frequent")
+        }
+    }
+
     func testReactionPreferenceIsOffForMissingOrNonBooleanValuesWithoutWrites() {
         let key = PresentationPreferences.petCompletionReactionsKey
         XCTAssertEqual(key, "petCompletionReactions.v1")

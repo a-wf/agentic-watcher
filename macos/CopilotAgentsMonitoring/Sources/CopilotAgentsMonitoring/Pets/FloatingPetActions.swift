@@ -27,7 +27,7 @@ import SwiftUI
 /// One running Actions preview.
 struct FloatingPetManualAction: Equatable {
     /// Every preview plays for exactly this long (like an event cue).
-    static let duration: TimeInterval = PetVisualRhythm.eventDuration
+    static let duration: TimeInterval = 3
     /// Run left / Run right speed, points per second (about 120 pt in 3 s).
     static let runSpeed: CGFloat = 40
     /// Longest elapsed time one movement step may use: a late tick never

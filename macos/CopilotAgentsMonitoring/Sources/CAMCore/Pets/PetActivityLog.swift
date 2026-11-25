@@ -202,7 +202,7 @@ public enum PetActivityLogEvent: Sendable, Equatable {
     case reactionNotUsed(PetActivityLogReason)
     case reactionChosen(PetExpressionEvent, considered: Int)
     case reactionHeld
-    case reactionStarted(PetAnimationState)
+    case reactionStarted(PetAnimationState, seconds: Int = Int(PetReactionDuration.standard))
     case reactionSkipped(PetActivityLogReason)
     case reactionStopped(PetActivityLogReason)
     // Resting life (header or desktop)
@@ -278,8 +278,8 @@ public enum PetActivityLogEvent: Sendable, Equatable {
         case .reactionNotUsed: return "Not used for a reaction"
         case .reactionChosen(let kind, _): return "Reaction picked for “\(Self.label(kind))”"
         case .reactionHeld: return "Reaction waiting"
-        case .reactionStarted(.waiting): return "Reaction set: Waiting posture (not a wait)"
-        case .reactionStarted(let row): return "Reaction set: \(row.displayName)"
+        case .reactionStarted(.waiting, _): return "Reaction set: Waiting posture (not a wait)"
+        case .reactionStarted(let row, _): return "Reaction set: \(row.displayName)"
         case .reactionSkipped: return "No reaction"
         case .reactionStopped: return "Reaction cut short"
         case .restingStarted(let seconds): return "Resting animation set (about \(seconds) s)"
@@ -336,7 +336,8 @@ public enum PetActivityLogEvent: Sendable, Equatable {
         case .reactionChosen(_, let count):
             return count == 1 ? "The one new event." : "The most significant of \(count) new events."
         case .reactionHeld: return "Held until the resting animation's protected first 3 seconds end."
-        case .reactionStarted: return "Applied to this pet's state for 3 s; what was drawn is not recorded."
+        case .reactionStarted(_, let seconds):
+            return "Planned duration: \(seconds) s on this pet's state; what was drawn is not recorded."
         case .restingStarted: return "Spontaneous; it means nothing happened."
         case .restingPaused: return "For a reaction; set to continue where it left off afterwards."
         case .walkStarted: return "Spontaneous short walk near its spot."

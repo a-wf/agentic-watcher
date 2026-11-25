@@ -3,7 +3,7 @@ import CAMCore
 import SwiftUI
 
 /// Header button between Tokens and Pin: the selected pet at calm rest,
-/// with bounded 3 s live acknowledgments (and, above Discreet, an occasional
+/// with bounded live acknowledgments (and, above Discreet, an occasional
 /// meaningless 3–10 s resting cue), all checked on the header's existing
 /// 1 s timeline and snapshot changes, or a paw symbol. It animates
 /// only while the menu-bar popover is open and Reduce Motion is off; with
@@ -96,6 +96,7 @@ struct PetHeaderButton: View {
             Self.rhythmSnapshot(model: model), factualState: Self.presentation(model: model, now: date).state,
             completionReactions: model.petCompletionReactions, canAnimate: canAnimate, now: date,
             reactionCooldown: model.petReactionFrequency.cooldown,
+            minimumReactionDuration: model.petMinimumReactionDuration,
             ambientInterval: model.petReactionFrequency.ambientInterval,
             log: activityLog, idleLease: idleLease
         )
@@ -161,14 +162,17 @@ struct PetHeaderRhythm {
     mutating func observe(
         _ snapshot: PetExpressionSnapshot?, factualState: PetAnimationState,
         completionReactions: Bool, canAnimate: Bool, now: Date,
-        reactionCooldown: TimeInterval, ambientInterval: TimeInterval?,
+        reactionCooldown: TimeInterval,
+        minimumReactionDuration: TimeInterval = PetReactionDuration.standard,
+        ambientInterval: TimeInterval?,
         log: PetActivityLogStore?,
         idleLease: PetAmbientIdleLease? = nil,
         random: (ClosedRange<Double>) -> Double = { Double.random(in: $0) }
     ) {
         rhythm.observe(
             snapshot, factualState: factualState, completionReactions: completionReactions,
-            canAnimate: canAnimate, now: now, reactionCooldown: reactionCooldown
+            canAnimate: canAnimate, now: now, reactionCooldown: reactionCooldown,
+            minimumReactionDuration: minimumReactionDuration
         )
         rhythm.observeAmbient(
             interval: ambientInterval, factualState: factualState, canAnimate: canAnimate, now: now,
@@ -351,9 +355,24 @@ struct PetManagerView: View {
                     Text("Frequent").font(.system(size: 10.5))
                         .accessibilityHidden(true)
                 }
-                .help("Activity reactions play for 3 seconds, only for fresh Copilot activity, with at least 15 seconds (Discreet), 8 seconds (Moderate) or 6 seconds (Frequent) between starts. Resting animation: none at Discreet; 3 to 10 seconds at most about every 45 seconds (Moderate) or 20 seconds (Frequent), only while the pet is visible. At Frequent with \"Let the pet wander\" on, the desktop pet instead comes alive every 6 to 10 seconds, about half the time with a short walk. Polling fallback in Settings is separate.")
-                note("3-second reactions to fresh Copilot activity, from discreet to frequent; hidden events and events during the gap never replay. Moderate and Frequent also add a 3–10 second resting animation now and then. It means nothing happened: a reaction may pause it after 3 seconds, and it then continues where it left off. Discreet keeps rest still.")
+                .help("Activity reactions play only for fresh Copilot activity, with at least 15 seconds (Discreet), 8 seconds (Moderate) or 6 seconds (Frequent) between starts. Resting animation: none at Discreet; 3 to 10 seconds at most about every 45 seconds (Moderate) or 20 seconds (Frequent), only while the pet is visible. At Frequent with \"Let the pet wander\" on, the desktop pet instead comes alive every 6 to 10 seconds, about half the time with a short walk. Polling fallback in Settings is separate.")
+                note("Events while hidden, during a reaction, or during the cooldown never replay. Moderate and Frequent also add a 3–10 second resting animation now and then. A reaction may pause it after its first 3 seconds; it then continues where it left off. Discreet keeps rest still.")
             }
+            Stepper(
+                value: Binding(
+                    get: { model.petMinimumReactionDuration },
+                    set: { model.setPetMinimumReactionDuration($0) }
+                ),
+                in: PetReactionDuration.range,
+                step: PetReactionDuration.step
+            ) {
+                Text(verbatim: "Shortest reaction: \(Int(model.petMinimumReactionDuration.rounded())) s")
+                    .font(.system(size: 11))
+            }
+            .accessibilityLabel("Shortest reaction")
+            .accessibilityValue("\(Int(model.petMinimumReactionDuration.rounded())) seconds")
+            .accessibilityHint("Sets the duration of the next Copilot activity reaction in the header and on the desktop, unless interrupted.")
+            note("Applies to the next Copilot activity reaction in the header and on the desktop (3–30 s). Does not change resting animations or Actions previews.")
             Toggle("React when a sub-agent finishes", isOn: $model.petCompletionReactions)
                 .toggleStyle(.checkbox)
                 .font(.system(size: 11))

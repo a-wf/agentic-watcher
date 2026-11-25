@@ -12,6 +12,7 @@ struct FloatingPetActivitySource {
     var rhythmSnapshot: @MainActor () -> PetExpressionSnapshot? = { nil }
     var completionReactions: @MainActor () -> Bool = { false }
     var reactionCooldown: @MainActor () -> TimeInterval = { PetVisualRhythm.cooldown }
+    var minimumReactionDuration: @MainActor () -> TimeInterval = { PetReactionDuration.standard }
     /// Ambient resting gap; nil (the default, and Discreet) means none.
     var ambientInterval: @MainActor () -> TimeInterval? = { nil }
     /// Frequent: with wandering on, the desktop pet's resting life becomes
@@ -33,6 +34,7 @@ struct FloatingPetActivitySource {
             },
             completionReactions: { [weak model] in model?.petCompletionReactions ?? false },
             reactionCooldown: { [weak model] in model?.petReactionFrequency.cooldown ?? PetVisualRhythm.cooldown },
+            minimumReactionDuration: { [weak model] in model?.petMinimumReactionDuration ?? PetReactionDuration.standard },
             ambientInterval: { [weak model] in model?.petReactionFrequency.ambientInterval },
             wandersOften: { [weak model] in model?.petReactionFrequency.wandersOften ?? false }
         )
@@ -276,7 +278,7 @@ final class FloatingPetContent: ObservableObject {
 ///   drawn sprite inside the panel; the mask undoes it. Reduce Motion,
 ///   occlusion, hide, a new sheet/size/display/position, an Actions
 ///   preview or a new drag drop it at once; it adds no timer.
-/// - Cues (`PetVisualRhythm`): a fresh verified event cue (3 s; start-to-
+/// - Cues (`PetVisualRhythm`): a fresh verified event cue (3–30 s; start-to-
 ///   start cooldown 15/8/6 s) and, at Moderate/Frequent, an occasional
 ///   ambient Idle cue (life sampled once in 3–10 s from `motion.random`;
 ///   first 3 active seconds protected; a later event pauses it and it
@@ -840,7 +842,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             activity.rhythmSnapshot(), factualState: statusState,
             completionReactions: activity.completionReactions(),
             canAnimate: canAnimate,
-            now: date, reactionCooldown: activity.reactionCooldown()
+            now: date, reactionCooldown: activity.reactionCooldown(),
+            minimumReactionDuration: activity.minimumReactionDuration()
         )
         // A fresh event cue outranks a local-model pose.
         yieldModelCueToEvent(now: date)
@@ -1845,7 +1848,7 @@ extension FloatingPetCoordinator {
         modelCue = ModelCue(
             animation: animation,
             cue: PetVisualAcknowledgment(
-                row: row, startedAt: start, duration: pairing?.duration ?? PetVisualRhythm.eventDuration
+                row: row, startedAt: start, duration: pairing?.duration ?? 3
             ),
             liveTokens: request.liveTokens, announced: !held, pairing: pairing
         )

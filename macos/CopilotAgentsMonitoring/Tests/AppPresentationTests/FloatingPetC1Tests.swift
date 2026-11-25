@@ -193,6 +193,7 @@ final class FloatingPetC1Tests: XCTestCase {
         let store = try await library()
         let pets = try await pets(store)
         let harness = FloatingPetC1Harness()
+        harness.minimumReactionDuration = 30 // Actions still take exactly three seconds.
         let coordinator = harness.coordinator(pets)
         defer { coordinator.shutdown(); pets.shutdown() }
         coordinator.setEnabled(true)
@@ -3337,7 +3338,7 @@ final class FloatingPetC1Tests: XCTestCase {
     }
 
     @MainActor
-    func testCompanionVerifiedThreeSecondEventsPauseWalkingAndResumeWithoutCatchUpOrDraw() async throws {
+    func testCompanionVerifiedEightSecondReactionsPauseWalkingAndResumeWithoutCatchUpOrDraw() async throws {
         for (kind, row) in [
             (PetExpressionEvent.workStarted, PetAnimationState.running),
             (.workAdded, .running), (.subagentCompleted, .jumping)
@@ -3345,6 +3346,7 @@ final class FloatingPetC1Tests: XCTestCase {
             let pets = try await pets(library())
             let harness = FloatingPetC1Harness()
             harness.companionExpectations = true
+            harness.minimumReactionDuration = 8
             harness.frequency = .frequent
             harness.completionReactions = true
             let coordinator = harness.coordinator(pets)
@@ -3359,13 +3361,13 @@ final class FloatingPetC1Tests: XCTestCase {
             try await publishLive(kind, token: 1, after: 0.4, in: harness)
             let event = try XCTUnwrap(coordinator.content.acknowledgment)
             XCTAssertEqual(event.row, row)
-            XCTAssertEqual(event.duration, 3)
+            XCTAssertEqual(event.duration, 8)
             XCTAssertFalse(coordinator.isRoaming)
             XCTAssertNil(coordinator.roam.locomotion)
             XCTAssertEqual(coordinator.content.state, .idle)
             XCTAssertEqual(coordinator.roam.phase, phase)
-            XCTAssertEqual(harness.activeCueDeadlines, [event.startedAt.addingTimeInterval(3)])
-            companionStep(after: 2.999, in: harness)
+            XCTAssertEqual(harness.activeCueDeadlines, [event.startedAt.addingTimeInterval(8)])
+            companionStep(after: 7.999, in: harness)
             XCTAssertEqual(event.state(at: harness.time), row)
             XCTAssertEqual(coordinator.surfaceFrame, paused)
             XCTAssertEqual(harness.randomRanges, draws)
@@ -4404,6 +4406,75 @@ final class FloatingPetC1Tests: XCTestCase {
         XCTAssertNil(coordinator.content.resumingCue)
         XCTAssertTrue(harness.activeCueDeadlines.isEmpty)
         XCTAssertEqual(coordinator.surfaceFrame, home)
+    }
+
+    @MainActor
+    func testShortestReactionAppliesOnBothSurfacesAtNextStartWithoutReplayingCooldownNoise() async throws {
+        let pets = try await pets(library())
+        let h = FloatingPetC1Harness()
+        h.minimumReactionDuration = 30
+        let log = PetActivityLogStore()
+        let desktop = h.coordinator(pets, activityLog: log)
+        var header = PetHeaderRhythm()
+        func checkHeader() {
+            header.observe(
+                .init(frame: h.frame, generatedAt: h.generatedAt ?? h.time, backfillInProgress: false),
+                factualState: .running, completionReactions: false, canAnimate: true,
+                now: h.time, reactionCooldown: h.frequency.cooldown,
+                minimumReactionDuration: h.minimumReactionDuration, ambientInterval: nil, log: log
+            )
+        }
+        defer { desktop.shutdown(); pets.shutdown() }
+        desktop.setEnabled(true)
+        try await waitUntil { desktop.isShowing }
+        h.tick()
+        checkHeader()
+
+        try await publishLive(.workStarted, token: 1, after: 1, in: h)
+        checkHeader()
+        let cue = try XCTUnwrap(desktop.content.acknowledgment)
+        let end = h.time.addingTimeInterval(30)
+        XCTAssertEqual(cue.duration, 30)
+        XCTAssertEqual(header.displayedCue, cue)
+        XCTAssertEqual(h.activeCueDeadlines, [end])
+
+        h.minimumReactionDuration = 3
+        tickActivity(after: 1, in: h)
+        checkHeader()
+        XCTAssertEqual(desktop.content.acknowledgment, cue)
+        XCTAssertEqual(header.displayedCue, cue)
+        XCTAssertEqual(h.activeCueDeadlines, [end], "The existing deadline must not move")
+
+        try await publishLive(.workAdded, token: 2, after: 28.875, in: h)
+        checkHeader()
+        XCTAssertEqual(h.time, end.addingTimeInterval(-0.125))
+        XCTAssertEqual(desktop.content.acknowledgment?.state(at: h.time), .running)
+        XCTAssertEqual(header.displayedCue?.state(at: h.time), .running)
+        XCTAssertNil(header.rhythm.pending, "Even after cooldown, events during playback are not held")
+        h.tickCue(after: 0.125)
+        checkHeader()
+        XCTAssertNil(desktop.content.acknowledgment, "Playback ends at the original deadline, without replay")
+        XCTAssertNil(header.displayedCue)
+
+        try await publishLive(.workAdded, token: 3, after: 0, in: h)
+        checkHeader()
+        let next = try XCTUnwrap(desktop.content.acknowledgment)
+        XCTAssertEqual(next.startedAt, end, "Cooldown is measured from the previous start, not its end")
+        XCTAssertEqual(next.duration, 3)
+        XCTAssertEqual(header.displayedCue, next)
+        XCTAssertEqual(h.activeCueDeadlines, [end.addingTimeInterval(3)])
+        h.tickCue(after: 3)
+        checkHeader()
+        XCTAssertNil(desktop.content.acknowledgment)
+        XCTAssertNil(header.displayedCue)
+        for surface in [PetActivityLogSurface.header, .desktop] {
+            let decisions = log.log.entries.filter { $0.surface == surface && $0.stage != .interpreted }.map(\.event)
+            XCTAssertEqual(decisions, [
+                .reactionStarted(.running, seconds: 30), .reactionSkipped(.reactionPlaying),
+                .reactionStarted(.running, seconds: 3)
+            ])
+            XCTAssertTrue(decisions.first?.detail.contains("30 s") == true, "Explains the planned duration")
+        }
     }
 
     @MainActor
@@ -5802,7 +5873,8 @@ extension FloatingPetC1Tests {
         header.observe(
             .init(frame: frame ?? h.frame, generatedAt: h.time, backfillInProgress: h.backfillInProgress),
             factualState: .idle, completionReactions: h.completionReactions, canAnimate: true,
-            now: h.time, reactionCooldown: h.frequency.cooldown, ambientInterval: h.frequency.ambientInterval,
+            now: h.time, reactionCooldown: h.frequency.cooldown,
+            minimumReactionDuration: h.minimumReactionDuration, ambientInterval: h.frequency.ambientInterval,
             log: nil, idleLease: lease, random: random
         )
     }
@@ -6171,7 +6243,7 @@ extension FloatingPetC1Tests {
         now = now.addingTimeInterval(-100)
         // Re-report the old rhythm before its owner notices the jump.
         lease.update(.header, rhythm: rhythm, at: now)
-        let cap = now.addingTimeInterval(10 + 3)
+        let cap = now.addingTimeInterval(10 + 30)
         XCTAssertEqual(lease.idleEnd(of: .header, at: now), cap, "At most one full Idle life and one event pause")
         XCTAssertFalse(lease.allowsIdle(for: .desktop, at: cap.addingTimeInterval(-0.125)))
         XCTAssertTrue(lease.allowsIdle(for: .desktop, at: cap))
@@ -6181,6 +6253,7 @@ extension FloatingPetC1Tests {
     func testActivityLogRealHeaderDesktopAndAccentShareOnlyTheActualObservation() async throws {
         let pets = try await pets(library())
         let h = FloatingPetC1Harness()
+        h.minimumReactionDuration = PetReactionDuration.standard
         let log = PetActivityLogStore()
         let desktop = h.coordinator(pets, activityLog: log)
         let requests = HeaderActivityExpressionRequests()
@@ -6248,8 +6321,10 @@ extension FloatingPetC1Tests {
             }, "Async consumers link to the observation already recorded, without imposing consumer order")
         }
         XCTAssertEqual(header.displayedCue?.row, .running)
+        XCTAssertEqual(header.displayedCue?.duration, 5)
         let desktopCue = desktop.content.acknowledgment
         XCTAssertEqual(desktopCue?.row, .running)
+        XCTAssertEqual(desktopCue?.duration, 5)
         XCTAssertEqual(expressions.overlay?.expression, .focus)
         XCTAssertEqual(requests.calls, [.workStarted])
         header.disappear(now: h.time.addingTimeInterval(0.5), log: log)
@@ -6566,7 +6641,7 @@ extension FloatingPetC1Tests {
         try await waitUntil { c.isShowing }
         try await publishLive(.workStarted, token: 1, after: 1, in: h)
         XCTAssertEqual(log.log.entries.map(\.event), [
-            .observed(.workStarted), .reactionChosen(.workStarted, considered: 1), .reactionStarted(.running)
+            .observed(.workStarted), .reactionChosen(.workStarted, considered: 1), .reactionStarted(.running, seconds: 3)
         ])
         XCTAssertEqual(log.log.entries.suffix(2).map(\.links), [[1], [1]])
         XCTAssertEqual(c.content.acknowledgment?.row, .running)
@@ -6624,7 +6699,7 @@ extension FloatingPetC1Tests {
         try await publishLive(.workAdded, token: 1, after: 0.4, in: h)
         XCTAssertEqual(log.log.entries.map(\.event), [
             .walkStarted, .observed(.workAdded), .reactionChosen(.workAdded, considered: 1),
-            .reactionStarted(.running), .walkPaused(.reactionPlaying)
+            .reactionStarted(.running, seconds: 3), .walkPaused(.reactionPlaying)
         ])
         XCTAssertFalse(c.isRoaming)
         XCTAssertEqual(c.roam.phase, target)
@@ -7041,9 +7116,10 @@ extension FloatingPetC1Tests {
                     : [.accentSkipped(.replaced)]
                 XCTAssertEqual(log.log.entries.filter { $0.surface == .shared }.map(\.event),
                                [.accentRequested(.workStarted), .accentAnswered(.animation(.work, expression: .focus))] + accentEnd)
+                let started = PetActivityLogEvent.reactionStarted(.running, seconds: 3)
                 XCTAssertEqual(log.log.entries.filter {
-                    $0.surface == .desktop && ($0.event == .reactionStarted(.running) || $0.event == .reactionSkipped(.cooldown))
-                }.map(\.event), [.reactionStarted(.running), .reactionSkipped(.cooldown)])
+                    $0.surface == .desktop && ($0.event == started || $0.event == .reactionSkipped(.cooldown))
+                }.map(\.event), [started, .reactionSkipped(.cooldown)])
                 XCTAssertFalse(log.log.entries.contains { $0.event == .reactionStopped(.replaced) })
             }
             h.time = stage == "visible" ? cueEnd(pose) : pose.startedAt
@@ -7858,7 +7934,7 @@ extension FloatingPetC1Tests {
             let observed: PetActivityLogEvent = kind == .subagentActive ? .observedSubagent(role ?? .other) : .observed(kind)
             XCTAssertEqual(log.log.entries.filter { $0.surface == .watcher }.map(\.event), [observed])
             let expected: [PetActivityLogEvent] = row.map {
-                [.reactionChosen(kind, considered: 1), .reactionStarted($0)]
+                [.reactionChosen(kind, considered: 1), .reactionStarted($0, seconds: 3)]
             } ?? [.reactionNotUsed(.waveReserved)]
             XCTAssertEqual(log.log.entries.filter { $0.surface == .desktop }.map(\.event), expected)
             if let cue = c.content.acknowledgment, let row {
@@ -7927,6 +8003,8 @@ private final class FloatingPetC1Harness {
     var backfillInProgress = false
     var completionReactions = false
     var frequency: PetReactionFrequency = .discreet
+    // Keep existing deadline/gesture fixtures at the supported three-second minimum.
+    var minimumReactionDuration: TimeInterval = 3
     var companionExpectations = false
     var companionCoin = 0.0
     var companionPause = 6.0
@@ -8010,6 +8088,7 @@ private final class FloatingPetC1Harness {
                 },
                 completionReactions: { [unowned self] in completionReactions },
                 reactionCooldown: { [unowned self] in frequency.cooldown },
+                minimumReactionDuration: { [unowned self] in minimumReactionDuration },
                 ambientInterval: { [unowned self] in frequency.ambientInterval },
                 wandersOften: { [unowned self] in companionExpectations && frequency.wandersOften }
             ),

@@ -86,7 +86,7 @@ final class PetActivityLogRhythmC1Tests: XCTestCase {
         XCTAssertEqual(rhythm.takeReports().map(\.event), [
             .reactionChosen(.workStarted, considered: 1), .reactionSkipped(.cooldown)
         ])
-        observe(&rhythm, 26, [event(.workStarted, 4, 24)])
+        observe(&rhythm, 28, [event(.workStarted, 4, 24)])
         XCTAssertTrue(rhythm.takeReports().isEmpty, "Expiry or a repeated token is not a new activity")
         XCTAssertNil(rhythm.acknowledgment)
         XCTAssertNotNil(rhythm.ambient)

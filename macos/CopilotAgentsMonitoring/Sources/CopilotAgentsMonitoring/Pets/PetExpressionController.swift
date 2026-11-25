@@ -102,7 +102,7 @@ struct PetModelAnimationRequest: Equatable {
     /// Anonymous live tokens of the batch (activity log links only).
     let liveTokens: [UInt64]
     /// Set when a Focus accent is paired with this pose: the pose then lasts
-    /// `pairing.duration` (instead of `PetVisualRhythm.eventDuration`) and
+    /// `pairing.duration` (instead of the usual 3 s model pose) and
     /// the renderer reports its actual start and its removal.
     var pairing: PetModelAnimationPairing? = nil
 }

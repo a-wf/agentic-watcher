@@ -41,7 +41,7 @@ final class PetAmbientIdleLease {
     /// (a paused life resumes at the cue end with at most its full life
     /// left), seconds.
     static let maximumHold: TimeInterval =
-        PetVisualRhythm.ambientDurationRange.upperBound + PetVisualRhythm.eventDuration
+        PetVisualRhythm.ambientDurationRange.upperBound + PetReactionDuration.range.upperBound
 
     /// Each surface's Idle life end; only ends after `latest` are kept.
     private var holds: [PetActivityLogSurface: Date] = [:]

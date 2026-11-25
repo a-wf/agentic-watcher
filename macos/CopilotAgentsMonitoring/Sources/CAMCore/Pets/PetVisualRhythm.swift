@@ -1,12 +1,24 @@
 import Foundation
 
+/// Bounds of the user's shortest Copilot reaction setting, in seconds.
+public enum PetReactionDuration {
+    public static let range: ClosedRange<TimeInterval> = 3...30
+    public static let standard: TimeInterval = 5
+    public static let step: TimeInterval = 1
+
+    public static func clamped(_ seconds: TimeInterval) -> TimeInterval {
+        guard seconds.isFinite else { return standard }
+        return min(max(seconds, range.lowerBound), range.upperBound)
+    }
+}
+
 /// Presentation only: never changes factual activity, health or roaming eligibility.
 /// Each surface consumes live tokens even when it cannot animate; nothing is
 /// replayed, and at most one fresh event may wait briefly (see `pending`).
 ///
 /// Two cue kinds:
 /// - `acknowledgment`: a fresh committed live Copilot event (`observe`), its
-///   row looped for exactly `eventDuration` (3 s), started only by a fresh
+///   row looped for the configured duration (3–30 s, default 5 s), started only by a fresh
 ///   event (never by a clock), and rate-limited start-to-start by the event
 ///   cooldown (15/8/6 s; never below `minimumCooldown`, 6 s). Rows
 ///   (`PetVisualPendingCue.row(for:role:)`): verified completion → Jumping;
@@ -39,7 +51,7 @@ import Foundation
 /// first check after protection if still fresh (observed ≤
 /// `pendingMaximumAge` ago, its pass ≤ 30 s old) and eligible. After
 /// protection a fresh event pauses ambient at its exact active elapsed time
-/// `e`, plays 3 s, then ambient resumes at frame/elapsed `e` with its
+/// `e`, plays for its configured duration, then ambient resumes at frame/elapsed `e` with its
 /// remaining `life - e`: `ambient` is then stored shifted, starting at
 /// event end − `e`, and `resumingCue` exposes it so renderers switch at the
 /// event end without a check. No time or frame is skipped while paused.
@@ -61,8 +73,6 @@ public struct PetVisualRhythm: Sendable {
     public static let cooldown: TimeInterval = 15
     /// The event cooldown is never shorter than this (the Frequent level).
     public static let minimumCooldown: TimeInterval = 6
-    /// A verified event cue is visible for exactly this long.
-    public static let eventDuration: TimeInterval = 3
     /// Ambient life, sampled once per ambient cue.
     public static let ambientDurationRange: ClosedRange<TimeInterval> = 3...10
     /// Ambient's first active seconds that no event may take over.
@@ -216,7 +226,8 @@ public struct PetVisualRhythm: Sendable {
     public mutating func observe(
         _ snapshot: PetExpressionSnapshot?, factualState: PetAnimationState,
         completionReactions: Bool, canAnimate: Bool, now: Date,
-        reactionCooldown: TimeInterval = Self.cooldown
+        reactionCooldown: TimeInterval = Self.cooldown,
+        minimumReactionDuration: TimeInterval = PetReactionDuration.standard
     ) {
         let batch = snapshot.map {
             detector.observeBatch($0, completionReactions: completionReactions)
@@ -276,14 +287,23 @@ public struct PetVisualRhythm: Sendable {
         } else if !cueEvents.isEmpty {
             report(.reactionSkipped(.stale), at: now, tokens: cueEvents.map(\.token))
         }
-        promote(now: now, interval: interval)
+        promote(now: now, interval: interval, minimumReactionDuration: minimumReactionDuration)
     }
 
     /// Events during an event cue or the cooldown are consumed; during
     /// ambient protection only the most recent one may wait, if the cooldown
     /// will allow it when protection ends. No chaining, retries or replay.
     private mutating func offer(_ candidate: PetVisualPendingCue, now: Date, interval: TimeInterval) {
-        guard let hold = holdEnd(now: now) else {
+        // A longer reaction can outlast the cooldown. Even then, events
+        // arriving during it are consumed, not held until it ends.
+        if let acknowledgment, acknowledgment.state(at: now) != nil {
+            let end = acknowledgment.startedAt.addingTimeInterval(acknowledgment.duration)
+            let reason: PetActivityLogReason = cooldownAllows(at: end, interval: interval)
+                ? .reactionPlaying : .cooldown
+            report(.reactionSkipped(reason), at: now, tokens: candidate.liveTokens)
+            return
+        }
+        guard let hold = ambientProtectionEnd(now: now) else {
             if let replaced = pending { report(.reactionSkipped(.replaced), at: now, tokens: replaced.liveTokens) }
             pending = candidate
             return
@@ -299,7 +319,7 @@ public struct PetVisualRhythm: Sendable {
         report(.reactionHeld, at: now, tokens: candidate.liveTokens)
     }
 
-    private mutating func promote(now: Date, interval: TimeInterval) {
+    private mutating func promote(now: Date, interval: TimeInterval, minimumReactionDuration: TimeInterval) {
         guard let cue = pending else { return }
         let age = now.timeIntervalSince(cue.observedAt)
         let passAge = now.timeIntervalSince(cue.passAt)
@@ -309,7 +329,7 @@ public struct PetVisualRhythm: Sendable {
             pending = nil
             return
         }
-        if let hold = holdEnd(now: now) {
+        if let hold = ambientProtectionEnd(now: now) {
             if hold.timeIntervalSince(cue.observedAt) > Self.pendingMaximumAge {
                 report(.reactionSkipped(.expired), at: now, tokens: cue.liveTokens)
                 pending = nil
@@ -323,14 +343,15 @@ public struct PetVisualRhythm: Sendable {
             report(.reactionSkipped(.cooldown), at: now, tokens: cue.liveTokens)
             return
         }
-        let event = PetVisualAcknowledgment(row: cue.row, startedAt: now, duration: Self.eventDuration)
-        report(.reactionStarted(cue.row), at: now, tokens: cue.liveTokens)
+        let duration = PetReactionDuration.clamped(minimumReactionDuration)
+        let event = PetVisualAcknowledgment(row: cue.row, startedAt: now, duration: duration)
+        report(.reactionStarted(cue.row, seconds: Int(duration.rounded())), at: now, tokens: cue.liveTokens)
         if let running = ambient, running.state(at: now) != nil {
             // Pause at the exact active elapsed time; resume at the event end.
             let elapsed = now.timeIntervalSince(running.startedAt)
             ambient = PetVisualAcknowledgment(
                 row: running.row,
-                startedAt: now.addingTimeInterval(Self.eventDuration - elapsed),
+                startedAt: now.addingTimeInterval(event.duration - elapsed),
                 duration: running.duration
             )
             report(.restingPaused, at: now)
@@ -344,12 +365,9 @@ public struct PetVisualRhythm: Sendable {
         if ambientAnchor != nil { ambientAnchor = now }
     }
 
-    /// End of the current protection: an event cue (its whole 3 s; the
-    /// cooldown is always longer) or ambient's first 3 active seconds.
-    private func holdEnd(now: Date) -> Date? {
-        if let acknowledgment, acknowledgment.state(at: now) != nil {
-            return acknowledgment.startedAt.addingTimeInterval(acknowledgment.duration)
-        }
+    /// End of ambient's first 3 active seconds, the only protection that
+    /// may hold a fresh event for later.
+    private func ambientProtectionEnd(now: Date) -> Date? {
         if let ambient, ambient.state(at: now) != nil {
             let protected = ambient.startedAt.addingTimeInterval(Self.ambientProtectedTime)
             if protected > now { return protected }

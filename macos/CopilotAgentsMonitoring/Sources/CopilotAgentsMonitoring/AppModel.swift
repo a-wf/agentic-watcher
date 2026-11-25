@@ -167,6 +167,17 @@ final class AppModel: ObservableObject {
         }
     }
 
+    @Published private(set) var petMinimumReactionDuration = PetReactionPreference.load()
+
+    /// Applies to the next Copilot cue that starts, not one already playing.
+    func setPetMinimumReactionDuration(_ seconds: TimeInterval) {
+        guard seconds.isFinite else { return }
+        let clamped = PetReactionDuration.clamped(seconds)
+        guard clamped != petMinimumReactionDuration else { return }
+        petMinimumReactionDuration = clamped
+        PetReactionPreference.save(clamped)
+    }
+
     /// Order of each session's completed sub-agents; one global persisted
     /// choice (`completedSubagentSort.v1`).
     @Published var completedSubagentSort: CompletedSubagentSort {
