@@ -8,8 +8,9 @@ import XCTest
 @testable import CopilotAgentsMonitoring
 
 // Synthetic/headless only: memory library/defaults, fake screens, surfaces,
-// clock and a private NotificationCenter. Never create NSApplication/NSPanel,
-// AppModel, a collector, an import dialog, artwork or a real transport.
+// clock and a private NotificationCenter. The forwarding test calls a
+// windowless NSView directly with unposted synthetic events. Never create
+// NSApplication/NSPanel, AppModel, a collector, an import dialog, artwork or a real transport.
 // Desktop visibility is independent of whether the menu-bar popover is open.
 // Native focus, actual click-through/event routing, drag delivery, display
 // notifications and rendered animation remain pending GUI validation.
@@ -6810,6 +6811,13 @@ extension FloatingPetC1Tests {
         h.probe(after: 0.125)
         h.probe(after: 0.125)
         XCTAssertEqual(c.surfaceFrame, home, "Mouse movement with default preferences stays stationary")
+        h.buttonDown = true
+        h.pointer.x -= 50
+        h.probe(after: 0.125)
+        h.pointer.x -= 50
+        h.probe(after: 0.125)
+        XCTAssertEqual(c.surfaceFrame, home, "An off-pet drag does not opt in to following")
+        h.buttonDown = false
         XCTAssertFalse(c.roams)
         let writes = h.defaults.writes.count
         c.setFollowsCursor(true)
@@ -6859,7 +6867,8 @@ extension FloatingPetC1Tests {
             XCTAssertLessThan(after.minX, before.minX)
             if step < 50 { XCTAssertGreaterThan(after.minY, before.minY) }
             else { XCTAssertLessThan(after.minY, before.minY, "Pursue the new target rather than the old trajectory") }
-            XCTAssertLessThanOrEqual(hypot(after.minX - before.minX, after.minY - before.minY), 12.001)
+            let distance = hypot(after.minX - before.minX, after.minY - before.minY)
+            XCTAssertEqual(distance, 6, accuracy: 0.001, "A 0.1 s follow step toward a distant cursor travels about 6 pt")
             XCTAssertTrue(area.contains(after))
             XCTAssertFalse(c.capturesPointer)
         }
@@ -6873,6 +6882,677 @@ extension FloatingPetC1Tests {
         XCTAssertEqual(h.defaults.writes.count, writes)
         XCTAssertEqual(h.frame, activity)
         XCTAssertTrue(log.log.entries.isEmpty, "Neither samples nor follow steps enter the activity log")
+    }
+
+    @MainActor
+    func testMouseFollowKeepsChasingThroughOffPetClickAndHeldButtons() async throws {
+        let pets = try await pets(library())
+        let h = FloatingPetC1Harness()
+        h.statusOverride = .idle
+        let c = h.coordinator(pets)
+        defer { c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        c.setFollowsCursor(true)
+        let home = try XCTUnwrap(c.surfaceFrame)
+        let visible = h.displays[0].visibleFrame
+        let writes = h.defaults.writes.count
+
+        func safeFrame(_ phase: String) throws -> CGRect {
+            let frame = try XCTUnwrap(c.surfaceFrame, phase)
+            XCTAssertTrue(visible.contains(frame), phase)
+            XCTAssertGreaterThanOrEqual(frame.minX - h.pointer.x, 23.999, phase)
+            XCTAssertFalse(c.capturesPointer, phase)
+            return frame
+        }
+
+        func expectLeftStep(_ phase: String, after seconds: TimeInterval = 0.1, distance: CGFloat = 6) throws {
+            let before = try XCTUnwrap(c.surfaceFrame, phase)
+            h.probe(after: seconds)
+            let after = try safeFrame(phase)
+            XCTAssertEqual(before.minX - after.minX, distance, accuracy: 0.001, phase)
+            XCTAssertEqual(before.minY, after.minY, phase)
+        }
+
+        h.pointer = CGPoint(x: home.minX - 240, y: home.midY)
+        h.probe()
+        h.pointer.x -= 20
+        h.probe()
+        try expectLeftStep("Chase is already in progress")
+
+        // Sample both halves of a quick click without moving the pointer.
+        h.buttonDown = true
+        try expectLeftStep("Quick click: primary held", after: 0.05, distance: 3)
+        h.buttonDown = false
+        try expectLeftStep("Quick click: primary released", after: 0.05, distance: 3)
+
+        h.buttonDown = true
+        try expectLeftStep("Primary press before moving")
+        for _ in 0..<2 {
+            h.pointer.x -= 15
+            try expectLeftStep("Primary still held while dragging off-pet")
+        }
+        h.buttonDown = false
+        try expectLeftStep("Drag release needs no new pointer movement")
+
+        for button in [1, 2] {
+            h.setNonPrimaryButton(button, down: true)
+            try expectLeftStep("Button \(button) held on its own")
+            h.pointer.x -= 12
+            try expectLeftStep("Button \(button) still held as the pointer moves")
+            h.setNonPrimaryButton(button, down: false)
+            try expectLeftStep("Button \(button) release needs no new pointer movement")
+        }
+
+        h.buttonDown = true
+        for _ in 0..<50 {
+            h.probe(after: 0.1)
+            _ = try safeFrame("A held press never brings the pet inside its clearance")
+        }
+        let stopped = try safeFrame("The pet reached its stopping gap while the button was still down")
+        XCTAssertEqual(stopped.minX - h.pointer.x, 24, accuracy: 0.001)
+        XCTAssertTrue(h.surfaces[0].captureChanges.isEmpty)
+        XCTAssertFalse(c.isDragging)
+        XCTAssertNil(c.savedPlacement)
+        XCTAssertEqual(h.defaults.writes.count, writes)
+    }
+
+    @MainActor
+    func testMouseFollowNeverCapturesOffPetPrimaryDragAcrossSprite() async throws {
+        let pets = try await pets(library(sparse: true))
+        let h = FloatingPetC1Harness()
+        h.statusOverride = .idle
+        let log = PetActivityLogStore()
+        let c = h.coordinator(pets, activityLog: log)
+        defer { c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        c.setFollowsCursor(true)
+        let home = try XCTUnwrap(c.surfaceFrame)
+        let writes = h.defaults.writes.count
+        h.pointer = CGPoint(x: home.minX - 200, y: home.midY)
+        h.probe()
+        h.pointer.x -= 20
+        h.probe()
+        h.probe(after: 0.1)
+        let chasing = try XCTUnwrap(c.surfaceFrame)
+        XCTAssertEqual(home.minX - chasing.minX, 6, accuracy: 0.001)
+
+        h.buttonDown = true
+        h.probe(after: 0.1)
+        XCTAssertFalse(c.floatingPetDragBegan(at: h.pointer), "Reject a stale delivered press outside the pet")
+        let outside = try XCTUnwrap(c.surfaceFrame)
+        XCTAssertEqual(chasing.minX - outside.minX, 6, accuracy: 0.001)
+        h.pointer.x = outside.minX - 60
+        h.probe(after: 0.1)
+        let approach = try XCTUnwrap(c.surfaceFrame)
+        XCTAssertEqual(outside.minX - approach.minX, 6, accuracy: 0.001)
+
+        // The middle strip of the sparse fixture is opaque in both Run and Idle.
+        let spriteOffsets: [CGFloat] = [-4, 0, 4]
+        for dx in spriteOffsets {
+            h.pointer = CGPoint(x: approach.midX + dx, y: approach.midY)
+            h.probe(after: 0.1)
+            XCTAssertEqual(c.surfaceFrame, approach, "Even a click-through hover pauses following")
+            XCTAssertFalse(c.capturesPointer, "Crossing the sprite cannot take over an already-held external press")
+            XCTAssertFalse(c.isDragging)
+        }
+
+        h.pointer = CGPoint(x: approach.midX, y: approach.maxY + 160)
+        h.probe(after: 0.1)
+        h.probe(after: 0.1)
+        XCTAssertEqual(c.surfaceFrame, approach, "Leaving the sprite establishes a new baseline, not a queued chase")
+        h.pointer.y += 15
+        h.probe(after: 0.1)
+        XCTAssertEqual(c.surfaceFrame, approach, "Fresh motion starts a new chase without snapping")
+        h.probe(after: 0.1)
+        let resumed = try XCTUnwrap(c.surfaceFrame)
+        XCTAssertEqual(resumed.minY - approach.minY, 6, accuracy: 0.001, "Follow can resume during the same held press")
+        h.buttonDown = false
+        h.probe(after: 0.1)
+        let released = try XCTUnwrap(c.surfaceFrame)
+        XCTAssertEqual(released.minY - resumed.minY, 6, accuracy: 0.001)
+        XCTAssertTrue(h.surfaces[0].captureChanges.isEmpty, "The surface never became the event target")
+        XCTAssertFalse(c.isDragging)
+        XCTAssertNil(c.savedPlacement)
+        XCTAssertNil(c.content.acknowledgment)
+        XCTAssertEqual(h.defaults.writes.count, writes)
+        XCTAssertTrue(log.log.entries.isEmpty)
+    }
+
+    @MainActor
+    func testExternalNonPrimaryDragOverSpriteBlocksRoamWithoutCapturingOrWaving() async throws {
+        let pets = try await pets(library(sparse: true))
+        defer { pets.shutdown() }
+        for button in [1, 2] {
+            let h = FloatingPetC1Harness()
+            h.statusOverride = .idle
+            let c = h.coordinator(pets)
+            defer { c.shutdown() }
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            c.setRoams(true)
+            try await startWalking(c, h)
+            let frame = try XCTUnwrap(c.surfaceFrame)
+            let center = CGPoint(x: frame.midX, y: frame.midY)
+            let outside = CGPoint(x: frame.minX - 100, y: frame.midY)
+            let surface = try XCTUnwrap(h.surfaces.first)
+            let interaction = try XCTUnwrap(c.content.interaction)
+            let writes = h.defaults.writes.count
+
+            h.pointer = outside
+            h.setNonPrimaryButton(button, down: true)
+            h.probe(after: 0.1)
+            XCTAssertTrue(c.isRoaming, "Button \(button) down away from the pet does not stop wandering")
+            let offsets: [CGFloat] = [-4, 0, 4]
+            for dx in offsets {
+                h.pointer = CGPoint(x: center.x + dx, y: center.y)
+                h.probe(after: 0.1)
+                XCTAssertFalse(c.capturesPointer, "External button \(button) over an opaque pixel")
+                XCTAssertNil(c.content.acknowledgment, "A held external button must not trigger Wave")
+                XCTAssertFalse(c.isRoaming, "Opaque hover must block wandering even without capture")
+            }
+            h.tickMotion(after: 0.2, interval: FloatingPetClock.roamInterval)
+            XCTAssertEqual(c.surfaceFrame, frame)
+
+            h.buttonDown = true
+            // Simulate panel routing for a new primary press while the external button is still held.
+            if surface.captureChanges.last == true {
+                _ = interaction.floatingPetDragBegan(at: h.pointer, clickCount: 1)
+            }
+            h.probe(after: 0.1)
+            XCTAssertFalse(c.isDragging, "The overlapping primary press must not reach the pet")
+            XCTAssertTrue(surface.captureChanges.isEmpty)
+            h.buttonDown = false
+
+            h.reducesMotion = true
+            h.reduceMotionChanges.send(())
+            try await drain()
+            h.pointer = outside
+            h.probe(after: 0.1)
+            XCTAssertFalse(c.isRoaming, "Leaving the sprite does not override Reduce Motion")
+            h.reducesMotion = false
+            h.reduceMotionChanges.send(())
+            try await drain()
+            XCTAssertTrue(c.isRoaming, "Wandering can resume off-sprite while the external button is still down")
+            h.tickMotion(after: 0.1, interval: FloatingPetClock.roamInterval)
+            XCTAssertEqual(c.surfaceFrame, frame, "The resumed walk does not catch up")
+            h.tickMotion(after: 0.1, interval: FloatingPetClock.roamInterval)
+            XCTAssertLessThan(try XCTUnwrap(c.surfaceFrame).minX, frame.minX)
+
+            let beforeRelease = try XCTUnwrap(c.surfaceFrame)
+            h.pointer = CGPoint(x: beforeRelease.midX, y: beforeRelease.midY)
+            h.probe(after: 0.1)
+            XCTAssertTrue(surface.captureChanges.isEmpty)
+            XCTAssertNil(c.content.acknowledgment)
+            h.setNonPrimaryButton(button, down: false)
+            h.probe(after: 0.1)
+            XCTAssertEqual(surface.captureChanges, [true], "Without a held button this same opaque pixel captures")
+            XCTAssertNil(c.content.acknowledgment, "A stationary release is not a hover entry")
+            h.pointer = outside
+            h.probe(after: 0.1)
+            XCTAssertFalse(c.capturesPointer)
+            h.pointer = CGPoint(x: beforeRelease.midX, y: beforeRelease.midY)
+            h.probe(after: 0.1)
+            XCTAssertEqual(c.content.acknowledgment?.row, .waving, "A fresh button-up hover can wave")
+            XCTAssertNil(c.savedPlacement)
+            XCTAssertEqual(h.defaults.writes.count, writes)
+        }
+    }
+
+    @MainActor
+    func testExternalNonPrimaryHoverCancelsActionsAndConsumesAutomaticCuesWithoutCapture() async throws {
+        let pets = try await pets(library(sparse: true))
+        defer { pets.shutdown() }
+        for button in [1, 2] {
+            let h = FloatingPetC1Harness()
+            h.frame = .empty
+            h.statusOverride = .idle
+            let log = PetActivityLogStore()
+            let c = h.coordinator(pets, activityLog: log)
+            defer { c.shutdown() }
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            c.setFollowsCursor(true)
+            c.setRoams(true)
+            let home = try XCTUnwrap(c.surfaceFrame)
+            let surface = try XCTUnwrap(h.surfaces.first)
+            let writes = h.defaults.writes.count
+            h.pointer = CGPoint(x: home.minX - 220, y: home.midY)
+            h.probe()
+            XCTAssertTrue(c.isRoaming)
+            XCTAssertTrue(c.playAction(.runningLeft))
+            let oldRun = try XCTUnwrap(h.activeMotionTicks[h.motionIntervals.count - 1])
+            h.setNonPrimaryButton(button, down: true)
+            h.probe(after: 0.1) // The down sample is outside the pet.
+            XCTAssertEqual(c.playingAction, .runningLeft)
+            h.tickMotion(after: 0.1, interval: FloatingPetClock.roamInterval)
+            let running = try XCTUnwrap(c.surfaceFrame)
+            XCTAssertLessThan(running.minX, home.minX, "The preview was actually moving before the crossing")
+
+            h.pointer = CGPoint(x: running.midX, y: running.midY)
+            let activityBeforeEntry = h.presentationDates.count
+            h.probe(after: 0.1)
+            XCTAssertEqual(h.presentationDates.count, activityBeforeEntry + 1, "Click-through hover refreshes activity once")
+            XCTAssertNil(c.playingAction, "The probe cancels Run before another movement or activity tick")
+            XCTAssertFalse(c.capturesPointer)
+            XCTAssertNil(c.content.acknowledgment, "A held-button crossing must not Wave")
+            XCTAssertFalse(c.isRoaming)
+            XCTAssertEqual(c.actionAvailability(), .unavailable("Unavailable while the pointer is on the desktop pet."))
+            XCTAssertFalse(c.playAction(.jumping))
+            XCTAssertTrue(log.log.entries.contains { $0.event == .manualStopped(.runningLeft, .pointer) })
+            XCTAssertTrue(log.log.entries.contains { $0.event == .manualNotStarted(.jumping, .pointer) })
+
+            let activityWhileHovered = h.presentationDates.count
+            h.pointer.x += 2 // Still on the opaque middle of the sparse fixture.
+            h.probe(after: 0.1)
+            h.probe(after: 0.1)
+            XCTAssertEqual(h.presentationDates.count, activityWhileHovered, "Steady hover does not refresh again")
+            XCTAssertEqual(c.surfaceFrame, running, "Neither preview, follow, nor roaming moves the hovered pet")
+            XCTAssertNil(c.content.acknowledgment)
+
+            XCTAssertFalse(c.playModelAnimation(.init(animation: .work, detectedAt: h.time, freshness: 6, liveTokens: [])))
+            XCTAssertEqual(modelEntries(log).map(\.event), [.modelAnimationSkipped(.work, .pointer)])
+            try await publishLive(.workStarted, token: 1, after: 0.1, in: h)
+            let observed = try XCTUnwrap(log.log.entries.first { $0.event == .observed(.workStarted) })
+            let skipped = try XCTUnwrap(log.log.entries.first { $0.event == .reactionSkipped(.cannotAnimate) })
+            XCTAssertEqual(skipped.links, [observed.sequence], "The genuine event was consumed by hover")
+            XCTAssertNil(c.content.acknowledgment)
+            XCTAssertNil(c.content.resumingCue)
+
+            h.pointer = CGPoint(x: running.minX - 220, y: running.midY)
+            let activityBeforeExit = h.presentationDates.count
+            h.probe(after: 0.1) // The same external button remains held.
+            XCTAssertEqual(h.presentationDates.count, activityBeforeExit + 1)
+            XCTAssertEqual(c.actionAvailability(), .available)
+            XCTAssertTrue(c.isRoaming)
+            oldRun()
+            h.tick()
+            XCTAssertNil(c.playingAction)
+            XCTAssertNil(c.content.acknowledgment, "Neither the old preview nor the refused cues replay on exit")
+            XCTAssertEqual(c.surfaceFrame, running)
+            try assertFreshLeftFollow(c, h, from: running)
+
+            // Genuine positive controls while still holding the off-pet button.
+            XCTAssertTrue(c.playModelAnimation(.init(animation: .work, detectedAt: h.time, freshness: 6, liveTokens: [])))
+            XCTAssertEqual(c.content.acknowledgment?.row, .running)
+            h.tickCue(after: 3)
+            XCTAssertNil(c.content.acknowledgment)
+            try await publishLive(.workAdded, token: 2, after: 0.1, in: h)
+            XCTAssertEqual(c.content.acknowledgment?.row, .running, "A new event can react without a cooldown from the skipped one")
+            XCTAssertTrue(surface.captureChanges.isEmpty)
+            XCTAssertEqual(h.defaults.writes.count, writes)
+        }
+    }
+
+    @MainActor
+    func testPlainHoverCaptureTransitionDoesNotDuplicateActivityRefresh() async throws {
+        let pets = try await pets(library(sparse: true))
+        let h = FloatingPetC1Harness()
+        h.statusOverride = .idle
+        let c = h.coordinator(pets)
+        defer { c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        c.setRoams(true)
+        let frame = try XCTUnwrap(c.surfaceFrame)
+        let surface = try XCTUnwrap(h.surfaces.first)
+        let outside = h.pointer
+        let beforeEntry = h.presentationDates.count
+        h.pointer = CGPoint(x: frame.midX, y: frame.midY)
+        h.probe(after: 0.1)
+        XCTAssertEqual(surface.captureChanges, [true])
+        XCTAssertEqual(c.content.acknowledgment?.row, .waving)
+        XCTAssertEqual(h.presentationDates.count, beforeEntry + 3, "One capture refresh plus the Wave's eligibility read and refresh")
+        XCTAssertFalse(c.actionAvailability().isAvailable)
+        XCTAssertFalse(c.isRoaming)
+        let whileHovered = h.presentationDates.count
+        h.probe(after: 0.1)
+        XCTAssertEqual(h.presentationDates.count, whileHovered)
+        h.pointer = outside
+        h.probe(after: 0.1)
+        XCTAssertEqual(surface.captureChanges, [true, false])
+        XCTAssertEqual(h.presentationDates.count, whileHovered + 1, "One capture refresh on exit, not a second hover refresh")
+        XCTAssertEqual(c.actionAvailability(), .available)
+    }
+
+    @MainActor
+    func testPointerProbeSamplesButtonMaskOrPrimaryFallbackExactlyOnceWithFollowOff() async throws {
+        let pets = try await pets(library(sparse: true))
+        defer { pets.shutdown() }
+        for suppliesMask in [true, false] {
+            let h = FloatingPetC1Harness()
+            h.statusOverride = .idle
+            let c = h.coordinator(pets, suppliesButtonMask: suppliesMask)
+            defer { c.shutdown() }
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            XCTAssertFalse(c.followsCursor, "Input sampling must be correct with the default opt-out")
+            let frame = try XCTUnwrap(c.surfaceFrame)
+            let center = CGPoint(x: frame.midX, y: frame.midY)
+            let outside = h.pointer
+            let surface = try XCTUnwrap(h.surfaces.first)
+
+            func sample(file: StaticString = #filePath, line: UInt = #line) {
+                let before = (h.pointerReads, h.buttonMaskReads, h.primaryButtonReads)
+                h.probe(after: 0.1)
+                XCTAssertEqual(h.pointerReads, before.0 + 1, "One real pointer probe ran", file: file, line: line)
+                XCTAssertEqual(h.buttonMaskReads, before.1 + (suppliesMask ? 1 : 0), file: file, line: line)
+                XCTAssertEqual(h.primaryButtonReads, before.2 + (suppliesMask ? 0 : 1), file: file, line: line)
+            }
+
+            if suppliesMask {
+                h.setNonPrimaryButton(2, down: true)
+                sample() // Press away from the sprite, then cross onto the opaque center.
+                h.pointer = center
+                sample()
+                XCTAssertFalse(c.capturesPointer, "The sampled other-button bit prevents capture")
+                XCTAssertNil(c.content.acknowledgment)
+                h.pointer = outside
+                sample()
+                h.setNonPrimaryButton(2, down: false)
+            }
+            h.buttonDown = true
+            sample()
+            h.pointer = center
+            sample()
+            XCTAssertFalse(c.capturesPointer, "A held primary is honored through either input seam")
+            XCTAssertNil(c.content.acknowledgment)
+            h.buttonDown = false
+            sample()
+            XCTAssertEqual(surface.captureChanges, [true], "Releasing primary allows capture at the same opaque pixel")
+            XCTAssertEqual(c.surfaceFrame, frame)
+        }
+    }
+
+    @MainActor
+    func testInteractionViewForwardsRightAndOtherPressesAndReleasesButIgnoresUntrackedPrimaryUp() async throws {
+        let pets = try await pets(library())
+        defer { pets.shutdown() }
+
+        func makeEvent(
+            _ type: CGEventType, as expectedType: NSEvent.EventType, button: CGMouseButton, number: Int
+        ) throws -> NSEvent {
+            // NSEvent.mouseEvent can give synthetic right events button 0.
+            let cgEvent = try XCTUnwrap(CGEvent(
+                mouseEventSource: nil, mouseType: type,
+                mouseCursorPosition: CGPoint(x: -100_000, y: -100_000), mouseButton: button
+            ))
+            cgEvent.setIntegerValueField(.mouseEventButtonNumber, value: Int64(number))
+            let event = try XCTUnwrap(NSEvent(cgEvent: cgEvent))
+            XCTAssertEqual(event.type, expectedType)
+            XCTAssertEqual(event.buttonNumber, number)
+            return event
+        }
+
+        for number in [1, 4] {
+            let isRight = number == 1
+            let button: CGMouseButton = isRight ? .right : .center
+            let down = try makeEvent(isRight ? .rightMouseDown : .otherMouseDown,
+                                     as: isRight ? .rightMouseDown : .otherMouseDown, button: button, number: number)
+            let up = try makeEvent(isRight ? .rightMouseUp : .otherMouseUp,
+                                   as: isRight ? .rightMouseUp : .otherMouseUp, button: button, number: number)
+            let h = centeredPointerHarness()
+            let c = h.coordinator(pets)
+            defer { c.shutdown() }
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            c.setRoams(true)
+            let view = FloatingPetInteractionView(frame: .zero)
+            view.content = c.content
+            XCTAssertNil(view.window, "The fixture does not create or order a window")
+
+            // Use the real coordinator as the delegate: its setter is file-private.
+            // Recenter only the fake display, not the real cursor. The event's own
+            // location is outside the sprite, so using it instead would reject the press.
+            let cursor = NSEvent.mouseLocation
+            let area = CGRect(x: cursor.x - 500, y: cursor.y - 400, width: 1000, height: 800)
+            h.displays = [.init(id: 1, frame: area, visibleFrame: area)]
+            h.pointer = cursor
+            c.setSize(.extraLarge)
+            h.probe()
+            let frame = try XCTUnwrap(c.surfaceFrame)
+            XCTAssertTrue(frame.contains(NSEvent.mouseLocation))
+            XCTAssertFalse(frame.contains(down.locationInWindow))
+            XCTAssertTrue(c.capturesPointer, "The screen cursor is over the opaque sprite")
+
+            h.setNonPrimaryButton(number, down: true)
+            if isRight { view.rightMouseDown(with: down) }
+            else { view.otherMouseDown(with: down) }
+            h.pointer.x -= 250
+            h.probe(after: 0.1)
+            XCTAssertFalse(c.capturesPointer)
+            XCTAssertFalse(c.isDragging, "Button \(number) is not forwarded as primary")
+            XCTAssertFalse(c.isRoaming, "Only the held bit \(number) can keep the screen-coordinate press owned after leaving")
+
+            h.setNonPrimaryButton(number, down: false)
+            if isRight { view.rightMouseUp(with: up) }
+            else { view.otherMouseUp(with: up) }
+            XCTAssertTrue(c.isRoaming, "The button \(number) up callback clears ownership before another probe")
+
+            // Give an erroneous mouse-up something observable to end, without
+            // ever starting tracking on this view.
+            let primaryUp = try makeEvent(.leftMouseUp, as: .leftMouseUp, button: .left, number: 0)
+            let interaction = try XCTUnwrap(c.content.interaction)
+            h.buttonDown = true
+            XCTAssertTrue(interaction.floatingPetDragBegan(at: cursor, clickCount: 1))
+            view.mouseUp(with: primaryUp)
+            XCTAssertTrue(c.isDragging, "An untracked primary mouse-up is not forwarded")
+        }
+    }
+
+    @MainActor
+    func testPetOwnedNonPrimaryPressPausesMotionUntilHandlerOrProbeSeesRelease() async throws {
+        let pets = try await pets(library(sparse: true))
+        defer { pets.shutdown() }
+        for button in [1, 2] {
+            for releaseByHandler in [false, true] {
+                let h = centeredPointerHarness()
+                let c = h.coordinator(pets)
+                defer { c.shutdown() }
+                c.setEnabled(true)
+                try await waitUntil { c.isShowing }
+                c.setFollowsCursor(true)
+                c.setRoams(true)
+                let home = try XCTUnwrap(c.surfaceFrame)
+                let interaction = try XCTUnwrap(c.content.interaction)
+                let writes = h.defaults.writes.count
+                XCTAssertTrue(c.capturesPointer, "The initial pointer is on an opaque pixel")
+                XCTAssertNil(c.content.acknowledgment)
+                h.setNonPrimaryButton(button, down: true)
+                interaction.floatingPetButtonPressed(button, at: h.pointer)
+
+                h.pointer.x = home.minX - 200
+                for _ in 0..<3 {
+                    h.pointer.x -= 20
+                    h.probe(after: 0.1)
+                    XCTAssertFalse(c.capturesPointer)
+                    XCTAssertFalse(c.isRoaming, "Button \(button) originated on the pet and is still down")
+                    XCTAssertEqual(c.surfaceFrame, home, "Fresh off-pet motion cannot restart following yet")
+                }
+                h.tickMotion(after: 0.2, interval: FloatingPetClock.roamInterval)
+                XCTAssertEqual(c.surfaceFrame, home)
+
+                // Overlap an external other-button hold with a pet-owned secondary release.
+                if button == 1 && releaseByHandler {
+                    h.setNonPrimaryButton(2, down: true)
+                    h.probe(after: 0.1)
+                    XCTAssertFalse(c.isRoaming)
+                }
+                h.setNonPrimaryButton(button, down: false)
+                if releaseByHandler {
+                    interaction.floatingPetButtonReleased(button)
+                    XCTAssertTrue(c.isRoaming, "The actual mouse-up delegate releases the blocker before any probe")
+                } else {
+                    XCTAssertFalse(c.isRoaming, "Without a mouse-up callback the mask has not yet been sampled")
+                    h.probe(after: 0.1)
+                    XCTAssertTrue(c.isRoaming, "A probe clears a missed mouse-up")
+                }
+                try assertFreshLeftFollow(c, h, from: home)
+                XCTAssertFalse(c.isRoaming, "Following takes over once fresh motion starts a chase")
+                XCTAssertNil(c.content.acknowledgment)
+                XCTAssertEqual(h.defaults.writes.count, writes)
+            }
+        }
+    }
+
+    @MainActor
+    func testOtherButtonDeliveredUnderStaleCaptureOnTransparentPixelIsNotPetOwned() async throws {
+        let pets = try await pets(library(sparse: true))
+        let h = centeredPointerHarness()
+        let c = h.coordinator(pets)
+        defer { c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        c.setFollowsCursor(true)
+        let home = try XCTUnwrap(c.surfaceFrame)
+        let surface = try XCTUnwrap(h.surfaces.first)
+        let interaction = try XCTUnwrap(c.content.interaction)
+        let writes = h.defaults.writes.count
+        XCTAssertEqual(surface.captureChanges, [true])
+        h.pointer = CGPoint(x: home.minX + 1, y: home.minY + 1)
+        h.setNonPrimaryButton(2, down: true)
+        interaction.floatingPetButtonPressed(2, at: h.pointer) // No intervening probe: capture is stale.
+        XCTAssertEqual(surface.captureChanges, [true, false])
+        XCTAssertFalse(c.isDragging)
+        h.pointer = CGPoint(x: home.minX - 220, y: home.midY)
+        try assertFreshLeftFollow(c, h, from: home)
+        XCTAssertEqual(surface.captureChanges, [true, false], "The still-held button neither owns nor recaptures the pet")
+        XCTAssertEqual(h.defaults.writes.count, writes)
+    }
+
+    @MainActor
+    func testPetButtonOwnershipIsForgottenOnHideAndLateInputCannotActAfterShutdown() async throws {
+        let pets = try await pets(library(sparse: true))
+        let h = centeredPointerHarness()
+        let c = h.coordinator(pets)
+        defer { c.shutdown(); pets.shutdown() }
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        c.setFollowsCursor(true)
+        c.setRoams(true)
+        let home = try XCTUnwrap(c.surfaceFrame)
+        let interaction = try XCTUnwrap(c.content.interaction)
+        XCTAssertTrue(c.capturesPointer)
+        h.setNonPrimaryButton(1, down: true)
+        interaction.floatingPetButtonPressed(1, at: h.pointer)
+        h.pointer.x = home.minX - 200
+        h.probe(after: 0.1)
+        XCTAssertFalse(c.isRoaming)
+
+        c.setEnabled(false)
+        assertHidden(c, h)
+        let hiddenReads = h.pointerReads
+        h.deliverOldMotionTicks()
+        XCTAssertEqual(h.pointerReads, hiddenReads)
+        c.setEnabled(true)
+        try await waitUntil { c.isShowing }
+        XCTAssertTrue(c.isRoaming, "Reopening forgets the old pet-owned press even if still physically down")
+        try assertFreshLeftFollow(c, h, from: home)
+
+        let reopened = try XCTUnwrap(c.surfaceFrame)
+        h.pointer = CGPoint(x: reopened.midX, y: reopened.midY)
+        h.probe(after: 0.1)
+        XCTAssertFalse(c.capturesPointer, "The pre-hide button is now external")
+        h.setNonPrimaryButton(1, down: false)
+        h.probe(after: 0.1)
+        XCTAssertTrue(c.capturesPointer)
+        h.setNonPrimaryButton(2, down: true)
+        interaction.floatingPetButtonPressed(2, at: h.pointer)
+        h.pointer.x -= 220
+        h.probe(after: 0.1)
+        XCTAssertFalse(c.isRoaming)
+
+        c.shutdown()
+        assertHidden(c, h)
+        let reads = h.pointerReads
+        let writes = h.defaults.writes.count
+        interaction.floatingPetButtonReleased(2)
+        interaction.floatingPetButtonPressed(2, at: CGPoint(x: reopened.midX, y: reopened.midY))
+        h.deliverOldMotionTicks()
+        c.setEnabled(true)
+        assertHidden(c, h)
+        XCTAssertEqual(h.pointerReads, reads)
+        XCTAssertEqual(h.defaults.writes.count, writes)
+    }
+
+    @MainActor
+    func testCancelledPetPrimaryDragKeepsMotionPausedUntilTheHeldPressEnds() async throws {
+        enum Change: CaseIterable { case display, size, resetPosition }
+        let pets = try await pets(library(sparse: true))
+        defer { pets.shutdown() }
+        for change in Change.allCases {
+            let h = centeredPointerHarness()
+            let c = h.coordinator(pets)
+            defer { c.shutdown() }
+            c.setEnabled(true)
+            try await waitUntil { c.isShowing }
+            c.setFollowsCursor(true)
+            c.setRoams(true)
+            let interaction = try XCTUnwrap(c.content.interaction)
+            XCTAssertTrue(c.capturesPointer)
+            h.buttonDown = true
+            XCTAssertTrue(interaction.floatingPetDragBegan(at: h.pointer, clickCount: 1))
+            h.pointer.x -= 40
+            interaction.floatingPetDragMoved(to: h.pointer)
+            XCTAssertTrue(c.content.isCarried)
+
+            switch change {
+            case .display:
+                h.displays = [FloatingPetC1Harness.display(1, x: -100)]
+                h.screenChanged()
+                try await waitUntil { !c.isDragging }
+            case .size: c.setSize(.small)
+            case .resetPosition: c.resetPosition()
+            }
+            XCTAssertFalse(c.isDragging, "\(change) cancelled the drag, not the physical press")
+            let cancelled = try XCTUnwrap(c.surfaceFrame)
+            let writes = h.defaults.writes.count
+            h.pointer = CGPoint(x: cancelled.minX - 180, y: cancelled.midY)
+            for _ in 0..<3 {
+                h.pointer.x -= 20
+                h.probe(after: 0.1)
+                XCTAssertFalse(c.capturesPointer)
+                XCTAssertFalse(c.isRoaming, "\(change): the original press is still down")
+                XCTAssertEqual(c.surfaceFrame, cancelled, "\(change): fresh motion still must not start a chase")
+            }
+            h.buttonDown = false
+            if change == .size {
+                interaction.floatingPetDragEnded(at: h.pointer)
+                XCTAssertTrue(c.isRoaming, "The mouse-up handler also releases an already-cancelled press")
+            } else {
+                h.probe(after: 0.1)
+                XCTAssertTrue(c.isRoaming, "A missed release ends the original press at the next probe")
+            }
+            try assertFreshLeftFollow(c, h, from: cancelled)
+            XCTAssertEqual(h.defaults.writes.count, writes, "\(change): release cannot save the cancelled drag")
+        }
+    }
+
+    @MainActor
+    private func centeredPointerHarness() -> FloatingPetC1Harness {
+        let h = FloatingPetC1Harness()
+        h.statusOverride = .idle
+        h.defaults.values[FloatingPetPreference.placementKey] = ["displayID": 1, "anchorX": 0.5, "anchorY": 0.5]
+        h.pointer = CGPoint(x: 500, y: 400) // First probe lands on the sparse sprite's opaque center without an entry.
+        return h
+    }
+
+    @MainActor
+    private func assertFreshLeftFollow(
+        _ c: FloatingPetCoordinator, _ h: FloatingPetC1Harness, from frame: CGRect,
+        file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        h.probe(after: 0.1)
+        h.probe(after: 0.1)
+        XCTAssertEqual(c.surfaceFrame, frame, "A still pointer does not resume a stale chase", file: file, line: line)
+        h.pointer.x -= 20
+        h.probe(after: 0.1)
+        XCTAssertEqual(c.surfaceFrame, frame, "Fresh target acquisition does not snap", file: file, line: line)
+        h.probe(after: 0.1)
+        let followed = try XCTUnwrap(c.surfaceFrame, file: file, line: line)
+        XCTAssertEqual(frame.minX - followed.minX, 6, accuracy: 0.001, file: file, line: line)
+        XCTAssertEqual(followed.minY, frame.minY, file: file, line: line)
     }
 
     @MainActor
@@ -6929,7 +7609,7 @@ extension FloatingPetC1Tests {
 
     @MainActor
     func testMouseFollowPausesAndRequiresNewMovementAfterGuardsClear() async throws {
-        enum Gate: CaseIterable { case buttonDown, secondaryButtonDown, reduceMotion, occlusion, hoverCue, drag, health }
+        enum Gate: CaseIterable { case press, reduceMotion, occlusion, hoverCue, drag, health }
         let pets = try await pets(library(sparse: true))
         defer { pets.shutdown() }
         for gate in Gate.allCases {
@@ -6948,10 +7628,12 @@ extension FloatingPetC1Tests {
             let moving = try XCTUnwrap(c.surfaceFrame)
             XCTAssertNotEqual(moving, start, "\(gate): chase must have started")
             switch gate {
-            case .buttonDown: h.buttonDown = true
-            case .secondaryButtonDown:
-                XCTAssertFalse(h.buttonDown, "A non-primary button alone must pause following")
-                h.secondaryButtonDown = true
+            case .press:
+                h.pointer = CGPoint(x: moving.midX, y: moving.midY)
+                h.buttonDown = true
+                XCTAssertTrue(c.floatingPetDragBegan(at: h.pointer))
+                XCTAssertTrue(c.capturesPointer)
+                XCTAssertFalse(c.content.isCarried)
             case .reduceMotion: h.reducesMotion = true; h.reduceMotionChanges.send(())
             case .occlusion: c.content.isOccluded = true
             case .hoverCue:
@@ -6969,15 +7651,20 @@ extension FloatingPetC1Tests {
             }
             try await drain()
             let paused = try XCTUnwrap(c.surfaceFrame)
-            // New pointer positions were sampled while blocked, but not queued.
-            h.pointer = CGPoint(x: paused.midX - 300, y: paused.midY + 150)
+            // Stay on the sprite for an unmoved press; other gates must not queue motion.
+            if gate != .press { h.pointer = CGPoint(x: paused.midX - 300, y: paused.midY + 150) }
             h.probe(after: 0.5)
-            h.pointer.x -= 30
+            if gate != .press { h.pointer.x -= 30 }
             h.probe(after: 0.5)
             XCTAssertEqual(c.surfaceFrame, paused, "\(gate)")
             switch gate {
-            case .buttonDown: h.buttonDown = false
-            case .secondaryButtonDown: h.secondaryButtonDown = false
+            case .press:
+                XCTAssertTrue(c.capturesPointer, "A valid pet press keeps capture until release")
+                h.buttonDown = false
+                c.floatingPetDragEnded(at: h.pointer)
+                XCTAssertFalse(c.isDragging)
+                XCTAssertNil(c.savedPlacement, "An unmoved press does not save placement")
+                h.pointer = CGPoint(x: paused.midX - 330, y: paused.midY + 150)
             case .reduceMotion: h.reducesMotion = false; h.reduceMotionChanges.send(())
             case .occlusion: c.content.isOccluded = false
             case .hoverCue:
@@ -7004,7 +7691,7 @@ extension FloatingPetC1Tests {
             let resumed = try XCTUnwrap(c.surfaceFrame)
             let distance = hypot(resumed.minX - paused.minX, resumed.minY - paused.minY)
             XCTAssertGreaterThan(distance, 0, "\(gate): fresh mouse movement restarts following")
-            XCTAssertLessThanOrEqual(distance, 12.001, "\(gate): no catch-up")
+            XCTAssertLessThanOrEqual(distance, 6.001, "\(gate): no catch-up beyond the 0.1 s step cap")
         }
     }
 
@@ -7029,7 +7716,7 @@ extension FloatingPetC1Tests {
             XCTAssertNotEqual(beforeGap, home)
             h.probe(after: gap)
             let afterGap = try XCTUnwrap(c.surfaceFrame)
-            XCTAssertLessThanOrEqual(hypot(afterGap.minX - beforeGap.minX, afterGap.minY - beforeGap.minY), 12.001,
+            XCTAssertLessThanOrEqual(hypot(afterGap.minX - beforeGap.minX, afterGap.minY - beforeGap.minY), 6.001,
                                      "A delayed tick must never apply elapsed backlog")
             if gap < 0 { XCTAssertEqual(afterGap, beforeGap, "Negative delta must not move the pet") }
             h.probe(after: 0.125)
@@ -7136,7 +7823,7 @@ extension FloatingPetC1Tests {
         let recovered = try XCTUnwrap(c.surfaceFrame)
         let step = hypot(recovered.minX - relocated.minX, recovered.minY - relocated.minY)
         XCTAssertGreaterThan(step, 0)
-        XCTAssertLessThanOrEqual(step, 12.001)
+        XCTAssertLessThanOrEqual(step, 6.001)
         XCTAssertTrue(h.displays[0].visibleFrame.contains(recovered))
         XCTAssertNil(c.savedPlacement)
         XCTAssertFalse(h.defaults.writes.contains { $0.key == FloatingPetPreference.placementKey })
@@ -9687,7 +10374,7 @@ private final class FloatingPetC1Harness {
     var mainID: CGDirectDisplayID? = 1
     var pointer = CGPoint(x: 100, y: 100)
     var buttonDown = false
-    var secondaryButtonDown = false
+    private var nonPrimaryButtonMask = 0
     var doubleClickInterval: TimeInterval = 0.5
     var reducesMotion = false
     var backfillInProgress = false
@@ -9717,6 +10404,8 @@ private final class FloatingPetC1Harness {
     )
     var screenReads = 0
     var pointerReads = 0
+    private(set) var primaryButtonReads = 0
+    private(set) var buttonMaskReads = 0
     var presentationDates: [Date] = []
     var surfaces: [FloatingPetC1Surface] = []
     var tickerIntervals: [TimeInterval] = []
@@ -9741,7 +10430,8 @@ private final class FloatingPetC1Harness {
     }
 
     func coordinator(
-        _ pets: PetController, activityLog: PetActivityLogStore? = nil, idleLease: PetAmbientIdleLease? = nil
+        _ pets: PetController, activityLog: PetActivityLogStore? = nil, idleLease: PetAmbientIdleLease? = nil,
+        suppliesButtonMask: Bool = true
     ) -> FloatingPetCoordinator {
         if let activityLog {
             activityLog.observeLiveEvents(frame.liveEvents)
@@ -9757,6 +10447,15 @@ private final class FloatingPetC1Harness {
             receiveSubscription: { [weak self] _ in self?.reduceMotionSubscriptions += 1 },
             receiveCancel: { [weak self] in self?.reduceMotionSubscriptions -= 1 }
         ).eraseToAnyPublisher()
+        let readButtonMask: (@MainActor () -> Int)?
+        if suppliesButtonMask {
+            readButtonMask = { [unowned self] in
+                buttonMaskReads += 1
+                return (buttonDown ? 1 : 0) | nonPrimaryButtonMask
+            }
+        } else {
+            readButtonMask = nil
+        }
         return FloatingPetCoordinator(
             pets: pets,
             activity: FloatingPetActivitySource(
@@ -9820,7 +10519,7 @@ private final class FloatingPetC1Harness {
                 },
                 reduceMotion: { [unowned self] in reducesMotion },
                 reduceMotionChanges: motionChanges,
-                primaryButtonDown: { [unowned self] in buttonDown },
+                primaryButtonDown: { [unowned self] in primaryButtonReads += 1; return buttonDown },
                 random: { [unowned self] range in
                     randomRanges.append(range)
                     if range == 0...1 { return companionCoin }
@@ -9834,7 +10533,7 @@ private final class FloatingPetC1Harness {
                 },
                 roaming: roamConfiguration,
                 doubleClickInterval: { [unowned self] in doubleClickInterval },
-                anyButtonDown: { [unowned self] in buttonDown || secondaryButtonDown }
+                pressedButtons: readButtonMask
             ),
             activityLog: activityLog, idleLease: idleLease
         )
@@ -9850,6 +10549,11 @@ private final class FloatingPetC1Harness {
         cues.forEach { $0() }
     }
     func deliverOldTicks() { oldTicks.forEach { $0() } }
+    func setNonPrimaryButton(_ button: Int, down: Bool) {
+        let bit = 1 << button
+        if down { nonPrimaryButtonMask |= bit }
+        else { nonPrimaryButtonMask &= ~bit }
+    }
     func tickMotion(after seconds: TimeInterval = 0, interval: TimeInterval) {
         time = time.addingTimeInterval(seconds)
         let ticks = activeMotionTicks.filter { motionIntervals[$0.key] == interval }.map(\.value)

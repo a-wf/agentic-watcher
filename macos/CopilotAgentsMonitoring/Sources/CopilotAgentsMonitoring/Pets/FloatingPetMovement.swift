@@ -615,8 +615,8 @@ struct FloatingPetRoamState: Equatable {
 ///   run rows; facing follows the horizontal part, as for walks).
 /// Continuous: there is no duration limit while following is allowed.
 struct FloatingPetFollowState: Equatable {
-    /// Running speed, points per second (about 1,000 pt in 8 s).
-    static let speed: CGFloat = 120
+    /// Running speed, points per second (about 1,000 pt in 17 s).
+    static let speed: CGFloat = 60
     /// Longest elapsed time one step may use, seconds.
     static let maximumStep: TimeInterval = 0.1
     /// The pet stops this far from the pointer (panel edge to pointer), points.

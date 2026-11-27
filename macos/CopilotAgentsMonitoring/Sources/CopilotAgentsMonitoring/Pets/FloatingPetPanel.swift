@@ -142,9 +142,26 @@ final class FloatingPetInteractionView: NSView {
         content?.interaction?.floatingPetDragEnded(at: NSEvent.mouseLocation)
     }
 
-    // Secondary buttons are swallowed (no context menu) while captured.
-    override func rightMouseDown(with event: NSEvent) {}
-    override func otherMouseDown(with event: NSEvent) {}
+    // Secondary/other buttons are swallowed (no context menu) while
+    // captured; the coordinator only notes a press on the sprite (it pauses
+    // following and wandering until that button is up). The release may be
+    // delivered elsewhere once the capture ends: the pointer probe then
+    // notices the button is up.
+    override func rightMouseDown(with event: NSEvent) {
+        content?.interaction?.floatingPetButtonPressed(event.buttonNumber, at: NSEvent.mouseLocation)
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        content?.interaction?.floatingPetButtonPressed(event.buttonNumber, at: NSEvent.mouseLocation)
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        content?.interaction?.floatingPetButtonReleased(event.buttonNumber)
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        content?.interaction?.floatingPetButtonReleased(event.buttonNumber)
+    }
     override func menu(for event: NSEvent) -> NSMenu? { nil }
 }
 
