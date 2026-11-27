@@ -7,15 +7,17 @@ import Foundation
 
 /// Versioned, validated companion preferences. Every key is optional and
 /// loading never persists or repairs: a missing or invalid value means the
-/// default. Only the enable choice, size, roaming and one
-/// dragged position (display ID + normalized anchor) are stored; no pet,
-/// activity or transient roaming data.
+/// default. Only the enable choice, size, roaming, the shortest walk, cursor
+/// following and one dragged position (display ID + normalized anchor) are
+/// stored; no pet, activity, pointer location or transient roaming/following
+/// data.
 enum FloatingPetPreference {
     static let enabledKey = "floatingPetEnabled.v1"
     static let sizeKey = "floatingPetSize.v1"
     static let roamsKey = "floatingPetRoams.v1"
     static let placementKey = "floatingPetPlacement.v1"
     static let minimumWalkDurationKey = "floatingPetMinimumWalkSeconds.v1"
+    static let followsCursorKey = "floatingPetFollowsCursor.v1"
 
     /// Exact key set of the stored placement dictionary.
     static let placementDisplayField = "displayID"
@@ -50,6 +52,17 @@ enum FloatingPetPreference {
 
     static func saveRoams(_ value: Bool, defaults: UserDefaults = .standard) {
         defaults.set(value, forKey: roamsKey)
+    }
+
+    /// "Follow mouse cursor" is opt-in and independent of roaming: only a
+    /// stored boolean `true` enables it; absent or any other value (numbers
+    /// such as 1, strings, data) is off. Loading never persists.
+    static func loadFollowsCursor(defaults: UserDefaults = .standard) -> Bool {
+        loadBool(followsCursorKey, defaults: defaults) ?? false
+    }
+
+    static func saveFollowsCursor(_ value: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(value, forKey: followsCursorKey)
     }
 
     /// A finite, non-boolean number of seconds in

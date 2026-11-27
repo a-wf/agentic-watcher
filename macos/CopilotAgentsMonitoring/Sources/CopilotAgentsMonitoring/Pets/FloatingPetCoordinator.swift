@@ -128,6 +128,13 @@ struct FloatingPetMotionEnvironment {
     /// Purely visual pickup/sway/landing timing (`FloatingPetDragMotion`);
     /// its dates come from the coordinator's injected `now`.
     var dragMotion: FloatingPetDragMotionConfiguration = .standard
+    /// The system double-click interval, seconds (read when a click is
+    /// registered; validated by `FloatingPetDoubleClick.validInterval`).
+    var doubleClickInterval: @MainActor () -> TimeInterval = { NSEvent.doubleClickInterval }
+    /// Any mouse button is down (read only, never consumed), for following
+    /// only: it pauses while any button is held. Nil: the primary button
+    /// state is used. Drag, capture and clicks keep using `primaryButtonDown`.
+    var anyButtonDown: (@MainActor () -> Bool)? = nil
 
     static var system: FloatingPetMotionEnvironment {
         FloatingPetMotionEnvironment(
@@ -141,7 +148,8 @@ struct FloatingPetMotionEnvironment {
             }
             .eraseToAnyPublisher(),
             primaryButtonDown: { NSEvent.pressedMouseButtons & 1 != 0 },
-            random: { Double.random(in: $0) }
+            random: { Double.random(in: $0) },
+            anyButtonDown: { NSEvent.pressedMouseButtons != 0 }
         )
     }
 }
@@ -169,8 +177,16 @@ extension FloatingPetSurface {
 protocol FloatingPetInteraction: AnyObject {
     /// Returns whether a drag may start.
     func floatingPetDragBegan(at pointer: CGPoint) -> Bool
+    /// The same, with the press event's own click count (`NSEvent.clickCount`).
+    func floatingPetDragBegan(at pointer: CGPoint, clickCount: Int) -> Bool
     func floatingPetDragMoved(to pointer: CGPoint)
     func floatingPetDragEnded(at pointer: CGPoint)
+}
+
+extension FloatingPetInteraction {
+    func floatingPetDragBegan(at pointer: CGPoint, clickCount: Int) -> Bool {
+        floatingPetDragBegan(at: pointer)
+    }
 }
 
 typealias FloatingPetSurfaceFactory = @MainActor (_ frame: CGRect, _ content: FloatingPetContent) -> FloatingPetSurface
@@ -185,7 +201,8 @@ final class FloatingPetContent: ObservableObject {
     /// Factual activity remains private to the coordinator for roaming eligibility.
     @Published fileprivate(set) var state: PetAnimationState = .idle
     /// The cue shown first: a running Actions preview, else the Oops for
-    /// rapid clicks, else a live event cue (or a local-model pose when no
+    /// rapid clicks, else the user's pointer cue (a double-click jump or a
+    /// hover wave), else a live event cue (or a local-model pose when no
     /// event cue shows), else the optional ambient Idle cue or gesture
     /// (`PetVisualRhythm.displayedCue`).
     @Published fileprivate(set) var acknowledgment: PetVisualAcknowledgment?
@@ -308,8 +325,9 @@ final class FloatingPetContent: ObservableObject {
 ///   display's visible area: without room for the drawn speed over the
 ///   whole duration it turns or walks at a lower multiplier — the duration
 ///   is never shortened — never leaving it) on its own movement tick, only while Copilot
-///   is idle and the pet is shown, unoccluded, not hovered or dragged, no
-///   event cue, Oops or local-model pose plays, no import is busy and Reduce
+///   is idle and the pet is shown, unoccluded, not hovered or dragged, not
+///   running after the pointer, no event cue, Oops, pointer cue or
+///   local-model pose plays, no import is busy and Reduce
 ///   Motion is off. Never persisted; `runningLeft`/`runningRight` are shown
 ///   only while it actually moves (facing follows the horizontal part; a
 ///   vertical walk keeps the last facing — there are no up/down rows).
@@ -334,6 +352,117 @@ final class FloatingPetContent: ObservableObject {
 ///   outranks event cues (which are consumed meanwhile, never replayed) and
 ///   is cut by hiding, occlusion, Reduce Motion, a busy import, a drag, a
 ///   health row or a new sheet.
+/// - Pointer cues (`pointerCue`, purely visual, in place, never saved):
+///   - Visible entries and exits (`probePointer`, independent of the
+///     capture latch), judged from the pointer's own movement between two
+///     probes against the sprite as drawn now (row shown, current frame). A
+///     still pointer never enters or leaves: a row change, the capture being
+///     released by it, or the pet moving under/away from it is neither.
+///     When the pet's own frame moved between two probes (walk, run after
+///     the pointer, drop, Actions shift, size or display change), an exit
+///     spot is forgotten; a pointer that itself moved and ended off the
+///     sprite, having been on it where the pet was then (or now out of the
+///     panel or in empty space), leaves (conservatively: who caused the
+///     separation cannot be told); a still pointer the pet moved away from
+///     is no longer with it, and nothing is cleared. Row changes keep the
+///     frame.
+///     Exit (ends both click sequences and a held-back jump), only for a
+///     pointer with the pet (seen on the visible sprite, by any cause, or
+///     pressed on it since its last exit): a move onto a
+///     pixel the row shown does not draw that (a) crossed the outline as
+///     drawn now, (b) left the panel, or (c) ended on a pixel neither the
+///     row shown nor the rest row draws, more than 3 pt from where the
+///     pointer was last on the visible sprite. A pointer the animation left
+///     on a now-empty pixel does not leave by jitter within 3 pt of it, by
+///     moves within the rest row's pixels while a cue hides them, or by
+///     moving straight onto the sprite. Entry (hover notification only; never ends a click sequence):
+///     a move from a pixel empty as drawn now onto an opaque one, with no
+///     button held and the panel not already holding the pointer, or, after
+///     an exit, the pointer's first own move on the visible sprite while it
+///     stayed around the exit spot (within 3 pt, on rest-row pixels, or
+///     covered again by the sprite without moving). Moves within the sprite
+///     are no entry otherwise (also after the pet moved under a still
+///     pointer). A
+///     primary press seen off the sprite (it went to another app) also ends
+///     the click sequences.
+///   - Hover wave: one Waving cue (2 cycles, 1.4 s, greeting strokes) on
+///     each entry, unless a click burst is under way (a click within the
+///     Oops window, a pending first click or a held-back jump that is not
+///     already more than 0.5 s overdue — a stale one is dropped first: the pointer
+///     is still clicking, and a wave could make the next click's pixel
+///     transparent), and never over a wave or jump playing or held back. A
+///     blocked entry's wave is dropped, never
+///     replayed. It starts even where the Waving row is transparent under
+///     the pointer: the row change then releases the capture at once, so no
+///     transparent pixel takes a click.
+///   - Double-click jump: two real clicks (as for the Oops, released on an
+///     opaque pixel of the row shown) whose second press starts within the
+///     system double-click interval (`motion.doubleClickInterval`) of the
+///     first release and, per the press event's own `clickCount` (AppKit's
+///     time and distance rules; synthetic presses without one: at most 4 pt
+///     apart), is a repeat click, play one Jumping cycle (0.84 s, stars) in
+///     place. A third click starts a new pair. The fourth rapid click's Oops
+///     takes precedence (it cuts a jump still playing or drops one held
+///     back). Drags, holds, a missed mouse-up, a release on a transparent
+///     pixel, a press off the sprite, a genuine exit and hiding forget a
+///     pending click (all but a missed mouse-up also reset the Oops count).
+///   The pointer mask is always exactly the row shown: a pixel transparent
+///   in the playing cue's row passes clicks through. A jump whose clicked
+///   pixel the Jumping row does not draw (a mask edge: jumping would make
+///   further clicks of the burst reach the app behind) is held back while
+///   the 4-click Oops could still be reached — until the Oops window (2 s)
+///   after the last click, or the double-click interval when longer or
+///   during the Oops cooldown — then starts (dropped if more than 0.5 s
+///   late); the Oops, a genuine exit, a hold, a drag, a press off the
+///   sprite, a missed mouse-up, hiding or any blocker drops it. Marks are
+///   never part of the mask. A jump replaces a wave; a wave never replaces a
+///   jump (playing or held back).
+///   They rank below an Actions preview (which cuts them)
+///   and the Oops, above event cues (consumed meanwhile, never replayed),
+///   model poses, ambient life, wandering and following; hover itself never
+///   suppresses them. Hiding, occlusion, Reduce Motion, a busy import, a
+///   health row, an actual pickup (at once; nothing resumes after the drop)
+///   or a new sheet cut them. Their end uses the existing one-shot cue
+///   check, scheduled for the end `Date` (`startedAt + duration`); a cue
+///   plays while `startedAt <= now < end` compared as `Date`s, so that check
+///   always retires it (an ended cue is also retired by the next probe or
+///   movement tick; a clock before its start retires it too), and it never
+///   keeps blocking following or wandering. Whenever the shown row changes
+///   (start, end, cut, rest/run row), a capture whose last known pointer is
+///   no longer on an opaque pixel of the new row is released at once
+///   (`releaseCaptureOffShownRow`; release only, no refresh, click
+///   sequences kept). Logged under
+///   "Mouse" (started, cut short); a refused one is not logged.
+/// - Following ("Follow mouse cursor", `followsCursor`, off by default,
+///   independent of wandering; `FloatingPetFollowState`): while on and
+///   allowed, fresh pointer movement more than 56 pt from the panel makes
+///   the pet run (directional rows, 120 pt/s, steps capped at 0.1 s) towards
+///   the pointer until it is 24 pt away or the visible area's edge stops it,
+///   continuously for as long as it stays on. It uses only the location the
+///   existing pointer probe reads, on that probe's tick (kept at the near
+///   rate while running; no new timer, monitor or tap), only while the
+///   pointer is on the pet's current display, and never leaves that
+///   display's visible area. It never runs while the pet is hidden or
+///   occluded, hovered, pressed or dragged, any mouse button is held
+///   (`motion.anyButtonDown`; capture and dragging keep using only the
+///   primary button), Reduce Motion
+///   is on, an import is busy, a health row shows, an Actions preview, Oops,
+///   pointer cue, event cue or model pose plays, or the geometry is
+///   unusable; each pause forgets the baseline, so only fresh movement
+///   resumes it, and so does a gap of more than 1 s between samples or a
+///   clock moving backwards (sleep, a stalled main thread): that sample is
+///   only a new baseline. Probe ticks carry a generation, so a cancelled
+///   tick (an old panel's or before a rate change) never reads or acts. Its position is the transient Actions shift (never saved;
+///   only a drag saves): turning it off keeps the pet where it is; a new
+///   home (size, display or saved position), Reset Position or hiding drops
+///   it like an Actions shift, and so does turning wandering off while
+///   following is off (with following on, wandering off keeps the pet where
+///   it stands). A display-change notification or a new home also drops the
+///   baseline and any run. One movement owner: a run first folds any
+///   wandering offset into that shift and abandons the walk (logged with
+///   reason following), wandering stays paused while it runs and restarts
+///   from a fresh rest where the pet stands when it ends; ambient life is
+///   cleared by an actual step. Runs are not logged.
 /// - Local-model poses (`PetModelAnimationSink`): a validated, fresh
 ///   choice from `PetExpressionController` plays its row for 3 s with its
 ///   drawing — after an event cue that is showing (held exactly until its
@@ -391,10 +520,11 @@ final class FloatingPetContent: ObservableObject {
 ///   start/pause/resume/finish/abandon (phase changes this coordinator
 ///   makes; no position or destination) and Actions start/finish/early end
 ///   or refusal, spontaneous gestures, the Oops for clicks (origin
-///   "Clicks", never an error) and local-model poses (held/started/not
-///   shown), each at the transition with the reason the existing rules
-///   took it for (`unknown` when not proven). Recording never changes a
-///   decision and adds no timer, tick or check.
+///   "Clicks", never an error), the hover wave and double-click jump
+///   (origin "Mouse") and local-model poses (held/started/not shown), each at the
+///   transition with the reason the existing rules took it for (`unknown`
+///   when not proven). No pointer location is ever logged. Recording never
+///   changes a decision and adds no timer, tick or check.
 @MainActor
 final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, PetModelAnimationSink {
     /// Pointer travel before a press on the sprite becomes a drag.
@@ -406,6 +536,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     /// The user's shortest walk, seconds (`FloatingPetWalkDuration.range`;
     /// default 3): shorter planned walks are stretched to it.
     @Published private(set) var minimumWalkDuration: TimeInterval
+    /// "Follow mouse cursor" (off by default, independent of `roams`).
+    @Published private(set) var followsCursor: Bool
     /// The dragged position; nil uses the default corner.
     @Published private(set) var savedPlacement: FloatingPetSavedPlacement?
     let content = FloatingPetContent()
@@ -486,6 +618,46 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     /// The Oops played for rapid clicks (nil when none).
     private(set) var interactionCue: PetVisualAcknowledgment?
     private var clickCounter = FloatingPetClickCounter()
+    /// The user's pointer cue: a hover wave or a double-click jump (nil when none).
+    private(set) var pointerCue: PetVisualAcknowledgment?
+    private var doubleClick = FloatingPetDoubleClick()
+    /// The pointer is with the pet: seen on the visible sprite (by any cause,
+    /// also the pet moving under it) or pressed on it since its last genuine
+    /// departure. Only such a pointer can depart.
+    private var pointerWithPet = false
+    /// Where the pointer genuinely departed, while it stays around there:
+    /// its first own move on the visible sprite is an entry even if the
+    /// sprite came back under it meanwhile.
+    private var reentryOrigin: CGPoint?
+    /// The panel frame the previous probe judged entries and exits against
+    /// (a different frame now means the pet itself moved meanwhile).
+    private var lastEvaluatedFrame: CGRect?
+    /// Where the pointer was last seen on an opaque pixel of the row shown
+    /// (a probe or a press/release on the sprite): the origin for telling a
+    /// move into empty space from jitter around a spot the animation emptied.
+    private var lastOnSpritePointer: CGPoint?
+    /// The previous probe's pointer (visible entries and exits are judged
+    /// from it against the sprite as drawn now; see `probePointer`).
+    private var lastProbePointer: CGPoint?
+    /// The latest pointer location known from a probe or a panel mouse event
+    /// (re-checks the capture when the shown row changes; never read anew).
+    private var lastKnownPointer: CGPoint?
+    /// A jump held back at a mask edge (see `requestPointerCue`).
+    private struct PendingPointerCue: Equatable {
+        let row: PetAnimationState
+        /// When it was asked for (the hover arrival or the double click).
+        let since: Date
+        /// A jump starts at this time unless the clicking continues.
+        var startsAt: Date
+    }
+    private var pendingPointerCue: PendingPointerCue?
+    /// Identifies the live pointer probe tick: a cancelled tick's late
+    /// callback (an old panel's, or before a rate change) never acts.
+    private var probeGeneration: UInt64 = 0
+    /// Cursor following (runs only on the pointer probe's tick).
+    private(set) var follow = FloatingPetFollowState()
+    /// The current display's full frame (the pointer must be on it to follow).
+    private var homeDisplayFrame: CGRect?
     /// A local-model pose, held behind an event cue or playing.
     private struct ModelCue {
         let animation: PetModelAnimation
@@ -515,6 +687,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         var display: FloatingPetDisplay
         var frame: CGRect
         var moved: Bool
+        /// The press event's own click count (nil: synthetic, unknown).
+        let clickCount: Int?
     }
     private var drag: DragSession? {
         didSet {
@@ -565,6 +739,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         // Every shown pet uses alpha-gated direct dragging, including upgrades.
         roams = FloatingPetPreference.loadRoams(defaults: defaults)
         minimumWalkDuration = FloatingPetPreference.loadMinimumWalkDuration(defaults: defaults)
+        followsCursor = FloatingPetPreference.loadFollowsCursor(defaults: defaults)
         savedPlacement = FloatingPetPreference.loadPlacement(defaults: defaults)
         content.interaction = self
         content.clock = now
@@ -605,20 +780,41 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         update()
     }
 
-    /// Persists roaming; turning it off returns the pet to its home.
+    /// Persists roaming; turning it off returns the pet to its home (with
+    /// cursor following on, it stays where it stands instead: following
+    /// owns its transient position).
     func setRoams(_ value: Bool) {
         guard !isShutDown, value != roams else { return }
         roams = value
         FloatingPetPreference.saveRoams(value, defaults: defaults)
         if !value {
-            stopRoaming(reason: nil)
-            resetRoam(reason: .settingChanged)
-            // Back home also from an Actions run shift (ends a preview).
-            endManualAction(reason: .settingChanged)
-            manualShift = 0
-            manualShiftY = 0
+            if followsCursor, surface != nil, let placed = placedHomeFrame, let visible = homeVisibleFrame {
+                // No jump: the wandering offset (and any Run shift) joins the
+                // transient shift where the pet stands.
+                stopRoaming(reason: nil)
+                endManualAction(reason: .settingChanged)
+                holdCurrentPosition(placed: placed, visible: visible, reason: .settingChanged)
+            } else {
+                stopRoaming(reason: nil)
+                resetRoam(reason: .settingChanged)
+                // Back home also from an Actions run or following shift (ends a preview).
+                endManualAction(reason: .settingChanged)
+                manualShift = 0
+                manualShiftY = 0
+                follow.reset()
+            }
         }
         update()
+    }
+
+    /// Persists cursor following ("Follow mouse cursor"). Turning it off
+    /// stops a run at once and keeps the pet where it stands (transient, never
+    /// saved); turning it on starts nothing until the pointer moves afresh.
+    func setFollowsCursor(_ value: Bool) {
+        guard !isShutDown, value != followsCursor else { return }
+        followsCursor = value
+        FloatingPetPreference.saveFollowsCursor(value, defaults: defaults)
+        pauseFollow()
     }
 
     /// Persists the shortest walk duration (clamped to
@@ -644,6 +840,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         endManualAction(reason: .placementChanged)
         manualShift = 0
         manualShiftY = 0
+        follow.reset()
         update()
     }
 
@@ -657,17 +854,32 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     // MARK: - Drag (FloatingPetInteraction)
 
     func floatingPetDragBegan(at pointer: CGPoint) -> Bool {
+        beginPress(at: pointer, clickCount: nil)
+    }
+
+    func floatingPetDragBegan(at pointer: CGPoint, clickCount: Int) -> Bool {
+        beginPress(at: pointer, clickCount: clickCount)
+    }
+
+    private func beginPress(at pointer: CGPoint, clickCount: Int?) -> Bool {
         guard !isShutDown, isEnabled, surface != nil, drag == nil,
               let frame = surfaceFrame, let visible = homeVisibleFrame,
               pointer.x.isFinite, pointer.y.isFinite else { return false }
+        lastKnownPointer = pointer
         // The capture is a probe-time latch (polled): a press delivered while
         // it is still set but landing on transparent pixels of the row shown
         // *now* is not a press on the sprite — no drag, no click. The capture
-        // is dropped at once so the next press passes through again.
+        // is dropped at once so the next press passes through again, and the
+        // click sequences end (a press that did not reach the pet).
         guard hitsSprite(pointer, in: frame) else {
             setCapturesPointer(false)
+            endClickSequences()
             return false
         }
+        // A press on the sprite: the pointer is on the pet (no entry pending).
+        pointerWithPet = true
+        reentryOrigin = nil
+        lastOnSpritePointer = pointer
         let displays = screens.displays()
         let current = displays.first { $0.id == retainedDisplayID && FloatingPetPlacement.fits(frame.size, in: $0.visibleFrame) }
             ?? FloatingPetDisplay(id: retainedDisplayID, frame: visible, visibleFrame: visible)
@@ -677,7 +889,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         cancelDragMotion()
         drag = DragSession(
             pressedAt: now(), startPointer: pointer, startFrame: frame, displays: displays,
-            display: current, frame: frame, moved: false
+            display: current, frame: frame, moved: false, clickCount: clickCount
         )
         setCapturesPointer(true)
         updateRoaming()
@@ -686,13 +898,21 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
 
     func floatingPetDragMoved(to pointer: CGPoint) {
         guard !isShutDown, surface != nil, var session = drag else { return }
+        if pointer.x.isFinite, pointer.y.isFinite { lastKnownPointer = pointer }
         let date = now()
         if !session.moved {
             let dx = pointer.x - session.startPointer.x, dy = pointer.y - session.startPointer.y
             guard dx.isFinite, dy.isFinite, (dx * dx + dy * dy).squareRoot() >= Self.dragThreshold else { return }
             session.moved = true
-            // A drag is never a click: the click sequence starts over.
-            clickCounter.resetSequence()
+            // A drag is never a click: the click sequences (and a jump held
+            // back for them) start over.
+            endClickSequences()
+            // An actual pickup ends the user's wave or jump for good: nothing
+            // resumes after the drop.
+            if pointerCue != nil {
+                stopPointerCue(reason: .pointer)
+                publishCue()
+            }
             // An actual pickup (past the threshold): purely visual squash.
             startDragMotion(session, at: date)
         }
@@ -748,6 +968,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         drag = nil
         cancelDragMotion()
         endManualAction(reason: .placementChanged)
+        // Following re-samples on the new geometry (no stale run or baseline).
+        follow.reset()
         update()
     }
 
@@ -759,10 +981,11 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         }
         let available = pets.floatingSheet
         guard FloatingPetPolicy.isVisible(enabled: isEnabled, hasSheet: available != nil),
-              let sheet = available, let target = placement() else {
+              let sheet = available, let placed = placement() else {
             hide()
             return
         }
+        let target = placed.target
         let sheetChanged = content.sheet?.image !== sheet.image
         if sheetChanged {
             // Bounds/mask belong to the old sheet: stop at once (no resume).
@@ -777,9 +1000,12 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             resetRoam(reason: .placementChanged)
             manualShift = 0
             manualShiftY = 0
+            // Following re-samples from the new home (no stale geometry).
+            follow.reset()
         }
         placedHomeFrame = target.frame
         homeVisibleFrame = target.visibleFrame
+        homeDisplayFrame = placed.displayFrame
         homeFrame = shiftedHomeFrame()
         refreshActivity(allowAcknowledgment: !sheetChanged)
         let frame = drag?.frame ?? displayedFrame() ?? target.frame
@@ -794,13 +1020,18 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         updateRoaming()
     }
 
-    private func placement() -> FloatingPetTarget? {
+    /// The target and its display's full frame (from the same display read).
+    private func placement() -> (target: FloatingPetTarget, displayFrame: CGRect)? {
         let displays = screens.displays()
         let petSize = size.points
+        func displayFrame(of target: FloatingPetTarget) -> CGRect {
+            displays.first { $0.id == target.displayID && $0.visibleFrame == target.visibleFrame }?.frame
+                ?? target.visibleFrame
+        }
         if let saved = FloatingPetPlacement.savedTarget(displays: displays, saved: savedPlacement, size: petSize) {
             retainedDisplayID = saved.displayID
             choosesByPointer = false
-            return saved
+            return (saved, displayFrame(of: saved))
         }
         let pointer = choosesByPointer ? screens.pointer() : nil
         guard let target = FloatingPetPlacement.target(
@@ -809,7 +1040,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         ) else { return nil }
         retainedDisplayID = target.displayID
         choosesByPointer = false
-        return target
+        return (target, displayFrame(of: target))
     }
 
     /// Home shifted by the transient 2D roaming offset, kept inside the area.
@@ -832,12 +1063,13 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         statusState = activity.presentation(date).state
         checkManualAction(now: date, allowed: allowAcknowledgment)
         checkInteractionCue(now: date, allowed: allowAcknowledgment)
+        checkPointerCue(now: date, allowed: allowAcknowledgment)
         checkModelCue(now: date, allowed: allowAcknowledgment)
-        // A running Actions preview or Oops outranks automatic cues: events
-        // are consumed, never replayed.
+        // A running Actions preview, Oops or pointer cue outranks automatic
+        // cues: events are consumed, never replayed.
         let canAnimate = allowAcknowledgment && surface != nil && !content.isOccluded
             && drag == nil && !capturesPointer && !pets.isBusy && !motion.reduceMotion()
-            && manualAction == nil && interactionCue == nil
+            && manualAction == nil && interactionCue == nil && pointerCue == nil
         rhythm.observe(
             activity.rhythmSnapshot(), factualState: statusState,
             completionReactions: activity.completionReactions(),
@@ -847,6 +1079,9 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         )
         // A fresh event cue outranks a local-model pose.
         yieldModelCueToEvent(now: date)
+        // Anything that now forbids following pauses it (the probe re-samples
+        // a baseline before it may run again; callers update roaming).
+        if follow.isActive, !mayFollow(at: date, buttonDown: false) { follow.reset() }
         // Ambient runs on these same refreshes; never during an actual
         // roaming step or a local-model pose. Companion life starts its Idle
         // lives only from roaming opportunities.
@@ -855,7 +1090,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         let gesture = surface != nil && !companionLife ? dueGesture(at: date, allowsJump: true) : nil
         let gestured = rhythm.observeAmbient(
             interval: activity.ambientInterval(), factualState: statusState,
-            canAnimate: canAnimate && roam.locomotion == nil && modelCue == nil, now: date,
+            canAnimate: canAnimate && roam.locomotion == nil && follow.locomotion == nil && modelCue == nil, now: date,
             startsOnInterval: !companionLife, gesture: gesture, idleAllowed: idleAllowed(at: date),
             random: { self.motion.random($0) }
         )
@@ -892,9 +1127,10 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         check?.cancel()
     }
 
-    /// Priority: Actions preview > Oops (clicks) > event cue > local-model
-    /// pose > ambient life/gesture (health rows are applied by the renderer
-    /// and every check before this).
+    /// Priority: Actions preview > Oops (clicks) > pointer cue (double-click
+    /// jump, hover wave) > event cue > local-model pose > ambient
+    /// life/gesture (health rows are applied by the renderer and every check
+    /// before this).
     private func publishCue() {
         let date = now()
         var cue: PetVisualAcknowledgment?
@@ -909,6 +1145,10 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         } else if let oops = interactionCue {
             cue = oops
             mark = .oops
+        } else if let pointer = pointerCue {
+            // Greeting strokes for a wave, stars for a jump (never attention).
+            cue = pointer
+            mark = PetCueMark.forGesture(pointer.row)
         } else if let model = modelCue {
             if let event = rhythm.acknowledgment, event.state(at: date) != nil {
                 // Held: switches exactly at the event end, without a check.
@@ -940,14 +1180,17 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             resuming = rhythm.resumingCue
             resumingMark = rhythm.resumingCue.flatMap { PetCueMark.forGesture($0.row) }
         }
+        var rowChanged = false
         if content.acknowledgment != cue {
             content.acknowledgment = cue
+            rowChanged = true
             // A cue row shown during a landing stays inside the panel too.
             if let cue { includeDragBounds(for: cue.row) }
         }
         if content.cueMark != mark { content.cueMark = mark }
         if content.resumingCue != resuming {
             content.resumingCue = resuming
+            rowChanged = true
             if let resuming { includeDragBounds(for: resuming.row) }
         }
         if content.resumingMark != resumingMark { content.resumingMark = resumingMark }
@@ -956,6 +1199,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         // Every rhythm decision is followed by this publication: report the
         // Idle life (started, paused/shifted or cleared) to the shared lease.
         idleLease?.update(.desktop, rhythm: rhythm, at: date)
+        if rowChanged { releaseCaptureOffShownRow() }
     }
 
     /// No header Idle life is running or paused (see `PetAmbientIdleLease`).
@@ -969,11 +1213,31 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     }
 
     private func applyDisplayedState() {
-        let state = roam.locomotion?.animationState ?? PetVisualRhythm.restState(for: statusState)
+        let state = follow.locomotion?.animationState ?? roam.locomotion?.animationState
+            ?? PetVisualRhythm.restState(for: statusState)
         guard content.state != state else { return }
         content.state = state
         // Keep the new row's visible pixels inside the panel too.
         includeDragBounds(for: state)
+        releaseCaptureOffShownRow()
+    }
+
+    /// On a change of the shown row (a cue starting, ending or being cut, or
+    /// a new rest/run row), the capture follows the new row's pixels at once,
+    /// not only on the next probe: when the last known pointer location is
+    /// no longer on an opaque pixel of the row shown now, the panel stops
+    /// taking the pointer. It only ever releases (taking the pointer stays
+    /// the probe's job, so no arrival, wave or re-arm can come from here),
+    /// never during a press/drag (latched until release), and does not
+    /// refresh (no re-entrancy). The pointer has not left the sprite, so the
+    /// click sequences (a pending Oops count or double click) are kept; the
+    /// next probe reconciles everything else as usual.
+    private func releaseCaptureOffShownRow() {
+        guard capturesPointer, drag == nil, surface != nil, let frame = surfaceFrame,
+              let pointer = lastKnownPointer, !hitsSprite(pointer, in: frame) else { return }
+        objectWillChange.send()
+        capturesPointer = false
+        surface?.setCapturesPointer(false)
     }
 
     private func startShownObservers() {
@@ -1005,6 +1269,16 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         manualShiftY = 0
         stopInteractionCue(reason: .hidden)
         clickCounter.resetSequence()
+        stopPointerCue(reason: .hidden)
+        pendingPointerCue = nil
+        doubleClick.reset()
+        pointerWithPet = false
+        reentryOrigin = nil
+        lastEvaluatedFrame = nil
+        lastOnSpritePointer = nil
+        lastProbePointer = nil
+        lastKnownPointer = nil
+        follow.reset()
         dropModelCue(reason: .hidden)
         gestureNotBefore = nil
         waveNotBefore = nil
@@ -1036,6 +1310,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         surfaceFrame = nil
         homeFrame = nil
         homeVisibleFrame = nil
+        homeDisplayFrame = nil
         capturesPointer = false
         current?.close()
         content.sheet = nil
@@ -1051,6 +1326,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     /// release the probe noticed later never does).
     private func finishDrag(at pointer: CGPoint, released: Bool = false) {
         guard drag != nil else { return }
+        if pointer.x.isFinite, pointer.y.isFinite { lastKnownPointer = pointer }
         floatingPetDragMoved(to: pointer)
         guard let session = drag else { return }
         // The landing plays on the spot, at the dropped frame (kept below).
@@ -1074,9 +1350,28 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             resetRoam(reason: .placementChanged)
             manualShift = 0
             manualShiftY = 0
+            follow.reset()
+        }
+        // A missed mouse-up (noticed by the probe) is never a click, and ends
+        // the double-click pair (and a jump held back for it).
+        if !released {
+            doubleClick.reset()
+            if pendingPointerCue?.row == .jumping { pendingPointerCue = nil }
         }
         update()
-        if released, !session.moved { registerClick(pressedAt: session.pressedAt) }
+        guard released, !session.moved else { return }
+        // A click is released on the sprite as shown now: a release on a
+        // transparent pixel (even below the drag threshold) is none, and it
+        // breaks both click sequences.
+        if let frame = surfaceFrame, surface != nil, hitsSprite(pointer, in: frame) {
+            lastOnSpritePointer = pointer
+            registerClick(
+                pressedAt: session.pressedAt, pressedAtLocation: session.startPointer,
+                clickCount: session.clickCount, at: pointer
+            )
+        } else {
+            endClickSequences()
+        }
     }
 
     // MARK: Drag motion (purely visual)
@@ -1152,6 +1447,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         guard roams else { return .settingChanged }
         guard !isShutDown, isEnabled, surface != nil else { return .hidden }
         guard drag == nil, !capturesPointer else { return .pointer }
+        // Following owns the pet while it runs (one movement owner).
+        guard !follow.chasing else { return .following }
         guard statusState == .idle
                 || (companionLife && PetVisualRhythm.restState(for: statusState) == .idle) else {
             return PetVisualRhythm.restState(for: statusState) == .idle ? .copilotActive : .statusRow
@@ -1159,7 +1456,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         guard !content.isOccluded else { return .hidden }
         guard !pets.isBusy else { return .busy }
         guard rhythm.acknowledgment?.state(at: now()) == nil else { return .reactionPlaying }
-        guard interactionCue == nil else { return .interactionPlaying }
+        guard interactionCue == nil, !pointerCuePlaying(at: now()) else { return .interactionPlaying }
         guard modelCue == nil else { return .reactionPlaying }
         guard let home = homeFrame, let visible = homeVisibleFrame,
               FloatingPetPlacement.fits(home.size, in: visible) else { return .placementChanged }
@@ -1237,6 +1534,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     /// instead (`deferredIdleLife`) and starts as soon as that ends.
     private func stepRoam() {
         guard roamTick != nil else { return }
+        retireEndedPointerCue(at: now())
         guard mayRoam, homeFrame != nil, homeVisibleFrame != nil else {
             updateRoaming()
             return
@@ -1406,32 +1704,46 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         }
         guard probeTick == nil else { return }
         scheduleProbe(near: false)
-        probePointer()
+        probePointer(generation: probeGeneration)
     }
 
     private func stopPointerProbe() {
         let tick = probeTick
         probeTick = nil
         probeIsNear = false
+        probeGeneration &+= 1
         tick?.cancel()
     }
 
     private func scheduleProbe(near: Bool) {
         probeTick?.cancel()
         probeIsNear = near
+        probeGeneration &+= 1
+        let generation = probeGeneration
         probeTick = motion.ticker(near ? FloatingPetClock.probeNearInterval : FloatingPetClock.probeFarInterval) {
-            [weak self] in self?.probePointer()
+            [weak self] in self?.probePointer(generation: generation)
         }
     }
 
     /// Takes the pointer only over the sprite's opaque blocks. A press that
     /// starts elsewhere never acquires it; an ongoing drag keeps it until
-    /// release (a missed mouse-up ends the drag here).
-    private func probePointer() {
-        guard probeTick != nil, surface != nil, surfaceFrame != nil else { return }
+    /// release (a missed mouse-up ends the drag here). The same reading also
+    /// detects a hover arrival (wave) and drives cursor following; nothing
+    /// else reads the pointer for them.
+    private func probePointer(generation: UInt64) {
+        guard generation == probeGeneration, probeTick != nil, surface != nil, surfaceFrame != nil else { return }
         pruneDragMotion(at: now())
+        // A pointer cue whose time is over never keeps blocking following,
+        // wandering or a new wave, whether or not its check has run.
+        if retireEndedPointerCue(at: now()) {
+            updateRoaming()
+            guard generation == probeGeneration, probeTick != nil, surface != nil else { return }
+        }
         let pointer = screens.pointer()
         let buttonDown = motion.primaryButtonDown()
+        let previousPointer = lastProbePointer
+        lastProbePointer = pointer
+        lastKnownPointer = pointer
         if drag != nil {
             if buttonDown {
                 setCapturesPointer(true)
@@ -1441,10 +1753,146 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             guard probeTick != nil, surface != nil else { return }
         }
         guard let frame = surfaceFrame else { return }
-        let captures = (!buttonDown || capturesPointer) && hitsSprite(pointer, in: frame)
+        // Capture: exactly the row shown now (unchanged rule).
+        let onShownRow = hitsSprite(pointer, in: frame)
+        let captures = (!buttonDown || capturesPointer) && onShownRow
+        let pointerMoved = previousPointer.map {
+            let dx = pointer.x - $0.x, dy = pointer.y - $0.y
+            return dx.isFinite && dy.isFinite && (dx * dx + dy * dy).squareRoot() >= Self.hoverMovement
+        } ?? false
+        // Entry and exit are judged by the pointer's own movement against
+        // the sprite as drawn now (row shown, current frame): the previous
+        // probe position is evaluated in the current rendering, so a row
+        // change or the pet moving under/away from a still pointer is
+        // neither (a still pointer never enters or leaves).
+        let previousOnShownRow = previousPointer.map { hitsSprite($0, in: frame) } ?? false
+        // Hover entry (notification only): the pointer itself moved onto an
+        // opaque pixel of the row shown, with no button held, either from a
+        // pixel empty as drawn now while the panel did not already hold the
+        // pointer (so not right after a drag or a press), or as its first
+        // own move after a genuine departure while it stayed around the
+        // departure spot (`reentryOrigin`; e.g. the rest row returned under
+        // it when a wave ended). Moves within the sprite are no entry (also
+        // after the pet moved under a still pointer). It waves, unless a
+        // click burst is under way (a click within the Oops window, a pending
+        // first click or a held-back jump that is not yet stale): then the
+        // pointer is still interacting, and a wave could make the next
+        // click's pixel transparent. An entry never ends the click sequences:
+        // coming back from a spot the animation emptied under a still pointer
+        // is not having left.
+        dropStalePendingPointerCue(at: now())
+        // The pet's own geometry moved since the previous evaluation (a walk,
+        // a run after the pointer, a drop, an Actions shift, a size or
+        // display change). Any departure spot is void (so the pet coming back
+        // under a still pointer never counts as a return). Row changes alone
+        // keep the frame and are unaffected.
+        let priorFrame = lastEvaluatedFrame
+        let geometryChanged = priorFrame != frame
+        lastEvaluatedFrame = frame
+        if geometryChanged { reentryOrigin = nil }
+        let crossedIn = previousPointer != nil && !previousOnShownRow && !capturesPointer
+        let entered = !buttonDown && pointerMoved && onShownRow && (crossedIn || reentryOrigin != nil)
+        if entered { reentryOrigin = nil }
+        let arrived = entered && !clickBurstInProgress(at: now())
+        // Exit (a genuine departure: ends the click sequences and a held-back
+        // jump), only for a pointer that was with the pet (seen on the
+        // visible sprite or pressed on it since its last departure): the
+        // pointer itself moved off the pet — (a) across the outline as drawn
+        // now (its previous position opaque in the row shown), (b) out of the
+        // panel, or (c) into empty space: a pixel neither the row shown nor
+        // the rest row draws, more than `strandTolerance` from where the
+        // pointer was last on the visible sprite. Not an exit: a move
+        // straight from a spot the animation emptied under the still pointer
+        // onto the sprite, small moves (≤ the tolerance) around such a spot,
+        // moves within the rest row's pixels while a cue hides them, or any
+        // movement of a pointer that was not with the pet.
+        //
+        // When the pet's frame also moved in the same interval, the previous
+        // position is judged where the pet was then (`priorFrame`): a pointer
+        // that was on the sprite there and itself moved to a spot off it now
+        // counts as leaving. Who caused the separation cannot be told apart
+        // (no event monitors), so this errs towards ending the click
+        // sequences whenever the pointer itself moved and ended off the
+        // sprite; a pointer that did not move never leaves.
+        if pointerMoved, !onShownRow, pointerWithPet {
+            let wasOnSprite = geometryChanged
+                ? (previousPointer.flatMap { previous in priorFrame.map { hitsSprite(previous, in: $0) } } ?? false)
+                : previousOnShownRow
+            let intoEmptySpace = !hitsSprite(pointer, in: frame, row: content.state)
+                && (lastOnSpritePointer.map { Self.distance($0, pointer) > Self.strandTolerance } ?? true)
+            if wasOnSprite || !FloatingPetPlacement.contains(frame, pointer) || intoEmptySpace {
+                endClickSequences()
+                pointerWithPet = false
+                reentryOrigin = pointer
+            }
+        }
+        // The pet moved away from a pointer that did not leave by its own
+        // movement (still, or not judged an exit): it is no longer with the
+        // pet, but nothing is cleared (not a departure, no departure spot).
+        if geometryChanged, !onShownRow { pointerWithPet = false }
+        // The departure spot stays valid while the pointer stays around it:
+        // within the tolerance, on the rest row's pixels or covered by the
+        // sprite again without moving. Moving on into other empty space (or
+        // out of the panel) drops it; a later return is judged as a crossing.
+        if let origin = reentryOrigin, !onShownRow, Self.distance(origin, pointer) > Self.strandTolerance,
+           !hitsSprite(pointer, in: frame, row: content.state) {
+            reentryOrigin = nil
+        }
+        // Where the pointer was last seen on the visible sprite.
+        if onShownRow {
+            lastOnSpritePointer = pointer
+            pointerWithPet = true
+        }
+        // A primary press seen off the visible sprite went to another app
+        // (the panel takes only the row shown): the click sequences on the
+        // pet end (no monitors: only the button state). A genuine press on
+        // the sprite not yet delivered is on the row shown, so it is kept.
+        if buttonDown, drag == nil, !onShownRow { endClickSequences() }
         setCapturesPointer(captures)
-        let near = Self.distance(from: pointer, to: frame) <= FloatingPetClock.probeNearDistance
+        guard probeTick != nil, surface != nil else { return }
+        if arrived {
+            // One arrival, one chance: a blocked wave is dropped, never replayed.
+            requestPointerCue(.waving, at: pointer, date: now())
+            guard probeTick != nil, surface != nil else { return }
+        }
+        checkPendingPointerCue(at: now())
+        guard probeTick != nil, surface != nil else { return }
+        // Following pauses while any button is held (read only when on).
+        let anyButtonDown = followsCursor && (buttonDown || (motion.anyButtonDown?() ?? false))
+        stepFollow(pointer: pointer, buttonDown: anyButtonDown, at: now())
+        guard probeTick != nil, let current = surfaceFrame else { return }
+        // A run keeps the near rate wherever the pointer is.
+        let near = Self.distance(from: pointer, to: current) <= FloatingPetClock.probeNearDistance || follow.chasing
         if near != probeIsNear, probeTick != nil { scheduleProbe(near: near) }
+    }
+
+    /// Pointer travel between two probes that counts as a moving pointer for
+    /// a hover arrival or exit, points.
+    static let hoverMovement: CGFloat = 0.5
+    /// Moves into empty space this close to where the pointer was last on
+    /// the visible sprite are jitter around a spot the animation emptied,
+    /// not an exit, points (the drag threshold).
+    static let strandTolerance: CGFloat = dragThreshold
+
+    private static func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
+        let dx = a.x - b.x, dy = a.y - b.y
+        return (dx * dx + dy * dy).squareRoot()
+    }
+
+    /// A click burst on the pet is under way: a counted click within the
+    /// Oops window, a first click a second press could still pair with, or
+    /// a held-back jump.
+    private func clickBurstInProgress(at date: Date) -> Bool {
+        clickCounter.isInProgress(at: date) || pendingPointerCue != nil
+            || doubleClick.isPending(at: date, interval: motion.doubleClickInterval())
+    }
+
+    /// Ends both click sequences (Oops count, double-click pair) and drops a
+    /// jump held back for them (the Oops cooldown is kept).
+    private func endClickSequences() {
+        clickCounter.resetSequence()
+        doubleClick.reset()
+        pendingPointerCue = nil
     }
 
     private func setCapturesPointer(_ captures: Bool) {
@@ -1454,15 +1902,19 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         objectWillChange.send()
         capturesPointer = captures
         surface?.setCapturesPointer(captures)
-        // Leaving the sprite ends a click sequence (clicks must be consecutive on it).
-        if !captures { clickCounter.resetSequence() }
+        // The click sequences end on a visible entry or exit of the pointer
+        // itself or a press off the sprite (see `probePointer`), not on a
+        // capture change (a row change under a still pointer is neither).
         refreshActivity()
         updateRoaming()
     }
 
-    private func hitsSprite(_ pointer: CGPoint, in frame: CGRect) -> Bool {
+    /// Whether `pointer` lies on an opaque block of `row` (default: the row
+    /// shown now) as drawn in the panel at `frame`. Only the shown row's own
+    /// pixels ever take the pointer.
+    private func hitsSprite(_ pointer: CGPoint, in frame: CGRect, row explicitRow: PetAnimationState? = nil) -> Bool {
         let date = now()
-        let row = displayedRow(at: date)
+        let row = explicitRow ?? displayedRow(at: date)
         guard FloatingPetPlacement.contains(frame, pointer), let sheet = content.sheet,
               let mask = mask(for: sheet, state: row) else { return false }
         var local = CGPoint(x: pointer.x - frame.minX, y: pointer.y - frame.minY)
@@ -1738,11 +2190,12 @@ extension FloatingPetCoordinator {
 
 extension FloatingPetCoordinator {
     /// The next time a one-shot check is useful: the rhythm's deadline, the
-    /// Oops end, a held model pose's start (to log it) or a model pose's end.
+    /// Oops or pointer cue end, a held model pose's start (to log it) or a
+    /// model pose's end.
     fileprivate func nextCueDeadline(after date: Date) -> Date? {
         var deadlines = [rhythm.nextDeadline(after: date)].compactMap { $0 }
-        if let oops = interactionCue {
-            let end = oops.startedAt.addingTimeInterval(oops.duration)
+        for cue in [interactionCue, pointerCue].compactMap({ $0 }) {
+            let end = cue.startedAt.addingTimeInterval(cue.duration)
             if end > date { deadlines.append(end) }
         }
         if let model = modelCue {
@@ -1755,12 +2208,36 @@ extension FloatingPetCoordinator {
 
     // MARK: Oops
 
-    /// One click (a short press released on the sprite without moving).
-    fileprivate func registerClick(pressedAt: Date) {
+    /// One click (a short press released at `pointer` on the sprite as
+    /// shown, without moving). The fourth rapid click's Oops takes
+    /// precedence over a double click.
+    fileprivate func registerClick(
+        pressedAt: Date, pressedAtLocation: CGPoint, clickCount: Int?, at pointer: CGPoint
+    ) {
         guard !isShutDown, surface != nil else { return }
         let date = now()
-        guard clickCounter.click(at: date, pressedAt: pressedAt) == .reached else { return }
-        startOops(at: date)
+        let interval = motion.doubleClickInterval()
+        let outcome = clickCounter.click(at: date, pressedAt: pressedAt)
+        let doubled = doubleClick.click(
+            at: date, pressedAt: pressedAt, location: pressedAtLocation, interval: interval,
+            systemClickCount: clickCount
+        )
+        if outcome == .reached {
+            doubleClick.reset()
+            // The Oops wins over a jump held back for these clicks.
+            pendingPointerCue = nil
+            startOops(at: date)
+        } else if doubled {
+            requestPointerCue(.jumping, at: pointer, date: date)
+        } else if outcome == .ignored {
+            // A hold (or a clock moving backwards) ends the sequence and any
+            // jump held back for it.
+            if pendingPointerCue?.row == .jumping { pendingPointerCue = nil }
+        } else if var pending = pendingPointerCue, pending.row == .jumping {
+            // The clicking continues: the held-back jump waits until it stops.
+            pending.startsAt = heldJumpStart(after: date)
+            pendingPointerCue = pending
+        }
     }
 
     /// Why an Oops may not play now (nil: it may).
@@ -1784,7 +2261,9 @@ extension FloatingPetCoordinator {
             row: .failed, startedAt: date, duration: FloatingPetClickCounter.oopsDuration
         )
         audit(.oopsStarted)
-        // Outranks event cues and model poses; ambient and wandering wait.
+        // Outranks a pointer cue (a jump from the same clicks), event cues and
+        // model poses; ambient, wandering and following wait.
+        stopPointerCue(reason: .interactionPlaying)
         dropModelCue(reason: .interactionPlaying)
         refreshActivity()
         updateRoaming()
@@ -1811,12 +2290,266 @@ extension FloatingPetCoordinator {
         if cue.state(at: now()) != nil { audit(.oopsStopped(reason)) }
     }
 
+    // MARK: Pointer cues (hover wave, double-click jump)
+
+    /// Why a pointer cue of `row` may not play now (nil: it may). `starting`
+    /// adds the start-only rule: a wave never replaces a playing pointer cue
+    /// (a jump does).
+    private func pointerCueBlocker(row: PetAnimationState, at date: Date, starting: Bool) -> PetActivityLogReason? {
+        guard !isShutDown, isEnabled, surface != nil, !content.isOccluded else { return .hidden }
+        if motion.reduceMotion() { return .reduceMotion }
+        if pets.isBusy { return .busy }
+        if statusState == .waiting || statusState == .failed { return .statusRow }
+        if manualAction != nil { return .actionPlaying }
+        if drag?.moved == true { return .pointer }
+        if interactionCue != nil { return .interactionPlaying }
+        if starting, row == .waving, pointerCuePlaying(at: date) { return .interactionPlaying }
+        return supportsAction(row) ? nil : .unsupported
+    }
+
+    /// Plays `row` (`.waving` for a hover arrival, `.jumping` for a double
+    /// click) in place for `FloatingPetPointerCue.duration(for:)`, or drops
+    /// it (never queued or replayed). Returns whether it started.
+    @discardableResult
+    fileprivate func startPointerCue(_ row: PetAnimationState, at date: Date) -> Bool {
+        statusState = activity.presentation(date).state
+        // A refused cue is not logged (one per pass of the pointer would flood
+        // the log; refused rapid clicks are already reported by the Oops).
+        guard pointerCueBlocker(row: row, at: date, starting: true) == nil else { return false }
+        // A jump replaces a wave (or a jump) still playing.
+        stopPointerCue(reason: .interactionPlaying)
+        pointerCue = PetVisualAcknowledgment(
+            row: row, startedAt: date, duration: FloatingPetPointerCue.duration(for: row)
+        )
+        audit(.pointerCueStarted(row))
+        // Outranks event cues and model poses (consumed/dropped, never
+        // replayed); ambient, wandering and following wait.
+        dropModelCue(reason: .interactionPlaying)
+        refreshActivity()
+        updateRoaming()
+        return pointerCue != nil
+    }
+
+    /// Ends a finished pointer cue (silently) or one that may no longer play;
+    /// a held-back one is dropped (never replayed) on the same rules.
+    fileprivate func checkPointerCue(now date: Date, allowed: Bool) {
+        if let pending = pendingPointerCue,
+           !allowed || pointerCueBlocker(row: pending.row, at: date, starting: false) != nil {
+            pendingPointerCue = nil
+        }
+        guard let cue = pointerCue else { return }
+        if !Self.pointerCueIsPlaying(cue, at: date) {
+            // Over (or the clock moved before its start): retired silently.
+            pointerCue = nil
+            return
+        }
+        if !allowed {
+            stopPointerCue(reason: .petChanged)
+        } else if let reason = pointerCueBlocker(row: cue.row, at: date, starting: false) {
+            stopPointerCue(reason: reason)
+        }
+    }
+
+    /// A pointer cue is playing at `date` (an ended one not yet retired is not).
+    fileprivate func pointerCuePlaying(at date: Date) -> Bool {
+        pointerCue.map { Self.pointerCueIsPlaying($0, at: date) } ?? false
+    }
+
+    /// The one timing rule for pointer cues: playing from `startedAt` up to,
+    /// not including, the end `Date` (`startedAt + duration`, the very value
+    /// the one-shot check is scheduled for). Comparing `Date`s rather than
+    /// the elapsed interval (which can come out a rounding step short of the
+    /// duration at the end date) means the check at the end always retires
+    /// it. A clock before the start counts as not playing (retired, never
+    /// replayed).
+    fileprivate static func pointerCueIsPlaying(_ cue: PetVisualAcknowledgment, at date: Date) -> Bool {
+        date >= cue.startedAt && date < cue.startedAt.addingTimeInterval(cue.duration)
+    }
+
+    /// Retires a pointer cue whose time is over even if its one-shot check
+    /// has not run (or ran early): state, drawing and deadline follow at once.
+    /// Returns whether it retired one.
+    @discardableResult
+    fileprivate func retireEndedPointerCue(at date: Date) -> Bool {
+        guard let cue = pointerCue, !Self.pointerCueIsPlaying(cue, at: date) else { return false }
+        pointerCue = nil
+        publishCue()
+        scheduleCueCheck(now: date)
+        return true
+    }
+
+    /// A held-back jump that could not start within this long after its time
+    /// (sleep, a stalled probe) is dropped, seconds.
+    static let jumpLateness: TimeInterval = 0.5
+
+    /// Asks for the user's wave or jump with the pointer at `pointer`
+    /// (subject to `startPointerCue`'s rules; refused: dropped, never
+    /// replayed).
+    /// - Wave: starts at once on a genuine arrival, even where the Waving row
+    ///   is transparent under the pointer; the row change then releases the
+    ///   capture at once (`releaseCaptureOffShownRow`), so no transparent
+    ///   pixel takes a click. It never replaces a held-back jump.
+    /// - Jump: starts at once when the pointer's pixel is opaque in the
+    ///   Jumping row. Otherwise (a mask edge: jumping would make the clicked
+    ///   pixel transparent, so further clicks of the burst would reach the app
+    ///   behind) it is held back while the 4-click Oops could still be
+    ///   reached: until `heldJumpStart` after the last click (the Oops
+    ///   window, 2 s, or the double-click interval when longer or during the
+    ///   Oops cooldown). The Oops, a genuine exit, a hold, a drag, a press
+    ///   off the sprite, a missed mouse-up, hiding or any blocker drops it.
+    fileprivate func requestPointerCue(_ row: PetAnimationState, at pointer: CGPoint, date: Date) {
+        if row == .waving {
+            guard pendingPointerCue == nil else { return }
+            startPointerCue(.waving, at: date)
+            return
+        }
+        pendingPointerCue = nil
+        if let frame = surfaceFrame, hitsSprite(pointer, in: frame, row: row) {
+            startPointerCue(row, at: date)
+            return
+        }
+        statusState = activity.presentation(date).state
+        // Blocked now: dropped, not held back.
+        guard pointerCueBlocker(row: row, at: date, starting: true) == nil else { return }
+        pendingPointerCue = PendingPointerCue(row: row, since: date, startsAt: heldJumpStart(after: date))
+    }
+
+    /// When a jump held back at a mask edge may start, for a last click
+    /// released at `release`: once no Oops can be reached any more by further
+    /// clicks (the Oops window after that click, unless the Oops is cooling
+    /// down) and at least the double-click interval after it.
+    private func heldJumpStart(after release: Date) -> Date {
+        var wait = FloatingPetDoubleClick.validInterval(motion.doubleClickInterval())
+        if !clickCounter.isCoolingDown(at: release) { wait = max(wait, FloatingPetClickCounter.window) }
+        return release.addingTimeInterval(wait)
+    }
+
+    /// Drops a held-back jump that can no longer start (clock before its
+    /// request, an actual pickup, or more than `jumpLateness` past its time,
+    /// e.g. after a stalled probe), without starting anything. A valid one,
+    /// due or not, is kept.
+    fileprivate func dropStalePendingPointerCue(at date: Date) {
+        guard let pending = pendingPointerCue else { return }
+        let age = date.timeIntervalSince(pending.since)
+        let late = date.timeIntervalSince(pending.startsAt)
+        if !age.isFinite || age < 0 || drag?.moved == true || !late.isFinite || late > Self.jumpLateness {
+            pendingPointerCue = nil
+        }
+    }
+
+    /// Starts or drops a held-back jump (on the pointer probe's tick).
+    fileprivate func checkPendingPointerCue(at date: Date) {
+        guard let pending = pendingPointerCue else { return }
+        let age = date.timeIntervalSince(pending.since)
+        guard age.isFinite, age >= 0, drag?.moved != true else {
+            pendingPointerCue = nil
+            return
+        }
+        // A press on the pet in progress may continue the clicking.
+        guard drag == nil, date >= pending.startsAt else { return }
+        pendingPointerCue = nil
+        // Late (sleep, a stalled probe): dropped, never replayed.
+        guard date.timeIntervalSince(pending.startsAt) <= Self.jumpLateness else { return }
+        startPointerCue(pending.row, at: date)
+    }
+
+    /// Cuts the pointer cue for good (never resumed); logged only while it played.
+    fileprivate func stopPointerCue(reason: PetActivityLogReason) {
+        guard let cue = pointerCue else { return }
+        pointerCue = nil
+        if Self.pointerCueIsPlaying(cue, at: now()) { audit(.pointerCueStopped(cue.row, reason)) }
+    }
+
+    // MARK: Following the mouse pointer
+
+    /// Following may run now (see the type comment). `buttonDown`: the
+    /// probe's reading (a held button anywhere pauses it).
+    fileprivate func mayFollow(at date: Date, buttonDown: Bool) -> Bool {
+        guard followsCursor, !isShutDown, isEnabled, surface != nil, content.sheet != nil,
+              !content.isOccluded, drag == nil, !capturesPointer, !buttonDown,
+              !motion.reduceMotion(), !pets.isBusy,
+              statusState != .waiting, statusState != .failed,
+              manualAction == nil, interactionCue == nil, !pointerCuePlaying(at: date), modelCue == nil,
+              rhythm.acknowledgment?.state(at: date) == nil,
+              let placed = placedHomeFrame, let visible = homeVisibleFrame,
+              FloatingPetManualAction.shiftRange(home: placed, visibleFrame: visible) != nil else { return false }
+        return true
+    }
+
+    /// One following sample on the pointer probe's tick (the pointer it read).
+    fileprivate func stepFollow(pointer: CGPoint, buttonDown: Bool, at date: Date) {
+        guard followsCursor else { return }
+        guard mayFollow(at: date, buttonDown: buttonDown),
+              let placed = placedHomeFrame, let visible = homeVisibleFrame,
+              let display = homeDisplayFrame, FloatingPetPlacement.contains(display, pointer),
+              let frame = surfaceFrame else {
+            // Paused (or the pointer is on another display): forget the
+            // baseline, so only fresh movement resumes it.
+            pauseFollow()
+            return
+        }
+        let wasChasing = follow.chasing
+        let wasMoving = follow.locomotion != nil
+        let next = follow.step(pointer: pointer, frame: frame, visibleFrame: visible, now: date)
+        if follow.chasing, !wasChasing {
+            // One movement owner: stand where the pet is (any wandering
+            // offset joins the transient shift; no jump) and pause wandering.
+            stopRoaming(reason: nil)
+            holdCurrentPosition(placed: placed, visible: visible, reason: .following)
+            updateRoaming()
+        }
+        if let next {
+            manualShift = next.minX - placed.minX
+            manualShiftY = next.minY - placed.minY
+            homeFrame = shiftedHomeFrame()
+            if rhythm.ambient != nil {
+                // An actual run step clears ambient life (no resume).
+                rhythm.resetAmbient(at: date, reason: .following)
+                recordRhythmReports()
+                publishCue()
+                scheduleCueCheck(now: date)
+            }
+            applyFrame(displayedFrame())
+        }
+        if next != nil || wasMoving { applyDisplayedState() }
+        // The run ended (arrived or held at an edge): wandering may resume
+        // from a fresh rest where the pet stands.
+        if wasChasing, !follow.chasing { updateRoaming() }
+    }
+
+    /// Stops any run and forgets the baseline; the pet stays where it is.
+    fileprivate func pauseFollow() {
+        guard follow.isActive else { return }
+        let wasChasing = follow.chasing
+        let wasMoving = follow.locomotion != nil
+        follow.reset()
+        guard surface != nil else { return }
+        if wasMoving { applyDisplayedState() }
+        if wasChasing { updateRoaming() }
+    }
+
+    /// Keeps the pet exactly where it stands: its current offset from the
+    /// placement (any wandering offset included, clamped to the display)
+    /// becomes the transient shift and roaming restarts from a fresh rest
+    /// there (an unfinished walk is logged as abandoned for `reason`).
+    /// Callers stop the roaming tick first.
+    fileprivate func holdCurrentPosition(placed: CGRect, visible: CGRect, reason: PetActivityLogReason) {
+        if let range = FloatingPetManualAction.shiftRange(home: placed, visibleFrame: visible) {
+            let current = (surfaceFrame ?? placed).minX - placed.minX
+            manualShift = current.isFinite ? min(max(current, range.lowerBound), range.upperBound) : 0
+        }
+        manualShiftY = currentVerticalShift(placed: placed, visible: visible)
+        resetRoam(reason: reason)
+        homeFrame = shiftedHomeFrame()
+        applyFrame(displayedFrame())
+    }
+
     // MARK: Local-model poses (PetModelAnimationSink)
 
     /// Plays a validated, fresh model animation after any event cue that is
     /// showing, or drops it (logged on the desktop surface). Never over an
-    /// Actions preview, an Oops, hover/drag, a health row, Reduce Motion,
-    /// occlusion or a busy import; never when it would start later than the
+    /// Actions preview, an Oops, a pointer cue, hover/drag, a health row,
+    /// Reduce Motion, occlusion or a busy import; never when it would start later than the
     /// request's freshness. A paired request (Focus) plays for its pairing's
     /// shared duration and is told its actual start and its removal.
     @discardableResult
@@ -1880,7 +2613,7 @@ extension FloatingPetCoordinator {
         if drag != nil || capturesPointer { return .pointer }
         if statusState == .waiting || statusState == .failed { return .statusRow }
         if manualAction != nil { return .actionPlaying }
-        if interactionCue != nil { return .interactionPlaying }
+        if interactionCue != nil || pointerCuePlaying(at: now()) { return .interactionPlaying }
         return supportsAction(row) ? nil : .unsupported
     }
 
@@ -1957,7 +2690,7 @@ extension FloatingPetCoordinator {
         let roaming = motion.roaming
         if gestureNotBefore == nil { gestureNotBefore = date.addingTimeInterval(roaming.gestureGap.lowerBound) }
         if waveNotBefore == nil { waveNotBefore = date.addingTimeInterval(roaming.waveGap.lowerBound) }
-        guard interactionCue == nil, modelCue == nil, manualAction == nil else { return nil }
+        guard interactionCue == nil, !pointerCuePlaying(at: date), modelCue == nil, manualAction == nil else { return nil }
         let jumpAt = allowsJump && supportsAction(.jumping) ? gestureNotBefore.flatMap { date >= $0 ? $0 : nil } : nil
         let waveAt = supportsAction(.waving) ? waveNotBefore.flatMap { date >= $0 ? $0 : nil } : nil
         switch (jumpAt, waveAt) {

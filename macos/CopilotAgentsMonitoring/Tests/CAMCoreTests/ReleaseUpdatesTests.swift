@@ -209,6 +209,21 @@ final class ReleaseUpdatesTests: XCTestCase {
                      "The numeric bundle version is still not an exact release identity")
     }
 
+    func testZeroFiveStableReleaseUpgradesZeroFourOneAndZeroFivePrereleaseWithoutNetwork() throws {
+        let prior = InstalledRelease(releaseLabel: "0.4.1", shortVersion: "0.4.1", build: "1")
+        let candidate = InstalledRelease(releaseLabel: "0.5.0-rc.1", shortVersion: "0.5.0", build: "1")
+        let stable = InstalledRelease(releaseLabel: "0.5.0", shortVersion: "0.5.0", build: "1")
+
+        let selected = try ReleaseUpdates.select(from: json([
+            release("0.5.0-rc.1", prerelease: true), release("0.5.0"), release("0.4.1")
+        ]))
+        XCTAssertEqual(selected.version.label, "0.5.0")
+        XCTAssertFalse(selected.isPrerelease)
+        XCTAssertTrue(selected.comparison(to: prior.version) == .newerAvailable)
+        XCTAssertTrue(selected.comparison(to: candidate.version) == .newerAvailable)
+        XCTAssertTrue(selected.comparison(to: stable.version) == .current)
+    }
+
     func testReleasePreparationParsersKeepSupportedCoresDefaultsAndRejectUnsafeLabels() throws {
         let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -222,8 +237,12 @@ final class ReleaseUpdatesTests: XCTestCase {
         ]
         let maximumZeroFourLabel = "0.4.0-" + String(repeating: "a", count: 122)
         let overlongZeroFourLabel = maximumZeroFourLabel + "a"
+        let maximumZeroFiveLabel = "0.5.0-" + String(repeating: "a", count: 122)
+        let overlongZeroFiveLabel = maximumZeroFiveLabel + "a"
         XCTAssertEqual(maximumZeroFourLabel.utf8.count, 128)
         XCTAssertEqual(overlongZeroFourLabel.utf8.count, 129)
+        XCTAssertEqual(maximumZeroFiveLabel.utf8.count, 128)
+        XCTAssertEqual(overlongZeroFiveLabel.utf8.count, 129)
         for (name, boundary) in scripts {
             let source = try String(contentsOf: package.appendingPathComponent("scripts/\(name)"), encoding: .utf8)
             let end = try XCTUnwrap(source.range(of: boundary), "Missing safe preamble boundary for \(name)")
@@ -257,7 +276,8 @@ final class ReleaseUpdatesTests: XCTestCase {
                 "0.3.0", "0.3.0-beta.1", "0.3.0-0", "0.3.0-beta.01a", "0.3.0-x-y.Z",
                 "0.3.0--", "0.3.0-" + String(repeating: "a", count: 122),
                 "0.3.1", "0.3.1-beta.1", "0.3.2", "0.3.2-beta.1",
-                "0.4.0", "0.4.0-rc.1", maximumZeroFourLabel, "0.4.1", "0.4.1-rc.1"
+                "0.4.0", "0.4.0-rc.1", maximumZeroFourLabel, "0.4.1", "0.4.1-rc.1",
+                "0.5.0", "0.5.0-rc.1", maximumZeroFiveLabel
             ] {
                 let result = try run(arguments(label))
                 let core = String(label.prefix(5))
@@ -276,7 +296,9 @@ final class ReleaseUpdatesTests: XCTestCase {
                 "0.3.0-.beta", "0.3.0-beta.", "0.3.0-beta..1", "0.3.0-beta_1",
                 "0.3.0-β", " 0.3.0", "0.3.0\n", "0.3.0-../../other",
                 "0.3.0-" + String(repeating: "a", count: 123),
-                "0.4.2", "0.4.2-rc.1", "0.4.0-rc.01", "0.4.0+build.1", "v0.4.0", overlongZeroFourLabel
+                "0.4.2", "0.4.2-rc.1", "0.4.0-rc.01", "0.4.0+build.1", "v0.4.0", overlongZeroFourLabel,
+                "0.5.1", "0.5.1-rc.1", "0.5.10", "0.5.00", "v0.5.0", "0.5.0+build.1",
+                "0.5.0-", "0.5.0-rc.01", "0.5.0-rc..1", "0.5.0-β", overlongZeroFiveLabel
             ] {
                 let result = try run(arguments(label))
                 XCTAssertEqual(result.0, 1, "\(name) must reject \(label): \(result.1)")

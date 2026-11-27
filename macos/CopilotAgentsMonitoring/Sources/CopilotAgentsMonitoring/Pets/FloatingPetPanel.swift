@@ -123,7 +123,12 @@ final class FloatingPetInteractionView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        tracking = content?.interaction?.floatingPetDragBegan(at: NSEvent.mouseLocation) ?? false
+        // The event's own click count (AppKit's double-click time and
+        // distance rules) goes along; the coordinator still checks the press
+        // and release pixels, drags and the actual mouse-up.
+        tracking = content?.interaction?.floatingPetDragBegan(
+            at: NSEvent.mouseLocation, clickCount: event.clickCount
+        ) ?? false
     }
 
     override func mouseDragged(with event: NSEvent) {

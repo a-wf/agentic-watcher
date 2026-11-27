@@ -62,6 +62,27 @@ final class PetActivityLogC1Tests: XCTestCase {
         XCTAssertTrue(details[2].contains("changes no status"))
     }
 
+    func testMouseEntriesUseFixedUncorrelatedDesktopDescriptionsNotCopilotActivity() {
+        var log = PetActivityLog()
+        log.observeLiveEvents([live(1)])
+        let wave = log.record(.pointerCueStarted(.waving), surface: .desktop, at: date(0))
+        let interruption = log.record(.pointerCueStopped(.waving, .interactionPlaying), surface: .desktop, at: date(1))
+        let jump = log.record(.pointerCueStarted(.jumping), surface: .desktop, at: date(1))
+        let mouse = [wave, interruption, jump]
+        XCTAssertEqual(log.entries.map(\.origin), [.copilot, .pointer, .pointer, .pointer])
+        XCTAssertEqual(mouse.map(\.stage), [.applied, .suppressed, .applied])
+        XCTAssertEqual(mouse.map(\.event.title), [
+            "Wave set (your pointer on the pet)", "Wave cut short", "Jump set (double-click on the pet)"
+        ])
+        XCTAssertEqual(PetActivityLogOrigin.pointer.label, "Mouse")
+        XCTAssertTrue(wave.event.detail.contains("Not an alert"))
+        XCTAssertEqual(interruption.event.detail, PetActivityLogReason.interactionPlaying.text)
+        XCTAssertTrue(jump.event.detail.contains("Not a completion"))
+        XCTAssertTrue(mouse.allSatisfy {
+            $0.surface == .desktop && $0.links.isEmpty && $0.unlinkedSources == 0
+        }, "The mouse action records its fixed kind and time, not the nearby live event or pointer coordinates")
+    }
+
     func testFiveHundredAndFirstEntryEvictsOldestWithoutWallClockReordering() {
         var log = PetActivityLog()
         for index in 1...501 {

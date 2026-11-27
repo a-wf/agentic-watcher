@@ -174,9 +174,126 @@ struct FloatingPetClickCounter: Equatable {
         return .reached
     }
 
+    /// A counted click lies within the last `window` before `date` (a burst
+    /// that could still grow).
+    func isInProgress(at date: Date) -> Bool {
+        clicks.contains {
+            let age = date.timeIntervalSince($0)
+            return age >= 0 && age <= Self.window
+        }
+    }
+
+    /// Within the cooldown after an Oops (clicks do not count then).
+    func isCoolingDown(at date: Date) -> Bool {
+        guard let last = lastReachedAt else { return false }
+        let since = date.timeIntervalSince(last)
+        return since >= 0 && since < Self.cooldown
+    }
+
     /// Forgets the current sequence (the cooldown is kept).
     mutating func resetSequence() {
         clicks.removeAll()
+    }
+}
+
+/// Double-clicks on the desktop pet (pure rules; the coordinator feeds it the
+/// same real clicks as `FloatingPetClickCounter`: verified opaque press and
+/// release on the pet, no drag, the panel's own mouse-up). Two clicks are a
+/// double click when the second press starts within `interval` (the system
+/// double-click interval, read when the click is registered) of the first
+/// click's release and close to it: with the system's own click count for
+/// the second press (`NSEvent.clickCount`, from the panel's mouse-down) that
+/// count must be at least 2 — AppKit's native time and distance tolerance;
+/// without one (synthetic presses) the presses must be at most
+/// `maximumDistance` apart. After a double click the next click starts a new
+/// pair (a third click is never a second double). A hold, a clock moving
+/// backwards or a reset (drag, the pointer leaving the sprite, a press that
+/// did not reach the pet, a missed mouse-up, hiding) forgets the pending
+/// first click. The coordinator lets the fourth rapid click's Oops take
+/// precedence over a double click.
+struct FloatingPetDoubleClick: Equatable {
+    /// Used when the system interval is not a finite positive value.
+    static let fallbackInterval: TimeInterval = 0.5
+    /// Accepted system intervals (macOS offers about 0.15–5 s).
+    static let intervalRange: ClosedRange<TimeInterval> = 0.1...5
+    /// Without a system click count only: the farthest apart the two
+    /// presses may be, points (a conservative stand-in for AppKit's small,
+    /// undocumented tolerance; real panel presses use the system count).
+    static let maximumDistance: CGFloat = 4
+
+    /// Release of the pending first click (nil: none).
+    private(set) var pendingRelease: Date?
+    /// Press location of the pending first click.
+    private(set) var pendingLocation: CGPoint?
+
+    /// `interval` made safe (non-finite or non-positive: the fallback;
+    /// otherwise clamped to `intervalRange`).
+    static func validInterval(_ interval: TimeInterval) -> TimeInterval {
+        guard interval.isFinite, interval > 0 else { return fallbackInterval }
+        return min(max(interval, intervalRange.lowerBound), intervalRange.upperBound)
+    }
+
+    /// One click released at `date`, pressed at `pressedAt` at `location`
+    /// (screen points). `systemClickCount`: the press event's own click
+    /// count when known. Returns true when it completes a double click.
+    mutating func click(
+        at date: Date, pressedAt: Date, location: CGPoint, interval: TimeInterval, systemClickCount: Int? = nil
+    ) -> Bool {
+        let press = date.timeIntervalSince(pressedAt)
+        guard press.isFinite, press >= 0, press <= FloatingPetClickCounter.maximumPress,
+              location.x.isFinite, location.y.isFinite else {
+            reset()
+            return false
+        }
+        let limit = Self.validInterval(interval)
+        if let first = pendingRelease, let firstLocation = pendingLocation {
+            let gap = pressedAt.timeIntervalSince(first)
+            let close: Bool
+            if let systemClickCount {
+                close = systemClickCount >= 2
+            } else {
+                let dx = location.x - firstLocation.x, dy = location.y - firstLocation.y
+                close = (dx * dx + dy * dy).squareRoot() <= Self.maximumDistance
+            }
+            if gap.isFinite, gap >= 0, gap <= limit, close {
+                reset()
+                return true
+            }
+        }
+        // A first click (or too slow, too far, or a clock that moved
+        // backwards: start over here).
+        pendingRelease = date
+        pendingLocation = location
+        return false
+    }
+
+    /// A first click is pending and a second press could still pair with it.
+    func isPending(at date: Date, interval: TimeInterval) -> Bool {
+        guard let first = pendingRelease else { return false }
+        let age = date.timeIntervalSince(first)
+        return age >= 0 && age <= Self.validInterval(interval)
+    }
+
+    mutating func reset() {
+        pendingRelease = nil
+        pendingLocation = nil
+    }
+}
+
+/// The short cues the user's pointer plays on the desktop pet (see the
+/// coordinator): a hover wave and a double-click jump. Purely visual, in
+/// place, never saved; they never stand for an event, a completion or a
+/// request for attention.
+enum FloatingPetPointerCue {
+    /// Wave on a hover entrance: two cycles of the Waving row (1.4 s), like a
+    /// spontaneous wave.
+    static let waveDuration: TimeInterval =
+        Double(PetAnimationState.waving.loopMilliseconds) / 1_000 * PetVisualRhythm.gestureLoops
+    /// Jump on a double click: one cycle of the Jumping row (0.84 s).
+    static let jumpDuration: TimeInterval = Double(PetAnimationState.jumping.loopMilliseconds) / 1_000
+
+    static func duration(for row: PetAnimationState) -> TimeInterval {
+        row == .jumping ? jumpDuration : waveDuration
     }
 }
 

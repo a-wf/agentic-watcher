@@ -588,6 +588,144 @@ struct FloatingPetRoamState: Equatable {
     }
 }
 
+// MARK: - Following the mouse pointer ("Follow mouse cursor")
+
+/// Pure rules for the optional cursor following (off by default; the
+/// coordinator decides when it may run and feeds it only the pointer
+/// location its existing pointer probe already read, on that probe's tick).
+///
+/// - A run (`chasing`) starts only on fresh pointer movement: the pointer
+///   moved at least `movementThreshold` since the previous sample and lies
+///   more than `startGap` from the panel. The first sample after a start,
+///   resume or reset is only a baseline, so an old pointer location never
+///   makes the pet run; the pet walking away from a still pointer (e.g.
+///   wandering) never starts a run either. A sample more than
+///   `discontinuity` after the previous one, or before it (sleep, a stalled
+///   main thread, a clock change), is likewise only a new baseline: it ends
+///   any run without moving, so a still pointer never resumes an old run.
+/// - While running, the panel moves its centre straight towards the pointer
+///   at `speed` (each step at most `speed × maximumStep`: a late tick, sleep
+///   or a clock moving backwards never makes it jump), clamped to the
+///   current display's visible area, until it is within `stopGap` of the
+///   pointer (panel edge to pointer) or the area's edge stops it. A step is
+///   never longer than the gap left above `stopGap` and clamping only
+///   shortens it, so following alone never moves the panel under the
+///   pointer (it cannot capture or steal a click by itself).
+/// - `locomotion` is set only by a step that actually moved (directional
+///   run rows; facing follows the horizontal part, as for walks).
+/// Continuous: there is no duration limit while following is allowed.
+struct FloatingPetFollowState: Equatable {
+    /// Running speed, points per second (about 1,000 pt in 8 s).
+    static let speed: CGFloat = 120
+    /// Longest elapsed time one step may use, seconds.
+    static let maximumStep: TimeInterval = 0.1
+    /// The pet stops this far from the pointer (panel edge to pointer), points.
+    static let stopGap: CGFloat = 24
+    /// A new run needs the pointer farther than this from the panel, points.
+    static let startGap: CGFloat = 56
+    /// Pointer travel between two samples that counts as moving, points.
+    static let movementThreshold: CGFloat = 1
+    /// Smaller actual movement (held at the visible area's edge) ends the run.
+    static let minimumMove: CGFloat = 0.01
+    /// Longest gap between two samples that still counts as continuous, seconds.
+    static let discontinuity: TimeInterval = 1
+
+    /// The previous sample (nil: the next sample is only a baseline).
+    private(set) var previousPointer: CGPoint?
+    /// When the previous sample was taken.
+    private(set) var previousSampleAt: Date?
+    private(set) var chasing = false
+    /// Time of the previous running step (nil: the next one only records time).
+    private(set) var lastStep: Date?
+    /// Facing kept across runs.
+    private(set) var facing: FloatingPetLocomotion = .right
+    /// Set only by a step that actually moved the panel.
+    private(set) var locomotion: FloatingPetLocomotion?
+
+    /// Anything to forget on a pause (a baseline, a run or a moving row).
+    var isActive: Bool { previousPointer != nil || chasing || locomotion != nil }
+
+    /// Forgets the baseline and any run (the facing is kept).
+    mutating func reset() {
+        previousPointer = nil
+        previousSampleAt = nil
+        chasing = false
+        lastStep = nil
+        locomotion = nil
+    }
+
+    /// Distance from `point` to the nearest point of `frame` (0 inside).
+    static func gap(from point: CGPoint, to frame: CGRect) -> CGFloat {
+        guard point.x.isFinite, point.y.isFinite else { return .infinity }
+        let dx = max(frame.minX - point.x, 0, point.x - frame.maxX)
+        let dy = max(frame.minY - point.y, 0, point.y - frame.maxY)
+        return (dx * dx + dy * dy).squareRoot()
+    }
+
+    /// One sample at `now`: the panel's next frame when it moved (inside
+    /// `visibleFrame`), else nil. `frame` is where the panel is now.
+    mutating func step(pointer: CGPoint, frame: CGRect, visibleFrame: CGRect, now: Date) -> CGRect? {
+        locomotion = nil
+        guard pointer.x.isFinite, pointer.y.isFinite, FloatingPetPlacement.isUsable(frame),
+              FloatingPetPlacement.fits(frame.size, in: visibleFrame) else {
+            reset()
+            return nil
+        }
+        let previous = previousPointer
+        let sampleGap = previousSampleAt.map { now.timeIntervalSince($0) }
+        previousPointer = pointer
+        previousSampleAt = now
+        let gap = Self.gap(from: pointer, to: frame)
+        guard gap.isFinite else {
+            reset()
+            return nil
+        }
+        guard let sampleGap, sampleGap.isFinite, sampleGap >= 0, sampleGap <= Self.discontinuity else {
+            // First sample, or one after a discontinuity: only a new baseline.
+            chasing = false
+            lastStep = nil
+            return nil
+        }
+        guard chasing else {
+            guard let previous else { return nil }
+            let mx = pointer.x - previous.x, my = pointer.y - previous.y
+            guard (mx * mx + my * my).squareRoot() >= Self.movementThreshold, gap > Self.startGap else { return nil }
+            // The run starts now; the first step only records time.
+            chasing = true
+            lastStep = now
+            return nil
+        }
+        let elapsed = lastStep.map { min(max(now.timeIntervalSince($0), 0), Self.maximumStep) } ?? 0
+        lastStep = now
+        guard gap > Self.stopGap else {
+            // Arrived: rest until the pointer moves away again.
+            chasing = false
+            lastStep = nil
+            return nil
+        }
+        let stride = min(Self.speed * CGFloat(elapsed), gap - Self.stopGap)
+        let dx = pointer.x - frame.midX, dy = pointer.y - frame.midY
+        let length = (dx * dx + dy * dy).squareRoot()
+        guard stride.isFinite, stride > 0, length.isFinite, length > 0 else { return nil }
+        guard let next = FloatingPetPlacement.clamp(
+            frame.offsetBy(dx: dx / length * stride, dy: dy / length * stride), into: visibleFrame
+        ) else {
+            reset()
+            return nil
+        }
+        let moveX = next.minX - frame.minX, moveY = next.minY - frame.minY
+        guard (moveX * moveX + moveY * moveY).squareRoot() >= Self.minimumMove else {
+            // Held at the visible area's edge: no closer place on this display.
+            chasing = false
+            lastStep = nil
+            return nil
+        }
+        if abs(moveX) > FloatingPetRoamState.facingThreshold { facing = moveX < 0 ? .left : .right }
+        locomotion = facing
+        return next
+    }
+}
+
 // MARK: - Drag motion ("picked up → held → put down")
 
 /// Timing and bounds of the purely visual drag motion (injectable through

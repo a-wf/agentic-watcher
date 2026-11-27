@@ -16,10 +16,13 @@ import Foundation
 // - not sampled: live events the collector's short window (16 events /
 //   60 s) dropped before the app read it are counted, never invented.
 //
-// Spontaneous resting life, gestures and walks, the user's Actions presses
-// and clicks on the desktop pet are logged as such (separate origins), never
-// as Copilot activity. A sub-agent start's anonymous agent-type category
-// (review, plan/test, other/unknown; `PetAgentRole.swift`) is logged with
+// Spontaneous resting life, gestures and walks, the user's Actions presses,
+// rapid clicks on the desktop pet (Oops) and the pet's replies to the user's
+// mouse (hover wave, double-click jump) are logged as such (separate
+// origins), never as Copilot activity. Following the mouse pointer is not logged per run (it
+// would flood the log); only what it interrupts is, with its reason. No
+// pointer location is ever logged. A sub-agent start's anonymous agent-type
+// category (review, plan/test, other/unknown; `PetAgentRole.swift`) is logged with
 // its observation, never an agent name. Entries carry only fixed enum
 // payloads (categories, agent-type categories, animation rows, expressions,
 // model animations, reasons, a rounded duration or a count): no prompt,
@@ -52,6 +55,8 @@ public enum PetActivityLogOrigin: String, Sendable, CaseIterable {
     case gesture
     /// The user's clicks on the desktop pet (never an error).
     case interaction
+    /// The user's mouse on the desktop pet: its hover wave and double-click jump.
+    case pointer
 
     public var label: String {
         switch self {
@@ -61,6 +66,7 @@ public enum PetActivityLogOrigin: String, Sendable, CaseIterable {
         case .manual: return "Manual"
         case .gesture: return "Gesture"
         case .interaction: return "Clicks"
+        case .pointer: return "Mouse"
         }
     }
 }
@@ -140,6 +146,7 @@ public enum PetActivityLogReason: String, Sendable, CaseIterable {
     case discontinuity
     case waveReserved
     case interactionPlaying
+    case following
     case unknown
 
     public var text: String {
@@ -171,7 +178,8 @@ public enum PetActivityLogReason: String, Sendable, CaseIterable {
         case .discontinuity: return "A gap between checks or a clock change restarted the resting wait."
         case .waveReserved:
             return "No reaction for a session opening: waving is only an occasional spontaneous gesture, never a reply to an event or a request for your attention."
-        case .interactionPlaying: return "A reaction to your clicks was playing."
+        case .interactionPlaying: return "A reaction to your clicks or pointer was playing."
+        case .following: return "The pet was following your mouse pointer."
         case .unknown: return "Reason not recorded."
         }
     }
@@ -226,6 +234,12 @@ public enum PetActivityLogEvent: Sendable, Equatable {
     case oopsStarted
     case oopsNotStarted(PetActivityLogReason)
     case oopsStopped(PetActivityLogReason)
+    // The user's mouse on the desktop pet: a hover wave (row `waving`) or a
+    // double-click jump (row `jumping`). One that cannot play is not logged
+    // (one entry per pass of the pointer would flood the log, and the Oops
+    // already reports refused rapid clicks).
+    case pointerCueStarted(PetAnimationState)
+    case pointerCueStopped(PetAnimationState, PetActivityLogReason)
     // Local-model animation (desktop)
     case modelAnimationHeld(PetModelAnimation)
     case modelAnimationStarted(PetModelAnimation)
@@ -245,6 +259,7 @@ public enum PetActivityLogEvent: Sendable, Equatable {
         case .manualStarted, .manualFinished, .manualStopped, .manualNotStarted: return .manual
         case .gestureStarted: return .gesture
         case .oopsStarted, .oopsNotStarted, .oopsStopped: return .interaction
+        case .pointerCueStarted, .pointerCueStopped: return .pointer
         default: return .copilot
         }
     }
@@ -256,12 +271,14 @@ public enum PetActivityLogEvent: Sendable, Equatable {
         case .reactionNotUsed, .reactionSkipped, .reactionStopped, .restingStopped,
              .walkPaused, .walkStopped, .manualStopped, .manualNotStarted,
              .accentSkipped, .accentCancelled, .accentRemoved,
-             .oopsNotStarted, .oopsStopped, .modelAnimationSkipped:
+             .oopsNotStarted, .oopsStopped, .modelAnimationSkipped,
+             .pointerCueStopped:
             return .suppressed
         case .reactionChosen, .accentRequested, .accentAnswered: return .interpreted
         case .reactionHeld, .modelAnimationHeld: return .deferred
         case .reactionStarted, .restingStarted, .restingPaused, .walkStarted, .walkResumed,
-             .manualStarted, .accentShown, .gestureStarted, .oopsStarted, .modelAnimationStarted:
+             .manualStarted, .accentShown, .gestureStarted, .oopsStarted, .modelAnimationStarted,
+             .pointerCueStarted:
             return .applied
         case .walkFinished, .manualFinished: return .ended
         }
@@ -298,6 +315,9 @@ public enum PetActivityLogEvent: Sendable, Equatable {
         case .oopsStarted: return "Oops set (rapid clicks on the pet)"
         case .oopsNotStarted: return "No Oops for the clicks"
         case .oopsStopped: return "Oops cut short"
+        case .pointerCueStarted(.waving): return "Wave set (your pointer on the pet)"
+        case .pointerCueStarted(let row): return "\(Self.pointerCueName(row)) set (double-click on the pet)"
+        case .pointerCueStopped(let row, _): return "\(Self.pointerCueName(row)) cut short"
         case .modelAnimationHeld(let animation): return "Local-model pose “\(animation.rawValue)” waiting"
         case .modelAnimationStarted(let animation): return "Local-model pose set: \(animation.rawValue)"
         case .modelAnimationSkipped(let animation, _): return "Local-model pose “\(animation.rawValue)” not shown"
@@ -330,7 +350,8 @@ public enum PetActivityLogEvent: Sendable, Equatable {
              .restingStopped(let reason), .walkPaused(let reason), .walkStopped(let reason),
              .manualStopped(_, let reason), .manualNotStarted(_, let reason),
              .accentSkipped(let reason), .accentRemoved(let reason),
-             .oopsNotStarted(let reason), .oopsStopped(let reason), .modelAnimationSkipped(_, let reason):
+             .oopsNotStarted(let reason), .oopsStopped(let reason), .modelAnimationSkipped(_, let reason),
+             .pointerCueStopped(_, let reason):
             return reason.text
         case .accentCancelled(let reason): return reason.text + " Its answer is never shown."
         case .reactionChosen(_, let count):
@@ -349,6 +370,10 @@ public enum PetActivityLogEvent: Sendable, Equatable {
             return "Spontaneous life after a walk; it means nothing happened: not a completion and not a request for your attention."
         case .oopsStarted:
             return "Your 4 quick clicks on the desktop pet (within 2 s); not an error. At most one every 10 s."
+        case .pointerCueStarted(.waving):
+            return "Your pointer moved onto the desktop pet: one short greeting each time it comes on. Not an alert and not a request for your attention."
+        case .pointerCueStarted:
+            return "Your double-click on the desktop pet (within the system's double-click interval): one jump in place. Not a completion."
         case .modelAnimationHeld: return "Held until the activity reaction ends; dropped if no longer fresh."
         case .modelAnimationStarted:
             return "A validated, fresh local-model choice among the poses allowed for this category (or, for a Focus accent without one, the category's own allowed pose); 3 s on the desktop pet, 15–30 s with Focus. It changes no status."
@@ -367,6 +392,15 @@ public enum PetActivityLogEvent: Sendable, Equatable {
         switch self {
         case .observed, .observedSubagent: return true
         default: return false
+        }
+    }
+
+    /// Short name of a pointer cue's row (Wave, Jump).
+    static func pointerCueName(_ row: PetAnimationState) -> String {
+        switch row {
+        case .waving: return "Wave"
+        case .jumping: return "Jump"
+        default: return row.displayName
         }
     }
 

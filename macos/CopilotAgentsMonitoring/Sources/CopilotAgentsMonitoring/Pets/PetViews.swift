@@ -438,6 +438,7 @@ struct PetManagerView: View {
                 .accessibilityLabel("Desktop pet size")
             }
             note("To drag the pet, rest the pointer on it for a moment, then press and drag; the position is saved for that display. A click made the instant the pointer arrives may still reach the app behind, as do clicks on transparent areas.")
+            note("Move the pointer onto the pet and it waves once (it waves again the next time the pointer moves onto it from an empty spot). Double-click it and it jumps in place; four quick clicks play Oops instead. Just for fun: nothing is saved and none of these means anything about Copilot.")
             if floatingPet.savedPlacement != nil {
                 Button("Reset Position") { floatingPet.resetPosition() }
                     .buttonStyle(.borderless)
@@ -472,6 +473,17 @@ struct PetManagerView: View {
                 .accessibilityValue("\(Int(floatingPet.minimumWalkDuration.rounded())) seconds")
                 .accessibilityHint("Each walk lasts at least this long; the pet walks at normal, 1.5× or double speed, so faster walks go farther. Applies from the next walk.")
                 note("Each walk lasts at least this long (2–10 s) and goes at normal, 1.5× or double speed, so faster walks cover more ground. Where the screen leaves no room for a walk that long, the pet skips that walk.")
+            }
+            Toggle("Follow mouse cursor", isOn: Binding(
+                get: { floatingPet.followsCursor },
+                set: { floatingPet.setFollowsCursor($0) }
+            ))
+            .toggleStyle(.checkbox)
+            .font(.system(size: 11))
+            .help("When you move the mouse, the desktop pet runs after the pointer on its current screen and stops a short way from it.")
+            .accessibilityHint("When you move the mouse, the desktop pet runs after the pointer on its current screen and stops a short way from it. Separate from wandering.")
+            if floatingPet.followsCursor {
+                note("When you move the mouse away from it, the pet runs after the pointer on its current screen and stops a short way off, so it never runs under the pointer. It stays on screen and never crosses to another display. Pauses while you point at, click or drag it, while a mouse button is held, during reactions, Actions, imports, a starting, stale or paused status, while hidden, and with Reduce Motion; it continues only once you move the mouse again. Where it stops is not saved (only dragging saves a position); turning this off leaves it where it is. With wandering on, wandering waits while it runs and starts again from where it stopped.")
             }
         }
         .padding(.leading, 18)
