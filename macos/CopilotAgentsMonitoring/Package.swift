@@ -27,11 +27,7 @@
 // prebuilt framework that a developer build may embed (scripts/embed-llama-runtime.sh);
 // it is never linked: `CLlamaBridge` loads only the exact private framework path
 // inside the app bundle at run time, so a build without it, and macOS 13.0-13.2,
-// simply show the engine as unavailable.
-// Process execution has one
-// narrow, opt-in exception: the optional RTK diagnostics card runs a user-approved
-// `rtk gain --all --format json` once per explicit "Refresh RTK" press (no shell,
-// minimal environment, bounded; see Sources/CAMCore/Diagnostics/). No third-party code
+// simply show the engine as unavailable. No third-party code
 // dependencies at build time: only Apple system frameworks/libraries (Foundation,
 // Darwin, CryptoKit, CoreServices/FSEvents, SQLite3, SwiftUI, AppKit, Security;
 // Compression and ImageIO for pet ZIP/spritesheet validation; FoundationModels,

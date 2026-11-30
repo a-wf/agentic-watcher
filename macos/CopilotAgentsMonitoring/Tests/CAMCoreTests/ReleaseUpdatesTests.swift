@@ -241,12 +241,16 @@ final class ReleaseUpdatesTests: XCTestCase {
         let overlongZeroFiveLabel = maximumZeroFiveLabel + "a"
         let maximumZeroFiveOneLabel = "0.5.1-" + String(repeating: "a", count: 122)
         let overlongZeroFiveOneLabel = maximumZeroFiveOneLabel + "a"
+        let maximumZeroSixLabel = "0.6.0-" + String(repeating: "a", count: 122)
+        let overlongZeroSixLabel = maximumZeroSixLabel + "a"
         XCTAssertEqual(maximumZeroFourLabel.utf8.count, 128)
         XCTAssertEqual(overlongZeroFourLabel.utf8.count, 129)
         XCTAssertEqual(maximumZeroFiveLabel.utf8.count, 128)
         XCTAssertEqual(overlongZeroFiveLabel.utf8.count, 129)
         XCTAssertEqual(maximumZeroFiveOneLabel.utf8.count, 128)
         XCTAssertEqual(overlongZeroFiveOneLabel.utf8.count, 129)
+        XCTAssertEqual(maximumZeroSixLabel.utf8.count, 128)
+        XCTAssertEqual(overlongZeroSixLabel.utf8.count, 129)
         for (name, boundary) in scripts {
             let source = try String(contentsOf: package.appendingPathComponent("scripts/\(name)"), encoding: .utf8)
             let end = try XCTUnwrap(source.range(of: boundary), "Missing safe preamble boundary for \(name)")
@@ -282,7 +286,8 @@ final class ReleaseUpdatesTests: XCTestCase {
                 "0.3.1", "0.3.1-beta.1", "0.3.2", "0.3.2-beta.1",
                 "0.4.0", "0.4.0-rc.1", maximumZeroFourLabel, "0.4.1", "0.4.1-rc.1",
                 "0.5.0", "0.5.0-rc.1", maximumZeroFiveLabel,
-                "0.5.1", "0.5.1-rc.1", maximumZeroFiveOneLabel
+                "0.5.1", "0.5.1-rc.1", maximumZeroFiveOneLabel,
+                "0.6.0", "0.6.0-rc.1", maximumZeroSixLabel
             ] {
                 let result = try run(arguments(label))
                 let core = String(label.prefix(5))
@@ -305,18 +310,24 @@ final class ReleaseUpdatesTests: XCTestCase {
                 "0.5.10", "0.5.00", "v0.5.0", "0.5.0+build.1",
                 "0.5.0-", "0.5.0-rc.01", "0.5.0-rc..1", "0.5.0-β", overlongZeroFiveLabel,
                 "0.5.2", "0.5.2-rc.1", "0.5.10-rc.1", "v0.5.1", "0.5.1-rc.1+build.1",
-                "0.5.1-", "0.5.1-rc.01", "0.5.1-rc..1", "0.5.1-β", overlongZeroFiveOneLabel
+                "0.5.1-", "0.5.1-rc.01", "0.5.1-rc..1", "0.5.1-β", overlongZeroFiveOneLabel,
+                "0.6.1", "0.6.1-rc.1", "0.6.00", "v0.6.0", "0.6.0-rc.1+build.1",
+                "0.6.0-", "0.6.0-rc.01", "0.6.0-rc..1", "0.6.0-β", overlongZeroSixLabel
             ] {
                 let result = try run(arguments(label))
                 XCTAssertEqual(result.0, 1, "\(name) must reject \(label): \(result.1)")
                 XCTAssertTrue(result.1.hasPrefix("Error:") && result.1.contains("optional ASCII SemVer prerelease"),
                               "\(name) must reject \(label) during version validation: \(result.1)")
-                XCTAssertTrue(result.1.contains("0.5.1"), "\(name) must advertise 0.5.1: \(result.1)")
+                for core in ["0.5.1", "0.6.0"] {
+                    XCTAssertTrue(result.1.contains(core), "\(name) must advertise \(core): \(result.1)")
+                }
             }
             let malformed = try run(name == "install-app.sh" ? ["--release-version"] : ["0.3.0", "extra"])
             XCTAssertEqual(malformed.0, 1, malformed.1)
             XCTAssertTrue(malformed.1.contains("Error:") || malformed.1.contains("Usage:"), malformed.1)
-            XCTAssertTrue(malformed.1.contains("0.5.1[-PRERELEASE]"), "\(name): \(malformed.1)")
+            for core in ["0.5.1", "0.6.0"] {
+                XCTAssertTrue(malformed.1.contains("\(core)[-PRERELEASE]"), "\(name): \(malformed.1)")
+            }
         }
     }
 

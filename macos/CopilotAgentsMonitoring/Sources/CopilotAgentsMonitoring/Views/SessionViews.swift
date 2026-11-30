@@ -22,10 +22,6 @@ struct SessionsSection: View {
             } else {
                 TimelineView(.periodic(from: .now, by: 5)) { context in
                     let groups = SessionSnapshot.grouped(snapshot.sessions, now: context.date)
-                    // Proven, current copilot-s RTK launch links only (empty
-                    // unless the optional card is on and its latest refresh
-                    // succeeded; expired/old publications are excluded).
-                    let rtkLinks = model.copilotSRTKSessionLinks(now: context.date)
                     LazyVStack(alignment: .leading, spacing: 8) {
                         SectionTitle(text: "Open or recently updated", trailing: "\(groups.openOrRecent.count)")
                         Text("Open or follow-up-active sub-agents, or activity within 15 min. Menu count: main sessions without shutdown, or none since a recorded resume; not running.")
@@ -37,10 +33,10 @@ struct SessionsSection: View {
                                 .font(.system(size: 11, design: .rounded))
                                 .foregroundStyle(Theme.textSecondary)
                         }
-                        sessionCards(groups.openOrRecent, now: context.date, rtkLinks: rtkLinks)
+                        sessionCards(groups.openOrRecent, now: context.date)
                         if !groups.earlier.isEmpty {
                             DisclosureGroup(isExpanded: $showEarlier) {
-                                sessionCards(groups.earlier, now: context.date, rtkLinks: rtkLinks)
+                                sessionCards(groups.earlier, now: context.date)
                                     .padding(.top, 6)
                             } label: {
                                 Text(verbatim: "Earlier sessions (\(groups.earlier.count))")
@@ -53,9 +49,7 @@ struct SessionsSection: View {
         }
     }
 
-    private func sessionCards(
-        _ sessions: [SessionSnapshot], now: Date, rtkLinks: [String: CopilotSRTKSessionLinks]
-    ) -> some View {
+    private func sessionCards(_ sessions: [SessionSnapshot], now: Date) -> some View {
         ForEach(sessions) { session in
             SessionCard(
                 session: session,
@@ -66,8 +60,7 @@ struct SessionsSection: View {
                 readFailures: $model.readFailures,
                 todayUsage: model.todayUsage(forSession: session.key, now: now),
                 accountingState: accountingState(now: now),
-                updatingBilling: model.displayedAccounting(now: now)?.lane.isUpdatingBilling ?? false,
-                rtkLaunches: rtkLinks[session.key]
+                updatingBilling: model.displayedAccounting(now: now)?.lane.isUpdatingBilling ?? false
             )
         }
     }
@@ -116,12 +109,6 @@ struct SessionCard: View {
     let todayUsage: SessionTokenUsage?
     let accountingState: SessionAccountingState
     let updatingBilling: Bool
-    /// copilot-s RTK launches whose current publications prove a link to
-    /// this exact session key; `nil` (no RTK mention at all) otherwise.
-    /// Applies to the session header only: sub-agent rows never get an RTK
-    /// mention (publications carry no sub-agent → launch proof; nothing is
-    /// inherited). A linked launch does not prove any process is running.
-    var rtkLaunches: CopilotSRTKSessionLinks? = nil
     @State private var showCompleted = false
     @State private var showReadFailures = false
     @State private var showDetails = false
@@ -273,7 +260,6 @@ struct SessionCard: View {
                     subagentSummary
                     readStateChip
                     todayUsageSummary
-                    rtkLaunchBadge
                 }
                 if let model = session.latestSelectedModel ?? session.models.first?.model {
                     Chip(text: model, symbol: "cpu", tint: Theme.textSecondary)
@@ -319,20 +305,6 @@ struct SessionCard: View {
                 .foregroundStyle(Theme.measured)
                 .lineLimit(1)
                 .help("Today's usage records for this session: \(TokenFormat.grouped(usage.counts.displayedTokens)) tokens, \(TokenFormat.calls(usage.counts.calls)), \(TokenFormat.cost(usage.cost))")
-        }
-    }
-
-    /// Compact badge only for proven copilot-s RTK launch links; renders
-    /// nothing otherwise (no "unknown" or placeholder text).
-    @ViewBuilder
-    private var rtkLaunchBadge: some View {
-        if let links = rtkLaunches, !links.runs.isEmpty {
-            Chip(text: CopilotSRTKExportPresentation.badgeText(links), symbol: "bolt.horizontal", tint: Theme.measured)
-                .help(CopilotSRTKExportPresentation.badgeHelp(
-                    links,
-                    checkedAt: links.checkedAt.formatted(date: .abbreviated, time: .shortened)
-                ))
-                .accessibilityLabel(CopilotSRTKExportPresentation.badgeText(links))
         }
     }
 
@@ -425,12 +397,7 @@ struct SessionCard: View {
     }
 
     private var accessibilitySummary: String {
-        var text = "Session \(session.resolvedTitle?.text ?? session.key), name from \(session.resolvedTitle?.source.displayName ?? "session ID"), ID \(session.key), last event \(Format.relative(session.lastEventAt, now: now)), \(Format.counted(session.invocations.count, "sub-agent")), \(session.openInvocations) open, \(session.followUpActiveInvocations) active by follow-up evidence"
-        // Only for a proven link; otherwise nothing RTK-related is said.
-        if let links = rtkLaunches, !links.runs.isEmpty {
-            text += ", \(CopilotSRTKExportPresentation.badgeText(links)) (copilot-s publication; the linked launches only, not the whole session or its sub-agents)"
-        }
-        return text
+        "Session \(session.resolvedTitle?.text ?? session.key), name from \(session.resolvedTitle?.source.displayName ?? "session ID"), ID \(session.key), last event \(Format.relative(session.lastEventAt, now: now)), \(Format.counted(session.invocations.count, "sub-agent")), \(session.openInvocations) open, \(session.followUpActiveInvocations) active by follow-up evidence"
     }
 }
 

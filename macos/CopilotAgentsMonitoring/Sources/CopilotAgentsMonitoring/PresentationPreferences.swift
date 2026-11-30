@@ -181,50 +181,15 @@ enum PresentationPreferences {
         defaults.set(data, forKey: readFailuresKey)
     }
 
-    /// Optional global RTK diagnostics card (Tokens › Home), off by default.
-    /// Only this boolean is stored: no executable path, approval or RTK data
-    /// (the latest RTK snapshot lives in memory only).
-    static let rtkDiagnosticsEnabledKey = "rtkDiagnosticsEnabled.v1"
+    /// Optional pet acknowledgment of verified sub-agent completions, off
+    /// by default. Only this boolean is stored (reactions are memory-only).
+    static let petCompletionReactionsKey = "petCompletionReactions.v1"
 
     /// `true` only for a stored boolean `true`; absent or any other value
     /// (including numeric 1/1.0, which `as? Bool` would bridge to `true`, and
     /// strings) is off. Booleans are told apart from other numbers by their
     /// CoreFoundation type ID (same check as CAMCore `JSONFields`). Loading
     /// never persists anything.
-    static func loadRTKDiagnosticsEnabled(defaults: UserDefaults = .standard) -> Bool {
-        guard let number = defaults.object(forKey: rtkDiagnosticsEnabledKey) as? NSNumber,
-              CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
-        return number.boolValue
-    }
-
-    static func saveRTKDiagnosticsEnabled(_ value: Bool, defaults: UserDefaults = .standard) {
-        defaults.set(value, forKey: rtkDiagnosticsEnabledKey)
-    }
-
-    /// Optional "copilot-s — RTK per launch" card and its session badges
-    /// (Tokens › Home), off by default and independent of the global RTK
-    /// card. Only this boolean is stored: no publication content, run or
-    /// session IDs (accepted publications live in memory only).
-    static let copilotSRTKExportEnabledKey = "copilotSRTKExportEnabled.v1"
-
-    /// Same strict rule as `loadRTKDiagnosticsEnabled`: only a stored
-    /// boolean `true` enables it. Loading never persists anything.
-    static func loadCopilotSRTKExportEnabled(defaults: UserDefaults = .standard) -> Bool {
-        guard let number = defaults.object(forKey: copilotSRTKExportEnabledKey) as? NSNumber,
-              CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
-        return number.boolValue
-    }
-
-    static func saveCopilotSRTKExportEnabled(_ value: Bool, defaults: UserDefaults = .standard) {
-        defaults.set(value, forKey: copilotSRTKExportEnabledKey)
-    }
-
-    /// Optional pet acknowledgment of verified sub-agent completions, off
-    /// by default. Only this boolean is stored (reactions are memory-only).
-    static let petCompletionReactionsKey = "petCompletionReactions.v1"
-
-    /// Same strict rule as `loadRTKDiagnosticsEnabled`: only a stored
-    /// boolean `true` enables it. Loading never persists anything.
     static func loadPetCompletionReactions(defaults: UserDefaults = .standard) -> Bool {
         guard let number = defaults.object(forKey: petCompletionReactionsKey) as? NSNumber,
               CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
@@ -257,7 +222,7 @@ enum PresentationPreferences {
     /// migrated silently to a new provider.
     static let petExpressionsKey = "petExpressions.v1"
 
-    /// Same strict rule as `loadRTKDiagnosticsEnabled`.
+    /// Same strict rule as `loadPetCompletionReactions`.
     static func loadPetExpressions(defaults: UserDefaults = .standard) -> Bool {
         guard let number = defaults.object(forKey: petExpressionsKey) as? NSNumber,
               CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }

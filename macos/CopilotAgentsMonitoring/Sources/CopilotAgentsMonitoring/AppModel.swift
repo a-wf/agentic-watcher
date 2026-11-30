@@ -204,79 +204,6 @@ final class AppModel: ObservableObject {
     /// operation publishes nothing.
     private var pricingOperation = 0
 
-    // MARK: Optional RTK diagnostics (global; data in memory only)
-
-    /// Shows the optional RTK card (Tokens › Home); persisted as
-    /// `rtkDiagnosticsEnabled.v1`, off by default. Enabling (or starting
-    /// with it enabled) only checks executable locations with `stat` calls:
-    /// RTK is launched solely by `approveRTKAndRefresh()` / `refreshRTK()`
-    /// (explicit card buttons), never by enabling, startup, tab or period
-    /// changes, Watcher scans or timers. Disabling cancels a running refresh
-    /// and forgets the approval, executable and snapshot.
-    @Published var rtkDiagnosticsEnabled: Bool {
-        didSet {
-            guard rtkDiagnosticsEnabled != oldValue else { return }
-            PresentationPreferences.saveRTKDiagnosticsEnabled(rtkDiagnosticsEnabled)
-            if rtkDiagnosticsEnabled {
-                findRTKExecutable()
-            } else {
-                resetRTKDiagnostics()
-            }
-        }
-    }
-    /// Validated (or refused) executable; `nil` until checked. Memory only.
-    @Published private(set) var rtkExecutable: RTKExecutableLookup?
-    /// The exact identity the user approved running in this app session.
-    /// Memory only; dropped whenever the executable changes.
-    @Published private(set) var rtkApproved: RTKExecutableIdentity?
-    /// Latest successful read. Memory only; kept (shown as stale) when a
-    /// later refresh fails.
-    @Published private(set) var rtkSnapshot: RTKGainSnapshot?
-    @Published private(set) var isRefreshingRTK = false
-    /// Latest refresh failure (cleared by the next success).
-    @Published private(set) var rtkRefreshError: RTKDiagnosticsError?
-    @Published private(set) var rtkFailedAt: Date?
-    private let rtkService: RTKDiagnosticsService
-    private var rtkTask: Task<Void, Never>?
-    /// Bumped per refresh, cancel, disable and shutdown: an older
-    /// completion publishes nothing.
-    private var rtkOperation = 0
-
-    // MARK: Optional copilot-s RTK per-launch publications (passive; memory only)
-
-    /// Shows the separate "copilot-s — RTK per launch" card (Tokens › Home)
-    /// and its session badges; persisted as `copilotSRTKExportEnabled.v1`,
-    /// off by default and independent of the global RTK card. While on (at
-    /// app start when persisted on, or from the moment it is turned on), an
-    /// isolated `CopilotSRTKExportMonitor` reads the toolkit's automatic
-    /// publications in `~/.copilot/copilot-s-rtk-export/v1/runs/` on its own
-    /// queue: immediately, on folder change signals and every 15 s as a
-    /// fallback. While off, nothing there is read. Nothing is executed.
-    /// Disabling (or quitting) stops the monitor and drops the snapshot;
-    /// late results are discarded by generation.
-    @Published var copilotSRTKExportEnabled: Bool {
-        didSet {
-            guard copilotSRTKExportEnabled != oldValue else { return }
-            PresentationPreferences.saveCopilotSRTKExportEnabled(copilotSRTKExportEnabled)
-            if copilotSRTKExportEnabled {
-                startCopilotSRTKMonitor()
-            } else {
-                resetCopilotSRTKExport()
-            }
-        }
-    }
-    /// Latest accepted refresh. Memory only; kept (shown as stale, and no
-    /// longer used for session badges) when a later refresh fails; replaced
-    /// by an empty snapshot when the folder is gone.
-    @Published private(set) var copilotSRTKExport: CopilotSRTKExportSnapshot?
-    /// Latest refresh failure (cleared by the next success).
-    @Published private(set) var copilotSRTKExportError: CopilotSRTKExportReadError?
-    @Published private(set) var copilotSRTKExportFailedAt: Date?
-    private var copilotSRTKMonitor: CopilotSRTKExportMonitor?
-    /// Bumped on every start, disable and quit: an older monitor's late
-    /// result publishes nothing.
-    private var copilotSRTKGeneration: UInt64 = 0
-
     private var clockObservers: [NSObjectProtocol] = []
 
     private var service: CollectorService?
@@ -300,12 +227,6 @@ final class AppModel: ObservableObject {
         self.pricingService = pricingService
         pricing = pricingService.initialSnapshot
         pricingCacheState = pricingService.initialCacheState
-        // Constructing the service launches nothing.
-        rtkDiagnosticsEnabled = PresentationPreferences.loadRTKDiagnosticsEnabled()
-        rtkService = RTKDiagnosticsService()
-        // Loading the preference reads nothing; the monitor is started at the
-        // end of init when the card is enabled.
-        copilotSRTKExportEnabled = PresentationPreferences.loadCopilotSRTKExportEnabled()
         let service = CollectorService(settings: settings) { [weak self] update in
             Task { @MainActor [weak self] in self?.apply(update) }
         }
@@ -313,12 +234,6 @@ final class AppModel: ObservableObject {
         service.start()
         requestAccounting()
         observeClockChanges()
-        // Location check only (`stat`); never launches RTK.
-        if rtkDiagnosticsEnabled { findRTKExecutable() }
-        // Optional copilot-s card: when persisted on, its isolated monitor
-        // reads the publication folder now (off the main actor) and keeps it
-        // current; when off, nothing there is read.
-        if copilotSRTKExportEnabled { startCopilotSRTKMonitor() }
     }
 
     private func apply(_ update: CollectorService.Update) {
@@ -679,179 +594,8 @@ final class AppModel: ObservableObject {
 
     func quit() {
         cancelPricingRefresh()
-        stopRTKRefresh()
-        stopCopilotSRTKMonitor()
         service?.stop()
         NSApp.terminate(nil)
-    }
-
-    // MARK: - Optional RTK diagnostics (explicit refresh only)
-
-    /// Checks RTK's default install locations (`stat` only; nothing runs).
-    func findRTKExecutable() {
-        guard rtkDiagnosticsEnabled, !isRefreshingRTK else { return }
-        setRTKExecutable(RTKExecutableValidator.locate(candidates: rtkService.defaultCandidates))
-    }
-
-    /// A path the user chose explicitly (`stat` only; nothing runs).
-    func selectRTKExecutable(path: String) {
-        guard rtkDiagnosticsEnabled, !isRefreshingRTK else { return }
-        setRTKExecutable(Self.validateRTK(path: path, userSelected: true))
-    }
-
-    /// "Find RTK" locations and the account home (display only).
-    var rtkDefaultCandidates: [String] { rtkService.defaultCandidates }
-    var rtkHomeDirectory: String? { rtkService.homeDirectory }
-
-    /// A validated executable whose exact identity has not been approved in
-    /// this app session: the card shows the consent text first.
-    var rtkNeedsApproval: Bool {
-        guard let identity = rtkExecutable?.identity else { return false }
-        return identity != rtkApproved
-    }
-
-    /// Consent given for the shown executable: approve exactly that
-    /// identity and run once.
-    func approveRTKAndRefresh() {
-        guard rtkDiagnosticsEnabled, !isRefreshingRTK, let identity = rtkExecutable?.identity else { return }
-        rtkApproved = identity
-        refreshRTK()
-    }
-
-    /// "Refresh RTK": one run of the approved executable (single flight, no
-    /// retries). `RTKDiagnosticsService` re-validates it and fails closed if
-    /// it changed. Success replaces the snapshot; failure keeps the previous
-    /// one (shown as stale) with the error.
-    func refreshRTK() {
-        guard rtkDiagnosticsEnabled, !isRefreshingRTK,
-              let approved = rtkApproved, rtkExecutable?.identity == approved else { return }
-        isRefreshingRTK = true
-        rtkOperation &+= 1
-        let operation = rtkOperation
-        let rtkService = rtkService
-        rtkTask = Task { [weak self] in
-            let result = await rtkService.refresh(approved: approved)
-            guard let self, self.rtkOperation == operation else { return }
-            self.isRefreshingRTK = false
-            self.rtkTask = nil
-            switch result {
-            case .success(let snapshot):
-                self.rtkSnapshot = snapshot
-                self.rtkRefreshError = nil
-                self.rtkFailedAt = nil
-            case .failure(let error):
-                self.rtkRefreshError = error
-                self.rtkFailedAt = Date()
-                switch error {
-                case .executableChanged, .executableUnavailable:
-                    // Fail closed: show what the path is now (`stat` only);
-                    // a changed file needs a new approval.
-                    self.rtkApproved = nil
-                    self.rtkExecutable = Self.validateRTK(path: approved.requestedPath,
-                                                          userSelected: self.rtkExecutable?.isUserSelected ?? false)
-                default:
-                    break
-                }
-            }
-        }
-    }
-
-    /// Card "Cancel": stops the running child; the previous snapshot stays.
-    func cancelRTKRefresh() {
-        guard isRefreshingRTK else { return }
-        stopRTKRefresh()
-        rtkRefreshError = .cancelled
-        rtkFailedAt = Date()
-    }
-
-    private func setRTKExecutable(_ lookup: RTKExecutableLookup) {
-        rtkExecutable = lookup
-        // Approval is bound to one exact identity; anything else drops it.
-        if lookup.identity != rtkApproved { rtkApproved = nil }
-    }
-
-    private static func validateRTK(path: String, userSelected: Bool) -> RTKExecutableLookup {
-        switch RTKExecutableValidator.validate(path: path) {
-        case .success(let identity): return .found(identity, userSelected: userSelected)
-        case .failure(let reason): return .rejected(path: path, reason: reason, userSelected: userSelected)
-        }
-    }
-
-    /// Cancel/disable/shutdown: the task is cancelled (stopping the child)
-    /// and its late completion publishes nothing.
-    private func stopRTKRefresh() {
-        rtkOperation &+= 1
-        rtkTask?.cancel()
-        rtkTask = nil
-        isRefreshingRTK = false
-    }
-
-    private func resetRTKDiagnostics() {
-        stopRTKRefresh()
-        rtkExecutable = nil
-        rtkApproved = nil
-        rtkSnapshot = nil
-        rtkRefreshError = nil
-        rtkFailedAt = nil
-    }
-
-    // MARK: - Optional copilot-s RTK per-launch publications (passive read only)
-
-    /// (Re)starts the isolated monitor with a new generation. Results arrive
-    /// on the monitor's queue and are applied on the main actor only while
-    /// enabled and for the current generation. Success replaces the whole
-    /// snapshot (publications are never merged with an earlier refresh or
-    /// summed); a failure keeps the previous snapshot as stale with the
-    /// error (no badges).
-    private func startCopilotSRTKMonitor() {
-        stopCopilotSRTKMonitor()
-        let generation = copilotSRTKGeneration
-        let monitor = CopilotSRTKExportMonitor { [weak self] result in
-            Task { @MainActor [weak self] in self?.applyCopilotSRTK(result, generation: generation) }
-        }
-        copilotSRTKMonitor = monitor
-        monitor.start()
-    }
-
-    private func applyCopilotSRTK(_ result: CopilotSRTKExportMonitor.Outcome, generation: UInt64) {
-        guard generation == copilotSRTKGeneration, copilotSRTKExportEnabled, copilotSRTKMonitor != nil else { return }
-        switch result {
-        case .success(let snapshot):
-            copilotSRTKExport = snapshot
-            copilotSRTKExportError = nil
-            copilotSRTKExportFailedAt = nil
-        case .failure(.cancelled):
-            break
-        case .failure(let error):
-            copilotSRTKExportError = error
-            copilotSRTKExportFailedAt = Date()
-        }
-    }
-
-    /// Session badges: current, confirmed publications per exact session
-    /// key, only while enabled and after a successful latest refresh
-    /// (`CopilotSRTKSessionBadges`); otherwise empty, so session and
-    /// sub-agent rows show no RTK mention.
-    func copilotSRTKSessionLinks(now: Date) -> [String: CopilotSRTKSessionLinks] {
-        guard copilotSRTKExportEnabled else { return [:] }
-        return CopilotSRTKSessionBadges.links(
-            snapshot: copilotSRTKExport, latestRefreshSucceeded: copilotSRTKExportError == nil, now: now
-        )
-    }
-
-    /// Disable/quit: the monitor stops (no further reads) and any late
-    /// result is discarded by generation.
-    private func stopCopilotSRTKMonitor() {
-        copilotSRTKGeneration &+= 1
-        copilotSRTKMonitor?.stop()
-        copilotSRTKMonitor = nil
-    }
-
-    private func resetCopilotSRTKExport() {
-        stopCopilotSRTKMonitor()
-        copilotSRTKExport = nil
-        copilotSRTKExportError = nil
-        copilotSRTKExportFailedAt = nil
     }
 }
 

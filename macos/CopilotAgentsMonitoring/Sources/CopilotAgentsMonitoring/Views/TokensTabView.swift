@@ -125,19 +125,6 @@ struct TokensTabView: View {
                 if destination == nil, model.tokensView == .home || model.tokensView == .models {
                     ModelPricingCard(model: model)
                 }
-                // Optional, off by default (Settings): global RTK figures,
-                // separate from every Copilot value above. Mounting it
-                // never runs RTK; only its explicit buttons do.
-                if destination == nil, model.tokensView == .home, model.rtkDiagnosticsEnabled {
-                    RTKDiagnosticsCard(model: model)
-                }
-                // Optional, off by default (Settings), independent of the
-                // global card: per-launch figures from the copilot-s
-                // publications (read by AppModel's isolated monitor while the
-                // setting is on). Mounting the card reads and runs nothing.
-                if destination == nil, model.tokensView == .home, model.copilotSRTKExportEnabled {
-                    CopilotSRTKExportCard(model: model)
-                }
             }
             .padding(14)
         }

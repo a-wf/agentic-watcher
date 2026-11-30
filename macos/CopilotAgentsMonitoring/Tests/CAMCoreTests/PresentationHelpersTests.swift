@@ -57,7 +57,6 @@ final class PresentationHelpersTests: XCTestCase {
 
         extension InvocationRow {
             func checkedModelLabel() -> String { modelLabel }
-            func checkedTitleAccessibility() -> String { titleAccessibility }
         }
 
         """).write(to: probe, atomically: true, encoding: .utf8)
@@ -83,9 +82,6 @@ final class PresentationHelpersTests: XCTestCase {
         guard compiler.terminationStatus == 0 else { return }
         let checks = Process()
         checks.executableURL = binary
-        // One real automatic per-launch producer publication, not the removed
-        // manual multi-run export. The parent is proven; children remain unmarked.
-        checks.arguments = [CopilotSExportFixture.url.path]
         try checks.run()
         checks.waitUntilExit()
         XCTAssertEqual(checks.terminationStatus, 0, "InvocationRow model checks failed; see assertion output")
