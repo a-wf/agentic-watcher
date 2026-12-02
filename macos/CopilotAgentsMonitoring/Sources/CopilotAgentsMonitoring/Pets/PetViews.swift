@@ -2,9 +2,11 @@ import AppKit
 import CAMCore
 import SwiftUI
 
-/// Header button between Tokens and Pin: the selected pet at calm rest,
-/// with bounded live acknowledgments (and, above Discreet, an occasional
-/// meaningless 3–10 s resting cue), all checked on the header's existing
+/// Header button between Tokens and Pin: the selected pet, looping the
+/// factual activity pose while Copilot activity lasts (Work, Review,
+/// Plan/Test, Input requested) and otherwise at calm rest, with queued
+/// finite Copilot reactions (and, above Discreet, an occasional
+/// meaningless 3–10 s resting cue at rest), all checked on the header's existing
 /// 1 s timeline and snapshot changes, or a paw symbol. It animates
 /// only while the menu-bar popover is open and Reduce Motion is off; with
 /// Reduce Motion the first frame of the row is shown. The optional floating
@@ -25,6 +27,7 @@ struct PetHeaderButton: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.petActivityLog) private var activityLog
     @Environment(\.petAmbientIdleLease) private var idleLease
+    @Environment(\.petQueueBoard) private var queueBoard
     @State private var rhythm = PetHeaderRhythm()
 
     static let size = CGSize(width: 22, height: 24)
@@ -38,7 +41,8 @@ struct PetHeaderButton: View {
                 sheet: pets.displaySheet, state: PetVisualRhythm.restState(for: presentation.state),
                 animate: pets.popoverVisible && !reduceMotion,
                 acknowledgment: rhythm.displayedCue,
-                resuming: rhythm.resumingCue
+                resuming: rhythm.resumingCue,
+                isHealth: presentation.isHealth
             )
             .frame(width: Self.size.width, height: Self.size.height)
             .modifier(PetExpressionAccent(
@@ -50,6 +54,14 @@ struct PetHeaderButton: View {
             .overlay(alignment: .topTrailing) {
                 if pets.needsAttention {
                     Circle().fill(Theme.warning).frame(width: 6, height: 6).accessibilityHidden(true)
+                }
+            }
+            // One-letter source badge (C Copilot, P Pet); the full source is
+            // in the help text and the button's accessibility label.
+            .overlay(alignment: .bottomLeading) {
+                let shown = rhythm.provenance(presentation: presentation, at: now)
+                if pets.displaySheet != nil, !shown.compactBadge.isEmpty {
+                    PetProvenanceBadge(text: shown.compactBadge, accessibilityText: nil, fontSize: 6.5)
                 }
             }
             .contentShape(Rectangle())
@@ -67,7 +79,10 @@ struct PetHeaderButton: View {
                            ? "Returns to the Agents page."
                            : "Shows the Pets page: load, select, hide or remove pets.")
         .onAppear { observeRhythm(canAnimate: false) }
-        .onDisappear { rhythm.disappear(now: Date(), log: activityLog, idleLease: idleLease) }
+        .onDisappear {
+            rhythm.disappear(now: Date(), log: activityLog, idleLease: idleLease)
+            queueBoard?.updateHeader(nil)
+        }
         .onChange(of: model.snapshot?.generatedAt) { _ in observeRhythm(canAnimate: canAnimate) }
         .onChange(of: pets.popoverVisible) { _ in observeRhythm(canAnimate: false) }
         .onChange(of: pets.library.selectedID) { _ in observeRhythm(canAnimate: false) }
@@ -78,7 +93,7 @@ struct PetHeaderButton: View {
         .onChange(of: model.petCompletionReactions) { _ in observeRhythm(canAnimate: canAnimate) }
         // The existing 1 s header timeline only advances time (an unchanged
         // snapshot yields no events): it retires ended cues, hands a held
-        // event over after ambient's 3 s and checks ambient. A frequency
+        // queued reaction over at ambient's cycle end and checks ambient. A frequency
         // change restarts the ambient wait.
         .onChange(of: now) { _ in observeRhythm(canAnimate: canAnimate) }
         .onChange(of: model.petReactionFrequency) { _ in observeRhythm(canAnimate: canAnimate) }
@@ -92,14 +107,19 @@ struct PetHeaderButton: View {
         // The header's periodic text date can precede an arriving snapshot.
         // Acceptance uses actual arrival time; animation still uses its timeline.
         let date = Date()
+        let presentation = Self.presentation(model: model, now: date)
         rhythm.observe(
-            Self.rhythmSnapshot(model: model), factualState: Self.presentation(model: model, now: date).state,
+            Self.rhythmSnapshot(model: model), factualState: presentation.state,
+            statusIsHealth: presentation.isHealth,
             completionReactions: model.petCompletionReactions, canAnimate: canAnimate, now: date,
-            reactionCooldown: model.petReactionFrequency.cooldown,
             minimumReactionDuration: model.petMinimumReactionDuration,
             ambientInterval: model.petReactionFrequency.ambientInterval,
+            decorativeSpacing: model.petReactionFrequency.decorativeSpacing,
             log: activityLog, idleLease: idleLease
         )
+        // The actual scheduler state for the Pets page (nil: not shown).
+        let shown = pets.popoverVisible && pets.displaySheet != nil
+        queueBoard?.updateHeader(shown ? rhythm.rhythm.queueSnapshot(at: date) : nil)
     }
 
     static func rhythmSnapshot(model: AppModel) -> PetExpressionSnapshot? {
@@ -122,7 +142,8 @@ struct PetHeaderButton: View {
         guard let pet = pets.library.selected, pets.library.showsPet else {
             return "Pets: \(presentation.headline). Click to load or choose a pet."
         }
-        return "\(pet.displayName): \(presentation.headline) — \(presentation.detail)"
+        let shown = rhythm.provenance(presentation: presentation, at: now).label
+        return "\(pet.displayName): \(presentation.headline) — \(presentation.detail)\nAnimation: \(shown)"
     }
 
     private func accessibilityText(_ presentation: PetActivityPresentation) -> String {
@@ -130,7 +151,8 @@ struct PetHeaderButton: View {
         guard let pet = pets.library.selected, pets.library.showsPet else {
             return "Pets, no pet shown, watcher \(presentation.headline)\(attention)"
         }
-        return "Pet \(pet.displayName), watcher \(presentation.headline)\(attention). \(presentation.detail)"
+        let shown = rhythm.provenance(presentation: presentation, at: now).label
+        return "Pet \(pet.displayName), watcher \(presentation.headline)\(attention), animation: \(shown). \(presentation.detail)"
     }
 }
 
@@ -158,25 +180,40 @@ struct PetHeaderRhythm {
     var displayedCue: PetVisualAcknowledgment? { rhythm.displayedCue }
     var resumingCue: PetVisualAcknowledgment? { rhythm.resumingCue }
 
+    /// What the header animates at `date`: a Copilot reaction, spontaneous
+    /// resting life, the looping Copilot activity pose (with its source) or
+    /// nothing.
+    func provenance(presentation: PetActivityPresentation, at date: Date) -> PetShownProvenance {
+        if presentation.isHealth { return .none }
+        if let event = rhythm.acknowledgment, event.state(at: date) != nil { return .copilot(.sessionLog) }
+        if let ambient = rhythm.ambient, ambient.state(at: date) != nil { return .pet }
+        if presentation.isActivity, let source = presentation.source { return .copilot(source) }
+        return .none
+    }
+
     @MainActor
     mutating func observe(
-        _ snapshot: PetExpressionSnapshot?, factualState: PetAnimationState,
+        _ snapshot: PetExpressionSnapshot?, factualState: PetAnimationState, statusIsHealth: Bool,
         completionReactions: Bool, canAnimate: Bool, now: Date,
-        reactionCooldown: TimeInterval,
         minimumReactionDuration: TimeInterval = PetReactionDuration.standard,
         ambientInterval: TimeInterval?,
+        decorativeSpacing: TimeInterval = 0,
         log: PetActivityLogStore?,
         idleLease: PetAmbientIdleLease? = nil,
         random: (ClosedRange<Double>) -> Double = { Double.random(in: $0) }
     ) {
+        // One decorative clock for the header: a local-model accent drawn
+        // here since the last check (charged to the lease) counts too.
+        if let start = idleLease?.decorativeStart(of: .header) { rhythm.noteDecorativeStart(at: start) }
         rhythm.observe(
-            snapshot, factualState: factualState, completionReactions: completionReactions,
-            canAnimate: canAnimate, now: now, reactionCooldown: reactionCooldown,
+            snapshot, factualState: factualState, statusIsHealth: statusIsHealth,
+            completionReactions: completionReactions, canAnimate: canAnimate, now: now,
             minimumReactionDuration: minimumReactionDuration
         )
         rhythm.observeAmbient(
             interval: ambientInterval, factualState: factualState, canAnimate: canAnimate, now: now,
             idleAllowed: idleLease?.allowsIdle(for: .header, at: now) ?? true,
+            minimumDecorativeSpacing: decorativeSpacing,
             random: random
         )
         idleLease?.update(.header, rhythm: rhythm, at: now)
@@ -198,23 +235,55 @@ struct PetHeaderRhythm {
     }
 }
 
-/// Calm Idle is a static first frame, not a fake sleep row. Live cues and
-/// the optional ambient Idle cue loop their row from their own (virtual)
-/// start for their bounded duration (the timeline runs only while a cue
-/// value is set); a paused ambient cue (`resuming`) takes over exactly when
-/// the event cue ends. Health/intentional locomotion keep their rows.
+/// Small, unobtrusive text badge naming what a pet animates now (Copilot,
+/// Pet, Mouse, …): text on a neutral capsule, never colour alone. With
+/// `accessibilityText` it is its own accessibility element; nil hides it
+/// (the surrounding control already says the same).
+struct PetProvenanceBadge: View {
+    let text: String
+    let accessibilityText: String?
+    let fontSize: CGFloat
+
+    var body: some View {
+        let badge = Text(verbatim: text)
+            .font(.system(size: fontSize, weight: .semibold, design: .rounded))
+            .lineLimit(1)
+            .minimumScaleFactor(0.6)
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, fontSize * 0.45)
+            .padding(.vertical, fontSize * 0.1)
+            .background(Capsule().fill(Color.black.opacity(0.55)))
+        if let accessibilityText {
+            badge
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(accessibilityText)
+        } else {
+            badge.accessibilityHidden(true)
+        }
+    }
+}
+
+/// Calm Idle is a static first frame, not a fake sleep row. Continuous
+/// activity rows (and health/locomotion rows) loop on the wall-clock phase,
+/// so fresh evidence of the same activity never restarts them. Finite cues
+/// and the optional ambient Idle cue loop their row from their own
+/// (virtual) start for their whole-cycle duration (the timeline runs only
+/// while a cue or a non-Idle row is set); a paused ambient cue (`resuming`)
+/// takes over exactly when the reaction ends. A health row (`isHealth`)
+/// hides every cue.
 struct PetSpriteView: View {
     let sheet: PetSpriteSheet?
     let state: PetAnimationState
     let animate: Bool
     var acknowledgment: PetVisualAcknowledgment? = nil
     var resuming: PetVisualAcknowledgment? = nil
+    var isHealth: Bool = false
 
     var body: some View {
         if let sheet {
             if animate && (state != .idle || acknowledgment != nil || resuming != nil) {
                 TimelineView(.animation(minimumInterval: 1.0 / 20, paused: false)) { context in
-                    if state != .waiting, state != .failed,
+                    if !isHealth,
                        let cue = [acknowledgment, resuming].compactMap({ $0 })
                            .first(where: { $0.state(at: context.date) != nil }) {
                         frame(sheet, state: cue.row, index: cue.frameIndex(at: context.date))
@@ -257,13 +326,19 @@ struct PetPageView: View {
     @EnvironmentObject private var expressions: PetExpressionController
     /// Passed on unobserved; only the log section observes it.
     @Environment(\.petActivityLog) private var activityLog
+    /// Unobserved; read on this page's one-second refresh.
+    @Environment(\.petQueueBoard) private var queueBoard
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             PetManagerView(
                 model: model, pets: pets, floatingPet: floatingPet, expressions: expressions,
                 presentation: PetHeaderButton.presentation(model: model, now: context.date),
-                activityLog: activityLog
+                activityLog: activityLog,
+                queue: .init(
+                    desktop: floatingPet.reactionQueueSnapshot(at: context.date),
+                    header: queueBoard?.header, now: context.date
+                )
             )
         }
     }
@@ -280,6 +355,14 @@ struct PetManagerView: View {
     let presentation: PetActivityPresentation
     /// The shared activity log shown under Actions (nil: section omitted).
     var activityLog: PetActivityLogStore? = nil
+    /// Actual scheduler states for the read-only queue view (nil: omitted).
+    var queue: QueueState? = nil
+
+    struct QueueState {
+        let desktop: PetReactionQueueSnapshot?
+        let header: PetReactionQueueSnapshot?
+        let now: Date
+    }
     @State private var pendingRemoval: String?
 
     var body: some View {
@@ -291,6 +374,12 @@ struct PetManagerView: View {
                 current
                 Divider().overlay(Theme.stroke)
                 PetActionsSection(floatingPet: floatingPet)
+                if let queue {
+                    Divider().overlay(Theme.stroke)
+                    PetReactionQueueSection(
+                        desktop: queue.desktop, header: queue.header, presentation: presentation, now: queue.now
+                    )
+                }
                 if let activityLog {
                     Divider().overlay(Theme.stroke)
                     PetActivityLogSection(store: activityLog)
@@ -316,7 +405,8 @@ struct PetManagerView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 10) {
                 PetSpriteView(
-                    sheet: pets.displaySheet, state: PetVisualRhythm.restState(for: presentation.state), animate: false
+                    sheet: pets.displaySheet, state: PetVisualRhythm.restState(for: presentation.state), animate: false,
+                    isHealth: presentation.isHealth
                 )
                     .frame(width: 48, height: 52)
                     .accessibilityHidden(true)
@@ -327,6 +417,16 @@ struct PetManagerView: View {
                         .font(.system(size: 11, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
                     Text(verbatim: presentation.detail)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Theme.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    // Provenance as text (never colour alone): the status
+                    // source and what the desktop pet animates now.
+                    Text(verbatim: "Status source: \(presentation.source?.label ?? "none") · Desktop pet now: \(floatingPet.isShowing ? floatingPet.shownProvenance(at: Date()).label : "not shown")")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: (model.snapshot?.petActivity.native ?? .absent).summaryText)
                         .font(.system(size: 10.5))
                         .foregroundStyle(Theme.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -341,7 +441,7 @@ struct PetManagerView: View {
             .font(.system(size: 11))
             .disabled(pets.isBusy)
             VStack(alignment: .leading, spacing: 4) {
-                Text("Reaction frequency").font(.system(size: 11))
+                Text("Resting life frequency").font(.system(size: 11))
                 HStack(spacing: 8) {
                     Text("Discreet").font(.system(size: 10.5))
                         .accessibilityHidden(true)
@@ -349,14 +449,14 @@ struct PetManagerView: View {
                         get: { model.petReactionFrequency.level },
                         set: { model.petReactionFrequency = PetReactionFrequency(level: $0) }
                     ), in: 0...2, step: 1)
-                    .accessibilityLabel("Pet reaction frequency")
+                    .accessibilityLabel("Pet resting life frequency")
                     .accessibilityValue(model.petReactionFrequency.accessibilityValue)
-                    .accessibilityHint("Adjusts the minimum gap between brief reactions to fresh Copilot activity in the header and on the desktop. Above Discreet the pet also stirs at rest now and then; that resting animation is not activity. Neither changes status, creates activity or affects how often the watcher scans.")
+                    .accessibilityHint("Adjusts only the pet's decorative life: decorative animations start at least 15, 8 or 6 seconds apart, and above Discreet it stirs at rest now and then; that resting animation is not activity. Copilot activity and reactions are never throttled by it. It does not change status, create activity or affect how often the watcher scans.")
                     Text("Frequent").font(.system(size: 10.5))
                         .accessibilityHidden(true)
                 }
-                .help("Activity reactions play only for fresh Copilot activity, with at least 15 seconds (Discreet), 8 seconds (Moderate) or 6 seconds (Frequent) between starts. Resting animation: none at Discreet; 3 to 10 seconds at most about every 45 seconds (Moderate) or 20 seconds (Frequent), only while the pet is visible. At Frequent with \"Let the pet wander\" on, the desktop pet instead comes alive every 6 to 10 seconds, about half the time with a short walk. Polling fallback in Settings is separate.")
-                note("Events while hidden, during a reaction, or during the cooldown never replay. Moderate and Frequent also add a 3–10 second resting animation now and then. A reaction may pause it after its first 3 seconds; it then continues where it left off. Discreet keeps rest still.")
+                .help("Decorative life only: decorative animations (resting animation, spontaneous gestures, local-model touches) start at least 15 seconds (Discreet), 8 seconds (Moderate) or 6 seconds (Frequent) apart. Resting animation: none at Discreet; 3 to 10 seconds at most about every 45 seconds (Moderate) or 20 seconds (Frequent), only while the pet is visible and Copilot shows no ongoing activity. At Frequent with \"Let the pet wander\" on, the desktop pet instead comes alive every 6 to 10 seconds, about half the time with a short walk. Copilot activity loops for as long as it lasts and Copilot reactions wait in order; neither is throttled by this setting. Polling fallback in Settings is separate.")
+                note("Ongoing Copilot work, review and plan/test loop while they last. Reactions (a sub-agent finishing, when on) wait in order, up to 50 for at most 60 s each, so not all may play; hidden surfaces and history never replay. Decorative animations start at least 15/8/6 s apart; Moderate and Frequent add a 3–10 second resting animation at rest only. Discreet keeps rest still. Nothing is cut midway except for safety (hidden, Reduce Motion, dragging, a status problem).")
             }
             Stepper(
                 value: Binding(
@@ -371,15 +471,15 @@ struct PetManagerView: View {
             }
             .accessibilityLabel("Shortest reaction")
             .accessibilityValue("\(Int(model.petMinimumReactionDuration.rounded())) seconds")
-            .accessibilityHint("Sets the duration of the next Copilot activity reaction in the header and on the desktop, unless interrupted.")
-            note("Applies to the next Copilot activity reaction in the header and on the desktop (3–30 s). Does not change resting animations or Actions previews.")
+            .accessibilityHint("Sets the minimum length of each Copilot reaction in the header and on the desktop; it then finishes its current animation cycle.")
+            note("Minimum length of each Copilot reaction in the header and on the desktop (3–30 s), completed to a whole animation cycle (e.g. 5 s of jumps → 5.04 s). Ongoing activity has no limit. Does not change resting animations or Actions previews.")
             Toggle("React when a sub-agent finishes", isOn: $model.petCompletionReactions)
                 .toggleStyle(.checkbox)
                 .font(.system(size: 11))
-                .help("The pet may jump once for a fresh verified sub-agent completion. Working status stays unchanged.")
+                .help("The pet jumps for each fresh verified sub-agent completion, in order. Working status stays unchanged.")
                 .accessibilityHint("Briefly acknowledges a verified sub-agent completion seen while the watcher is running. It never means a session is done.")
             if model.petCompletionReactions {
-                note("Only fresh completions logged while the watcher is running and caught up count (never history, restarts or re-reads). A single jump acknowledges that sub-agent, not overall success; Working text stays factual. Hidden surfaces and events during the selected visual cooldown do not replay.")
+                note("Only fresh completions logged while the watcher is running and caught up count (never history, restarts or re-reads). Each one queues one reaction (up to 50 waiting, at most 60 s each, so not all may play) that acknowledges that sub-agent, not overall success; Working text stays factual. Hidden surfaces do not replay.")
             }
             if let localModels = expressions.localModels {
                 PetExpressionSettingsView(expressions: expressions, localModels: localModels)

@@ -9,6 +9,87 @@ import XCTest
 // No AppModel, GUI, collector service, actual logs or model/network service.
 final class PetExpressionControllerC1Tests: XCTestCase {
     @MainActor
+    func testHeaderAmbientGateAppliesToShownAccentAndFocusFallbackButNotHiddenHeaderOrDesktopPair() async throws {
+        for scenario in ["visibleAccent", "hiddenAccent", "pairedFocus", "visibleFallback", "hiddenFallback"] {
+            let lease = PetAmbientIdleLease()
+            let sink = ChoiceAnimationSink(acceptsAnimation: !scenario.hasSuffix("Fallback"))
+            let choices = ControlledChoiceRequester()
+            let h = ExpressionControllerHarness(
+                choiceRequester: { query, prompt in await choices.request(query, prompt) },
+                animationSink: sink, headerLease: lease
+            )
+            let origin = h.clock
+            var header = PetHeaderRhythm()
+            func frame(_ seconds: TimeInterval) {
+                header.observe(nil, factualState: .idle, statusIsHealth: false, completionReactions: false,
+                               canAnimate: true, now: origin.addingTimeInterval(seconds), ambientInterval: 20,
+                               decorativeSpacing: 6, log: nil, idleLease: lease, random: { _ in 3 })
+            }
+            for time in [0.0, 5, 10, 15, 20] { frame(time) }
+            let ambient = try XCTUnwrap(header.displayedCue)
+            XCTAssertEqual(ambient.startedAt, origin.addingTimeInterval(20))
+            XCTAssertEqual(ambient.row, .idle)
+            h.headerVisible = !scenario.hasPrefix("hidden")
+            h.publish()
+            await drainExpressionTasks()
+            h.advance(24)
+            h.publish([.workStarted])
+            await drainExpressionTasks()
+            let focus = scenario == "pairedFocus" || scenario.hasSuffix("Fallback")
+            choices.reply(0, .init(expression: focus ? .focus : .nod, animation: focus ? .work : .none))
+            await drainExpressionTasks()
+            switch scenario {
+            case "visibleAccent", "visibleFallback":
+                XCTAssertNil(h.controller.headerOverlay, scenario)
+                XCTAssertNil(h.content.expression, scenario)
+            case "pairedFocus":
+                XCTAssertNotNil(sink.active, "the visible header cannot block a pose only the desktop shows")
+                sink.start(at: h.clock)
+                XCTAssertEqual(h.content.expression?.expression, .focus)
+                XCTAssertNil(h.controller.headerOverlay)
+            default:
+                XCTAssertEqual(h.controller.headerOverlay?.expression, focus ? .focus : .nod)
+            }
+            XCTAssertEqual(lease.decorativeStart(of: .header), ambient.startedAt,
+                           "blocked or desktop-only accents must not alter the header time")
+            choices.replyAll()
+            await h.finish()
+        }
+    }
+
+    @MainActor
+    func testActualVisibleHeaderAccentDefersAmbientUntilSpacingBoundary() async throws {
+        let lease = PetAmbientIdleLease()
+        let h = ExpressionControllerHarness(headerLease: lease)
+        h.headerVisible = true
+        let origin = h.clock
+        var header = PetHeaderRhythm()
+        func frame(_ seconds: TimeInterval) {
+            header.observe(nil, factualState: .idle, statusIsHealth: false, completionReactions: false,
+                           canAnimate: true, now: origin.addingTimeInterval(seconds), ambientInterval: 20,
+                           decorativeSpacing: 6, log: nil, idleLease: lease, random: { _ in 3 })
+        }
+        for time in [0.0, 5, 10, 15] { frame(time) }
+        h.publish()
+        await drainExpressionTasks()
+        h.advance(17)
+        h.publish([.workStarted])
+        await drainExpressionTasks()
+        h.requests.reply(0, .nod)
+        await drainExpressionTasks()
+        XCTAssertEqual(h.controller.headerOverlay?.expression, .nod)
+        XCTAssertEqual(lease.decorativeStart(of: .header), h.clock)
+        XCTAssertNil(lease.decorativeStart(of: .desktop), "the two surfaces have independent pacing")
+        for seconds in [20.0, 22.999] {
+            frame(seconds)
+            XCTAssertNil(header.displayedCue, "model accent at +17 prevents earlier ambient start")
+        }
+        frame(23)
+        XCTAssertEqual(try XCTUnwrap(header.displayedCue).startedAt, origin.addingTimeInterval(23))
+        await h.finish()
+    }
+
+    @MainActor
     func testInjectedChoiceRequesterUsesSameAnonymousPromptAcrossProviderSelectionsAndRejectsInvalidAnimation() async {
         var prompts: [String] = []
         for provider in [PetExpressionProvider.appleIntelligence, .integratedQwen, .legacyOllama] {
@@ -1019,6 +1100,7 @@ private final class ExpressionControllerHarness {
     private let origin = Date(timeIntervalSince1970: 1_794_312_000)
     var clock = Date(timeIntervalSince1970: 1_794_312_000)
     var visible = true
+    var headerVisible = false
     var dragging = false
     var allowsAccent = true
     var completions = true
@@ -1031,7 +1113,8 @@ private final class ExpressionControllerHarness {
     init(
         enabled: Bool = true, requester external: PetExpressionRequester? = nil, injectRequester: Bool = true,
         choiceRequester: PetExpressionChoiceRequester? = nil, animationSink: PetModelAnimationSink? = nil,
-        activityLog: PetActivityLogStore? = nil, random: @escaping (ClosedRange<Double>) -> Double = { $0.lowerBound }
+        activityLog: PetActivityLogStore? = nil, headerLease: PetAmbientIdleLease? = nil,
+        random: @escaping (ClosedRange<Double>) -> Double = { $0.lowerBound }
     ) {
         defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
@@ -1046,7 +1129,14 @@ private final class ExpressionControllerHarness {
                 surfaceVisible: { [weak self] in self?.visible ?? false },
                 dragging: { [weak self] in self?.dragging ?? true },
                 statusAllowsAccent: { [weak self] _ in self?.allowsAccent ?? false },
-                changes: changes.eraseToAnyPublisher()
+                changes: changes.eraseToAnyPublisher(),
+                headerAllowsDecorativeStart: { [weak self] now in
+                    guard self?.headerVisible == true, let headerLease else { return true }
+                    return headerLease.allowsDecorativeStart(.header, at: now, spacing: 6)
+                },
+                noteHeaderDecorativeStart: { [weak self] now in
+                    if self?.headerVisible == true { headerLease?.noteDecorativeStart(.header, at: now) }
+                }
             ),
             floatingContent: content,
             requester: injectRequester ? (external ?? { event, prompt in await requests.request(event, prompt) }) : nil,

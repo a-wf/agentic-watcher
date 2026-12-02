@@ -167,7 +167,9 @@ final class FloatingPetInteractionView: NSView {
 
 /// Shared calm rest/live cue renderer, filling the panel (aspect-fit).
 /// Reduce Motion and occlusion suppress cues, their drawings and the drag
-/// motion. No SwiftUI hit testing; pointer handling and factual roaming
+/// motion. A small text badge at the bottom names what is animating now
+/// (Copilot · Live/Log, Pet, Mouse, You, Model; nothing at rest), drawn and
+/// read by VoiceOver as text (never colour alone), never hit-tested. No SwiftUI hit testing; pointer handling and factual roaming
 /// eligibility remain with AppKit (its mask undoes the same drag-motion
 /// transform and never includes a drawing). Cues and drawings hide while
 /// the pet is carried (an actual drag), not during a click.
@@ -181,7 +183,7 @@ struct FloatingPetView: View {
             // schedule has a single entry and the transform is identity.
             let motion = reduceMotion || content.isOccluded ? nil : content.dragMotion
             let showsCues = !reduceMotion && !content.isOccluded && !content.isCarried
-                && content.sheet != nil && content.state != .waiting && content.state != .failed
+                && content.sheet != nil && !content.isHealthRow
             // The accent is evaluated on the paired pose's own timeline (its
             // start and end), so a Focus target and its pose switch together.
             TimelineView(.explicit(content.expressionDates)) { accentContext in
@@ -189,7 +191,8 @@ struct FloatingPetView: View {
                     PetSpriteView(
                         sheet: content.sheet, state: content.state, animate: !reduceMotion && !content.isOccluded,
                         acknowledgment: content.isCarried ? nil : content.acknowledgment,
-                        resuming: content.isCarried ? nil : content.resumingCue
+                        resuming: content.isCarried ? nil : content.resumingCue,
+                        isHealth: content.isHealthRow
                     )
                         .frame(width: geometry.size.width, height: geometry.size.height)
                         .transformEffect(motion?.swiftUITransform(at: context.date) ?? .identity)
@@ -213,9 +216,18 @@ struct FloatingPetView: View {
                         symbolSize: max(10, geometry.size.width * 0.18), bobHeight: 3
                     ))
             }
+            .accessibilityHidden(true)
+            .overlay(alignment: .bottom) {
+                if content.sheet != nil, !content.isCarried, !content.provenance.badge.isEmpty {
+                    PetProvenanceBadge(
+                        text: content.provenance.badge,
+                        accessibilityText: "Desktop pet animation: \(content.provenance.label)",
+                        fontSize: max(7, min(11, geometry.size.width * 0.085))
+                    )
+                }
+            }
         }
         .allowsHitTesting(false)
-        .accessibilityHidden(true)
     }
 }
 

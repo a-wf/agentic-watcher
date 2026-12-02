@@ -11,22 +11,25 @@ import SwiftUI
 // hidden).
 //
 // Visual priority (documented in the coordinator and README):
-// - An Actions preview never starts while a verified Copilot event cue is
-//   playing, while another preview plays (no queue, no overlap) or under
-//   startup/stale/paused health rows.
+// - An Actions preview never starts while a Copilot reaction, the Oops or a
+//   pointer cue is playing, while another preview plays (no overlap) or
+//   under startup/stale/paused health rows; a decorative cue (resting life,
+//   gesture, local-model pose) first finishes its current sprite cycle and
+//   the preview starts then. It plays at least 3 s, ending on a whole cycle.
 // - Once started it outranks automatic life: wandering pauses, ambient
-//   resting animation is cleared, and fresh events arriving meanwhile are
-//   consumed without a cue (never held or replayed later; the event cooldown
-//   is untouched). Factual status, completion text, the header pet and
+//   resting animation is cleared, and Copilot reactions arriving meanwhile
+//   wait in the reaction queue (within its 60 s limit; nothing is replayed
+//   from history). Factual status, completion text, the header pet and
 //   local-model requests are unaffected.
-// - It plays for exactly `duration` unless an immediate suppression ends it
-//   first (hidden, occluded, hovered or dragged, Reduce Motion, busy import,
+// - It plays for its whole-cycle `playDuration` unless an immediate
+//   (safety) suppression ends it first (hidden, occluded, hovered or dragged, Reduce Motion, busy import,
 //   new sheet, display/placement change, health row); an ended preview is
 //   never resumed.
 
 /// One running Actions preview.
 struct FloatingPetManualAction: Equatable {
-    /// Every preview plays for exactly this long (like an event cue).
+    /// Every preview plays at least this long, then completes the sprite
+    /// cycle it is in (`playDuration`; never a truncated cycle).
     static let duration: TimeInterval = 3
     /// Run left / Run right speed, points per second (about 120 pt in 3 s).
     static let runSpeed: CGFloat = 40
@@ -55,7 +58,10 @@ struct FloatingPetManualAction: Equatable {
         movedUntil = startedAt
     }
 
-    var endsAt: Date { startedAt.addingTimeInterval(Self.duration) }
+    /// At least `duration`, rounded up to whole cycles of the row.
+    var playDuration: TimeInterval { PetVisualRhythm.finiteDuration(for: row, minimum: Self.duration) }
+
+    var endsAt: Date { startedAt.addingTimeInterval(playDuration) }
 
     /// Only Run left / Run right move the pet; every other row plays in place.
     var direction: FloatingPetLocomotion? {
@@ -66,10 +72,10 @@ struct FloatingPetManualAction: Equatable {
         }
     }
 
-    /// The row looped from `startedAt` for exactly `duration` by the shared
+    /// The row looped from `startedAt` for `playDuration` by the shared
     /// sprite timeline (it stops showing at the end even before any check).
     var cue: PetVisualAcknowledgment {
-        PetVisualAcknowledgment(row: row, startedAt: startedAt, duration: Self.duration)
+        PetVisualAcknowledgment(row: row, startedAt: startedAt, duration: playDuration)
     }
 
     func isPlaying(at date: Date) -> Bool {
@@ -104,6 +110,13 @@ struct FloatingPetManualAction: Equatable {
     /// the requested direction, by at most `speed * maximumStep`, never past
     /// `endsAt`; at an edge it stays put (no reversal, no jump). In-place rows
     /// and a clock moving backwards return `shift` unchanged.
+    /// Consumes the time up to `now` without moving (a hovered pet's run
+    /// pauses in place; nothing is caught up afterwards).
+    mutating func hold(now: Date) {
+        let until = min(now, endsAt)
+        if until > movedUntil { movedUntil = until }
+    }
+
     mutating func step(now: Date, shift: CGFloat, range: ClosedRange<CGFloat>, speed: CGFloat = runSpeed) -> CGFloat {
         guard let direction, shift.isFinite else { return shift }
         let until = min(now, endsAt)
@@ -379,7 +392,7 @@ struct PetActionsSection: View {
                 .font(.system(size: 10.5))
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("Plays a move on the desktop pet for 3 seconds. Run left and Run right walk it along the current screen (not saved); the others play in place, with the small drawing that move uses, if any (Wave shows greeting strokes: it is only a friendly gesture, never an alert). Only a preview: status, activity reactions and local-model touches are unchanged.")
+            Text("Plays a move on the desktop pet for at least 3 seconds, ending on a whole animation cycle. Run left and Run right walk it along the current screen (not saved); the others play in place, with the small drawing that move uses, if any (Wave shows greeting strokes: it is only a friendly gesture, never an alert). Only a preview: status, activity reactions and local-model touches are unchanged.")
                 .font(.system(size: 10.5))
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -404,12 +417,12 @@ struct PetActionsSection: View {
         .accessibilityLabel(row.actionAccessibilityLabel)
         .accessibilityValue(playing ? "Playing" : "")
         .accessibilityHint(enabled
-            ? "Plays this move on the desktop pet for 3 seconds. A preview only; it does not change status."
+            ? "Plays this move on the desktop pet for at least 3 seconds (whole animation cycles). A preview only; it does not change status."
             : status(availability))
     }
 
     private func helpText(_ row: PetAnimationState) -> String {
-        let base = "Play \(row.actionTitle) on the desktop pet for 3 seconds."
+        let base = "Play \(row.actionTitle) on the desktop pet for at least 3 seconds."
         guard let mark = PetCueMark.forPreview(row) else { return base }
         return base + " Shows \(mark.accessibilityDescription)."
     }

@@ -45,6 +45,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activityLog.observeLiveEvents(from: model.$snapshot
             .map { $0?.petActivity.liveEvents ?? [] }
             .eraseToAnyPublisher())
+        // Live slices too large to check are reported, never dropped silently.
+        activityLog.observeNotices(from: model.$snapshot
+            .map { $0?.petActivity.notices ?? [] }
+            .eraseToAnyPublisher())
         self.activityLog = activityLog
         let pets = PetController()
         self.pets = pets
@@ -55,7 +59,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         self.floatingPet = floatingPet
         let expressions = PetExpressionController(
-            inputs: .app(model: model, pets: pets, floatingPet: floatingPet), floatingContent: floatingPet.content,
+            inputs: .app(model: model, pets: pets, floatingPet: floatingPet, idleLease: idleLease),
+            floatingContent: floatingPet.content,
             localModels: PetLocalModelCenter(), animationSink: floatingPet, activityLog: activityLog
         )
         self.expressions = expressions
@@ -99,6 +104,7 @@ private struct PopoverPanel: View {
     let expressions: PetExpressionController
     let activityLog: PetActivityLogStore
     let idleLease: PetAmbientIdleLease
+    let queueBoard: PetQueueBoard
     let togglePin: () -> Void
 
     var body: some View {
@@ -110,6 +116,8 @@ private struct PopoverPanel: View {
             .environment(\.petActivityLog, activityLog)
             // Unobserved: the header pet coordinates its Idle life with the desktop pet.
             .environment(\.petAmbientIdleLease, idleLease)
+            // Unobserved: the header pet hands its scheduler state to the Pets page.
+            .environment(\.petQueueBoard, queueBoard)
     }
 }
 
@@ -195,7 +203,8 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
         popover.contentViewController = NSHostingController(rootView:
             PopoverPanel(
                 model: model, presentation: presentation, pets: pets, floatingPet: floatingPet,
-                expressions: expressions, activityLog: activityLog, idleLease: idleLease
+                expressions: expressions, activityLog: activityLog, idleLease: idleLease,
+                queueBoard: PetQueueBoard()
             ) { [weak self] in
                 self?.togglePin()
             }

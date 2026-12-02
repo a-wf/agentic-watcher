@@ -38,6 +38,14 @@ public final class Collector {
     /// Session logs verified read to their end in this process (memory
     /// only): only a slice continuing one of these exactly is live.
     private var petLiveBoundaries = BoundedFIFOMap<CursorKey, PetLiveBoundary>(capacity: PetLiveBoundary.capacity)
+    /// Optional native observer feed directory (`PetNativeFeed.swift`):
+    /// read-only, never created or written here; nil for an in-memory store.
+    private let nativeFeedDirectory: URL?
+    /// Fresh, exactly matched native marks of the latest pass (memory only).
+    private var petNative: [String: PetNativeSessionMarks] = [:]
+    private var petNativeStatus = PetNativeFeedStatus.absent
+    /// Highest (generation, seq) read per feed writer (memory only).
+    private var petNativeProgress = PetNativeFeedProgress()
     private var sessionTitles: [String: WorkspaceTitle] = [:]
     private var lastTitleKey: String?
     /// Saved names from `~/.copilot-sessions`, exact eligible session keys
@@ -88,6 +96,7 @@ public final class Collector {
         self.roots = roots
         self.settings = settings
         self.storeLocation = storeLocation
+        nativeFeedDirectory = PetNativeFeed.directory(for: storeLocation)
         (store, storeStatus) = Self.openStore(storeLocation)
         baseStoreStatus = storeStatus
     }
@@ -105,12 +114,20 @@ public final class Collector {
         }
     }
 
-    /// Paths handed to FSEvents purely as change signals.
+    /// Paths handed to FSEvents purely as change signals: the approved
+    /// roots and, only while it exists as a real directory, the dedicated
+    /// native feed directory (never the app's data directory itself, which
+    /// the store writes to).
     public func watchPaths() -> [String] {
-        SourceKind.allCases.compactMap { kind in
+        var paths = SourceKind.allCases.compactMap { kind -> String? in
             guard case .success = roots.open(kind) else { return nil }
             return roots.watchPath(for: kind)
         }
+        if let feed = nativeFeedDirectory?.path {
+            var info = stat()
+            if lstat(feed, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR { paths.append(feed) }
+        }
+        return paths
     }
 
     public func update(settings: MonitorSettings) {
@@ -137,6 +154,8 @@ public final class Collector {
         petReactions.removeAll()
         petLiveEvents.removeAll()
         petLiveBoundaries.removeAll()
+        clearNativeFeed()
+        petNativeProgress.removeAll()
         sessionTitles.removeAll()
         lastTitleKey = nil
         clearSavedNames(status: .notChecked)
@@ -172,6 +191,7 @@ public final class Collector {
                 clearSavedNames(status: savedNamesStatus)
             }
             storeStatus = .writeFailed("History read failed; ingestion paused")
+            clearNativeFeed()
             let snapshot = buildSnapshot(
                 now: now, coverage: [], readStates: [:], backfillInProgress: false,
                 passDuration: Date().timeIntervalSince(started)
@@ -193,6 +213,10 @@ public final class Collector {
         var laneFiles: [DiscoveredFile] = []
         // Upgrade markers (normally empty); see `runFollowUpBootstrap`.
         let bootstraps = (try? store.followUpBootstraps()) ?? [:]
+        // Approved session root identity and its listed sessions, for exact
+        // native feed matching (nil: root unavailable this pass).
+        var sessionRootIdentity: FileIdentity?
+        var listedSessionKeys = Set<String>()
 
         for (index, kind) in SourceKind.allCases.enumerated() {
             let kindsLeft = Int64(SourceKind.allCases.count - index)
@@ -211,6 +235,7 @@ public final class Collector {
                     refreshSavedNames(eligible: [])
                     // No continuity proof while the root is unavailable.
                     petLiveBoundaries.removeAll()
+                    sessionRootIdentity = nil
                 }
                 var coverage = SourceCoverage(kind: kind, rootStatus: status)
                 coverage.finalize()
@@ -224,6 +249,9 @@ public final class Collector {
             if kind == .sessionEvents {
                 laneRoot = root
                 laneFiles = discovery.files
+                var rootInfo = stat()
+                if fstat(root.raw, &rootInfo) == 0 { sessionRootIdentity = FileStat(rootInfo).identity }
+                listedSessionKeys = Set(discovery.files.compactMap(\.sessionKey))
                 // Independent of event offsets and ingestion budget, including
                 // the unchanged/EOF fast path after an app restart.
                 let eligible = discovery.files.filter {
@@ -336,6 +364,7 @@ public final class Collector {
         if lifecycle.committed { committed = true }
         if committed { lastNewDataAt = now }
         pruneIfDue(now: now, cursorKinds: completelyListed)
+        refreshNativeFeed(rootIdentity: sessionRootIdentity, sessionKeys: listedSessionKeys, now: now)
 
         let snapshot = buildSnapshot(
             now: now,
@@ -1143,7 +1172,7 @@ public final class Collector {
                                 object, sessionKey: sessionKey, delta: &delta, details: &details,
                                 counters: &counters, now: now
                             )
-                            activity.observe(object, now: now)
+                            activity.observe(object, now: now, sessionKey: sessionKey)
                             reactionSignals.observe(
                                 object, sessionKey: sessionKey, now: now, historical: historicalLine
                             )
@@ -1199,8 +1228,9 @@ public final class Collector {
             if file.kind == .sessionEvents, let sessionKey {
                 petActivity.commit(activity, sessionKey: sessionKey, now: now)
                 let followUps = delta.followUps
-                let reactionTokenBefore = petReactions.reactions.last?.token ?? 0
-                petReactions.apply(reactionSignals, live: liveSlice, now: now) { agent in
+                // The exact number created, not a count from the capped
+                // display history (a burst of completions is never lost here).
+                let newCompletions = petReactions.apply(reactionSignals, live: liveSlice, now: now) { agent in
                     guard let state = followUps[FollowUpKey(sessionKey: sessionKey, agentDigest: agent)] else { return false }
                     return state.callDigest != nil && !state.linkConflict
                 }
@@ -1212,9 +1242,16 @@ public final class Collector {
                         childWork: activity.marks.childWork, now: now
                     )
                 }
-                petLiveEvents.appendCompletions(
-                    petReactions.reactions.filter { $0.token > reactionTokenBefore }.count, now: now
-                )
+                petLiveEvents.appendCompletions(newCompletions, now: now)
+                // An overflowed live slice keeps its fail-closed handling
+                // (nothing reacts, dedup unchanged) but is reported, with
+                // no invented count (only live slices could have reacted).
+                if liveSlice, reactionSignals.overflowed {
+                    petLiveEvents.noteOverflow(.completionsUnchecked, now: now)
+                }
+                if liveSlice, liveActivity.overflowed {
+                    petLiveEvents.noteOverflow(.startsUnchecked, now: now)
+                }
                 if !read.readFailed, !cursor.inOversizeRecord, cursor.sizeAtCommit >= info.size {
                     // A live slice keeps the earlier historical end (its own
                     // bytes are new); any other slice makes everything it
@@ -1475,6 +1512,30 @@ public final class Collector {
         return .caughtUp
     }
 
+    // MARK: - Native observer feed
+
+    /// Reads the optional native feed at the end of a pass (after every
+    /// slice committed; memory only, nothing is stored). Without the
+    /// approved session root this pass nothing can be matched, so nothing
+    /// native is used.
+    private func refreshNativeFeed(rootIdentity: FileIdentity?, sessionKeys: Set<String>, now: Date) {
+        guard let directory = nativeFeedDirectory, let rootIdentity else {
+            clearNativeFeed()
+            return
+        }
+        let read = PetNativeFeed.read(
+            directory: directory, rootIdentity: rootIdentity, sessionKeys: sessionKeys, now: now,
+            progress: &petNativeProgress
+        )
+        petNative = read.sessions
+        petNativeStatus = read.status
+    }
+
+    private func clearNativeFeed() {
+        petNative.removeAll()
+        petNativeStatus = .absent
+    }
+
     private func pruneIfDue(now: Date, cursorKinds: Set<SourceKind>) {
         if let lastPruneAt, now.timeIntervalSince(lastPruneAt) < 3_600 { return }
         lastPruneAt = now
@@ -1581,12 +1642,14 @@ public final class Collector {
             seeds: sessions.map {
                 PetActivityProjection.Seed(sessionKey: $0.key, lifecycle: $0.mainLifecycle)
             },
-            ingestionPaused: ingestionPaused
+            ingestionPaused: ingestionPaused,
+            native: petNative, nativeStatus: petNativeStatus
         )
         petReactions.prune(now: now)
         snapshot.petActivity.reactions = petReactions.recent(now: now)
         petLiveEvents.prune(now: now)
         snapshot.petActivity.liveEvents = petLiveEvents.recent(now: now)
+        snapshot.petActivity.notices = petLiveEvents.recentNotices(now: now)
         return snapshot
     }
 

@@ -9,6 +9,96 @@ import XCTest
 // construction and the exact row accessibility text used by SwiftUI.
 final class PetActivityLogStoreC1Tests: XCTestCase {
     @MainActor
+    func testOverflowNoticesPublishSynchronouslyOnceAndClearDoesNotReplayThem() throws {
+        let snapshots = CurrentValueSubject<[PetObservationNotice], Never>([])
+        let store = PetActivityLogStore()
+        store.observeNotices(from: snapshots.eraseToAnyPublisher())
+        let base = Date(timeIntervalSinceReferenceDate: 0)
+        let completion = PetObservationNotice(kind: .completionsUnchecked, at: base, sequence: 1)
+        let starts = PetObservationNotice(kind: .startsUnchecked, at: base.addingTimeInterval(1), sequence: 2)
+        var updates = 0
+        let subscription = store.$log.dropFirst().sink { _ in updates += 1 }
+        defer { subscription.cancel(); store.shutdown() }
+
+        snapshots.send([completion])
+        XCTAssertEqual(store.log.entries.map(\.event), [.observationUnchecked(.completionsUnchecked)])
+        snapshots.send([completion, starts])
+        XCTAssertEqual(store.log.entries.map(\.event), [.observationUnchecked(.completionsUnchecked),
+                                                      .observationUnchecked(.startsUnchecked)])
+        XCTAssertEqual(updates, 2)
+        let entry = try XCTUnwrap(store.log.entries.last)
+        XCTAssertEqual(entry.stage, .notSampled)
+        XCTAssertEqual(entry.surface, .watcher)
+        XCTAssertTrue(PetActivityLogSection.accessibilityText(entry).contains("count unknown"))
+        store.clearEntries()
+        snapshots.send([starts, completion, starts])
+        XCTAssertEqual(updates, 3, "Only Clear publishes; re-observing a retained notice cannot")
+        XCTAssertEqual(store.log.noticeCursor, 2)
+        XCTAssertTrue(store.log.entries.isEmpty)
+        store.shutdown()
+        snapshots.send([.init(kind: .startsUnchecked, at: base, sequence: 3)])
+        XCTAssertTrue(store.log.entries.isEmpty)
+        XCTAssertEqual(store.log.noticeCursor, 2)
+    }
+
+    @MainActor
+    func testPartiallyCaughtUpSubscribersAccountForOnlyTheirOwnMissingNotices() throws {
+        let snapshots = CurrentValueSubject<[PetObservationNotice], Never>([])
+        let lateSnapshots = CurrentValueSubject<[PetObservationNotice], Never>([])
+        let store = PetActivityLogStore()
+        let late = PetActivityLogStore()
+        store.observeNotices(from: snapshots.eraseToAnyPublisher())
+        late.observeNotices(from: lateSnapshots.eraseToAnyPublisher())
+        defer { store.shutdown(); late.shutdown() }
+
+        var buffer = PetLiveEventLog()
+        let base = Date(timeIntervalSinceReferenceDate: 0)
+        for _ in 0..<4 { buffer.noteOverflow(.completionsUnchecked, now: base) }
+        let initial = buffer.recentNotices(now: base)
+        snapshots.send(initial)
+        lateSnapshots.send(initial)
+        XCTAssertEqual(store.log.noticeCursor, 4)
+        XCTAssertEqual(late.log.noticeCursor, 4)
+        store.clearEntries()
+        late.clearEntries()
+
+        let burstAt = base.addingTimeInterval(10)
+        for _ in 0..<17 { buffer.noteOverflow(.completionsUnchecked, now: burstAt) }
+        buffer.noteOverflow(.startsUnchecked, now: burstAt)
+        let burst = buffer.recentNotices(now: burstAt)
+        snapshots.send(burst)
+        XCTAssertEqual(store.log.entries.map(\.event), [.noticesNotSeen(omitted: 2)]
+                       + Array(repeating: .observationUnchecked(.completionsUnchecked), count: 15)
+                       + [.observationUnchecked(.startsUnchecked)])
+        XCTAssertEqual(store.log.noticeCursor, 22)
+        XCTAssertEqual(late.log.noticeCursor, 4)
+        let saved = store.log.entries
+        snapshots.send(burst)
+        XCTAssertEqual(store.log.entries, saved)
+
+        let expiry = burstAt.addingTimeInterval(60.001)
+        buffer.prune(now: expiry)
+        let carrier = buffer.recentNotices(now: expiry)
+        XCTAssertEqual(carrier.map(\.sequence), [22])
+        snapshots.send(carrier)
+        lateSnapshots.send(carrier)
+        XCTAssertEqual(store.log.entries, saved, "A subscriber already caught up must not log expiry as a loss")
+        XCTAssertEqual(late.log.entries.map(\.event), [.noticesNotSeen(omitted: 17), .observationUnchecked(.startsUnchecked)])
+        XCTAssertEqual(late.log.entries.map(\.sequence), [5, 6], "Exports refer to journal entries, not notice sequences")
+        XCTAssertEqual(late.log.noticeCursor, 22)
+        let entries = late.log.entries
+        let json = String(decoding: try PetActivityLogExport.json(entries, exportedAt: expiry), as: UTF8.self)
+        for output in [json, PetActivityLogExport.csv(entries)] {
+            XCTAssertTrue(output.contains("17 unchecked-read notices not seen"))
+            XCTAssertTrue(output.contains("count unknown"))
+            XCTAssertFalse(output.contains("notice_sequence"))
+        }
+        late.clearEntries()
+        lateSnapshots.send(initial + carrier + carrier)
+        XCTAssertTrue(late.log.entries.isEmpty, "Clear keeps the notice cursor even when older snapshots are redelivered")
+    }
+
+    @MainActor
     func testSnapshotPublisherRecordsSynchronouslyBeforeSurfaceDecisionsAndStopsAtShutdown() async {
         let snapshots = CurrentValueSubject<[PetLiveEvent], Never>([])
         let store = PetActivityLogStore()
@@ -62,18 +152,18 @@ final class PetActivityLogStoreC1Tests: XCTestCase {
         var rhythm = PetVisualRhythm(reportsTransitions: true)
         rhythm.observe(
             .init(frame: .init(sessions: [], ingestionPaused: false), generatedAt: at, backfillInProgress: false),
-            factualState: .idle, completionReactions: false, canAnimate: true, now: at
+            factualState: .idle, statusIsHealth: false, completionReactions: false, canAnimate: true, now: at
         )
         rhythm.observe(
             .init(frame: .init(sessions: [], ingestionPaused: false, liveEvents: events),
                   generatedAt: at.addingTimeInterval(1), backfillInProgress: false),
-            factualState: .idle, completionReactions: false, canAnimate: true, now: at.addingTimeInterval(1)
+            factualState: .idle, statusIsHealth: false, completionReactions: false, canAnimate: true, now: at.addingTimeInterval(1)
         )
         let reports = rhythm.takeReports()
-        XCTAssertEqual(reports.count, 2)
+        XCTAssertEqual(reports.map(\.event), [.reactionNotUsed(.continuousActivity)])
         store.record(reports, surface: .header)
         XCTAssertEqual(publications, 2, "A decision batch causes one publication, not one per row")
-        XCTAssertEqual(store.log.entries.count, 3)
+        XCTAssertEqual(store.log.entries.count, 2)
         store.clearEntries()
         XCTAssertEqual(publications, 3)
         store.clearEntries()
@@ -81,7 +171,7 @@ final class PetActivityLogStoreC1Tests: XCTestCase {
         XCTAssertEqual(publications, 3)
         XCTAssertEqual(store.log.liveCursor, 1)
         store.observeLiveEvents([.init(kind: .workAdded, at: at, token: 2)])
-        XCTAssertEqual(store.log.entries.first?.sequence, 4)
+        XCTAssertEqual(store.log.entries.first?.sequence, 3)
         XCTAssertEqual(publications, 4)
         XCTAssertTrue(PetActivityLogStore().log.entries.isEmpty)
     }

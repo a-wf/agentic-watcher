@@ -26,11 +26,14 @@ import Foundation
 // `timestamp` are read; agent IDs are hashed per session immediately. No
 // prompt, description, notification text or tool argument is kept.
 //
-// Not implemented (no verified record contract in this repository):
-// `subagent.failed` reactions, requested/waiting input, errors, permission
-// denials, and a root turn end. (Agent *types* of live sub-agent starts are
-// categorized separately, by exact name only: `PetAgentRole.swift`.) A completion never
-// closes, idles or finishes a session, and never implies all work is done.
+// Not implemented as reactions: `subagent.failed` (it only ends that
+// actor's activity in `PetActivity.swift`), errors and permission prompts.
+// Foreground/session idle and open `ask_user` questions come only from the
+// optional native feed (`PetNativeFeed.swift`), never from these logs.
+// (Agent *types* of live sub-agent starts are categorized separately, by
+// exact name only: `PetAgentRole.swift`.) A completion never closes, idles
+// or finishes a session, and never implies all work is done; on the pet it
+// queues one finite reaction (`PetVisualRhythm`).
 //
 // Live boundary: the collector marks a slice live only when it continues a
 // read of the same file identity and generation that was verified caught up
@@ -179,16 +182,20 @@ struct PetReactionLog {
 
     var dedupCount: Int { dedup.count }
 
-    /// Applies one committed slice's signals in record order.
+    /// Applies one committed slice's signals in record order. Returns how
+    /// many new reactions it created (independent of the `maxReactions`
+    /// display history, which keeps only the latest few).
     /// - Parameters:
     ///   - live: the slice continues a verified caught-up read (see file doc).
     ///   - isScoped: whether a notification target is linked, without
     ///     conflict, to an invocation of the slice's session.
+    @discardableResult
     mutating func apply(
         _ observer: PetReactionObserver, live: Bool, now: Date, isScoped: (String) -> Bool
-    ) {
+    ) -> Int {
         prune(now: now)
-        guard !observer.overflowed else { return }
+        guard !observer.overflowed else { return 0 }
+        var created = 0
         for (index, signal) in observer.signals.enumerated() {
             let reacts = live && index >= observer.historicalPrefix
             switch signal {
@@ -205,6 +212,7 @@ struct PetReactionLog {
                 guard reacts, now.timeIntervalSince(at) <= Self.maxRecordAge else { continue }
                 reactions.append(PetReaction(kind: .subagentCompleted, at: now, token: nextToken))
                 nextToken &+= 1
+                created += 1
             }
         }
         if reactions.count > Self.maxReactions { reactions.removeFirst(reactions.count - Self.maxReactions) }
@@ -214,6 +222,7 @@ struct PetReactionLog {
             }.prefix(Self.dedupCapacity)
             dedup = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
         }
+        return created
     }
 
     /// Reactions detected within `retention` of `now` (oldest first).

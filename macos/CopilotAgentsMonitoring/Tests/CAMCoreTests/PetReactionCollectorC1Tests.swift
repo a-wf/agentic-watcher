@@ -35,6 +35,293 @@ final class PetReactionCollectorC1Tests: XCTestCase {
 
     private func reactions(_ result: PassResult) -> [PetReaction] { result.snapshot.petActivity.reactions }
 
+    func testLiveOverflowIsFailClosedWithOneUnknownCountNoticeAndCanRecover() throws {
+        let home = try SyntheticHome()
+        let completionSource = try home.events("SYN_COMPLETION_SESSION_R9", [record("session.start")])
+        let startsSource = try home.events("SYN_STARTS_SESSION_R9", [record("session.start")])
+        let collector = home.collector(persistent: true)
+        let initial = collector.runPass(now: now)
+        XCTAssertTrue(initial.snapshot.petActivity.notices.isEmpty)
+        let completions = (0...256).map {
+            completion(agent: "SYN_OVERFLOW_AGENT_R9-\($0)", call: "SYN_OVERFLOW_CALL_R9-\($0)", at: 1)
+        }
+        try home.append(completionSource, jsonLines(completions))
+        let first = collector.runPass(now: now.addingTimeInterval(1))
+        XCTAssertTrue(first.committedNewData)
+        XCTAssertTrue(reactions(first).isEmpty)
+        XCTAssertTrue(first.snapshot.petActivity.liveEvents.isEmpty)
+        let forCompletions = try XCTUnwrap(first.snapshot.petActivity.notices.first)
+        XCTAssertEqual(first.snapshot.petActivity.notices.count, 1)
+        XCTAssertEqual(forCompletions.kind, .completionsUnchecked)
+        XCTAssertEqual(forCompletions.at, first.snapshot.generatedAt)
+
+        let starts = (0...256).map {
+            record("assistant.turn_start", data: ["turnId": "SYN_OVERFLOW_TURN_R9-\($0)"], at: 2)
+        }
+        try home.append(startsSource, jsonLines(starts))
+        let second = collector.runPass(now: now.addingTimeInterval(2))
+        XCTAssertTrue(second.committedNewData)
+        XCTAssertTrue(second.snapshot.petActivity.liveEvents.isEmpty, "Do not give a partial accounting of starts")
+        XCTAssertEqual(second.snapshot.petActivity.notices.map(\.kind), [.completionsUnchecked, .startsUnchecked])
+        XCTAssertEqual(second.snapshot.petActivity.notices.map(\.at), [first.snapshot.generatedAt, second.snapshot.generatedAt])
+        XCTAssertEqual(second.snapshot.petActivity.summary(now: second.snapshot.generatedAt).count(.working), 1)
+        let status = PetActivityResolver.resolve(frame: second.snapshot.petActivity, generatedAt: second.snapshot.generatedAt,
+                                                 pollIntervalSeconds: 5, now: second.snapshot.generatedAt)
+        XCTAssertEqual(status.state, .running)
+        XCTAssertTrue(status.isActivity)
+
+        var history = PetActivityLog()
+        XCTAssertTrue(history.observeNotices(first.snapshot.petActivity.notices))
+        XCTAssertTrue(history.observeNotices(second.snapshot.petActivity.notices))
+        XCTAssertFalse(history.observeNotices(second.snapshot.petActivity.notices))
+        let entries = history.entries
+        XCTAssertEqual(entries.map(\.event), [.observationUnchecked(.completionsUnchecked), .observationUnchecked(.startsUnchecked)])
+        XCTAssertTrue(entries.allSatisfy {
+            $0.surface == .watcher && $0.stage == .notSampled && $0.links.isEmpty
+                && $0.unlinkedSources == 0 && $0.event.title.contains("count unknown")
+        })
+        let json = String(decoding: try PetActivityLogExport.json(entries, exportedAt: second.snapshot.generatedAt), as: UTF8.self)
+        for output in [json, PetActivityLogExport.csv(entries)] {
+            XCTAssertTrue(output.contains("count unknown"))
+            XCTAssertFalse(output.contains("257"), "Record cap does not tell how many events were missed")
+            for canary in ["SYN_COMPLETION_SESSION_R9", "SYN_STARTS_SESSION_R9", "SYN_OVERFLOW_AGENT_R9",
+                           "SYN_OVERFLOW_CALL_R9", "SYN_OVERFLOW_TURN_R9"] {
+                XCTAssertFalse(output.contains(canary))
+            }
+        }
+        let cursor = history.noticeCursor
+        history.removeAllEntries()
+        XCTAssertFalse(history.observeNotices(second.snapshot.petActivity.notices))
+        XCTAssertEqual(history.noticeCursor, cursor)
+
+        // A duplicate retry of two records actually present in the
+        // overflowed slice (first and last). Neither could have updated dedup.
+        let lower = try XCTUnwrap(completions.first)
+        let higher = try XCTUnwrap(completions.last)
+        try home.append(completionSource, jsonLines([lower, lower, higher, higher]))
+        let recovered = collector.runPass(now: now.addingTimeInterval(3))
+        XCTAssertEqual(recovered.snapshot.petActivity.liveEvents.map(\.kind), [.subagentCompleted, .subagentCompleted])
+        XCTAssertEqual(reactions(recovered).map(\.token), [1, 2])
+        XCTAssertFalse(history.observeNotices(recovered.snapshot.petActivity.notices))
+        XCTAssertTrue(history.entries.isEmpty, "Clear is not a request to replay notices")
+    }
+
+    func testHistoricalOverflowNeverPublishesAnUncheckedNotice() throws {
+        let home = try SyntheticHome()
+        let historical = (0...256).flatMap {
+            [record("assistant.turn_start"), completion(agent: "historical-overflow-\($0)", call: "historical-call-\($0)")]
+        }
+        try home.events("historical-overflow", [record("session.start", at: -1)] + historical)
+        let pass = home.collector().runPass(now: now)
+        XCTAssertEqual(pass.snapshot.sessions.first?.records, 515)
+        XCTAssertEqual(pass.snapshot.sessions.first?.readState, .caughtUp)
+        XCTAssertTrue(reactions(pass).isEmpty)
+        XCTAssertTrue(pass.snapshot.petActivity.liveEvents.isEmpty)
+        XCTAssertTrue(pass.snapshot.petActivity.notices.isEmpty, "First-read history never would have reacted")
+        XCTAssertEqual(pass.snapshot.petActivity.summary(now: now).count(.working), 1)
+    }
+
+    func testUncheckedNoticeBufferCannotSilentlyLoseCommittedSlicesToCapacityOrExpiry() throws {
+        let home = try SyntheticHome()
+        let urls = try (0..<18).map { try home.events("overflow-lane-\($0)", [record("session.start")]) }
+        let collector = home.collector(persistent: true)
+        let baseline = collector.runPass(now: now)
+        XCTAssertTrue(baseline.snapshot.petActivity.notices.isEmpty)
+        XCTAssertEqual(baseline.snapshot.sessions.filter { $0.readState == .caughtUp }.count, 18)
+        let overflow = try jsonLines((0...256).map {
+            completion(agent: "saturation-\($0)", call: "saturation-call-\($0)", at: 1)
+        })
+        for url in urls { try home.append(url, overflow) }
+        let publishedAt = now.addingTimeInterval(1)
+        let burst = collector.runPass(now: publishedAt)
+        XCTAssertTrue(burst.committedNewData)
+        XCTAssertFalse(burst.moreWorkPending)
+        XCTAssertEqual(burst.snapshot.sessions.filter { $0.records == 258 && $0.readState == .caughtUp }.count, 18,
+                       "All overflowed slices commit before the first opportunity to consume the snapshot")
+        XCTAssertTrue(reactions(burst).isEmpty)
+        XCTAssertTrue(burst.snapshot.petActivity.liveEvents.isEmpty)
+
+        func checkAccountability(_ frame: PetActivityFrame, scenario: String) {
+            var history = PetActivityLog()
+            history.observeNotices(baseline.snapshot.petActivity.notices)
+            history.observeNotices(frame.notices)
+            let entries = history.entries
+            let exact = entries.filter { $0.event == .observationUnchecked(.completionsUnchecked) }
+            // A truthful aggregate/gap notice can account for an omitted
+            // individual notice, but an ordinary per-slice entry cannot.
+            let visibleGap = entries.contains {
+                guard $0.stage == .notSampled, $0.event != .observationUnchecked(.completionsUnchecked) else { return false }
+                return ($0.event.title + " " + $0.event.detail).localizedCaseInsensitiveContains("notice")
+            }
+            XCTAssertTrue(exact.count == 18 || visibleGap,
+                          "\(scenario): committed 18 unchecked slices, history exposes \(exact.count) and no missing-notice marker")
+        }
+
+        func checkExactGap(_ frame: PetActivityFrame, omitted: Int, retained: Int) {
+            var history = PetActivityLog()
+            XCTAssertTrue(history.observeNotices(frame.notices))
+            XCTAssertEqual(history.entries.map(\.event), [.noticesNotSeen(omitted: omitted)]
+                + Array(repeating: .observationUnchecked(.completionsUnchecked), count: retained))
+            XCTAssertEqual(history.noticeCursor, 18)
+            XCTAssertEqual(history.liveCursor, 0, "Notice sequences are independent of live categories")
+            XCTAssertFalse(history.observeNotices(frame.notices), "A retained newest notice is not a new loss")
+            XCTAssertEqual(history.entries.count, retained + 1)
+        }
+
+        checkAccountability(burst.snapshot.petActivity, scenario: "capacity before first publish")
+        XCTAssertEqual(burst.snapshot.petActivity.notices.map(\.sequence), Array(UInt64(3)...18))
+        checkExactGap(burst.snapshot.petActivity, omitted: 2, retained: 16)
+        let limit = collector.runPass(now: publishedAt.addingTimeInterval(60))
+        XCTAssertFalse(limit.committedNewData)
+        XCTAssertEqual(limit.snapshot.petActivity.notices, burst.snapshot.petActivity.notices)
+        let expired = collector.runPass(now: publishedAt.addingTimeInterval(60.001))
+        XCTAssertFalse(expired.committedNewData)
+        checkAccountability(expired.snapshot.petActivity, scenario: "late observation after 60 s retention")
+        XCTAssertEqual(expired.snapshot.petActivity.notices.map(\.sequence), [18])
+        checkExactGap(expired.snapshot.petActivity, omitted: 17, retained: 1)
+    }
+
+    func testExpiredNoticeGapReportsExactCountBeyondCommonLiveEventCap() {
+        var buffer = PetLiveEventLog()
+        var history = PetActivityLog()
+        buffer.noteOverflow(.completionsUnchecked, now: now)
+        history.observeNotices(buffer.recentNotices(now: now))
+        // Model a delayed subscriber over many passes without fabricating a
+        // sequence jump: the real notice buffer assigns every sequence.
+        for offset in 1...10_001 {
+            buffer.noteOverflow(.completionsUnchecked, now: now.addingTimeInterval(Double(offset)))
+        }
+        let next = now.addingTimeInterval(10_062)
+        buffer.prune(now: next)
+        let retained = buffer.recentNotices(now: next)
+        XCTAssertEqual(retained.map(\.sequence), [10_002])
+        XCTAssertTrue(history.observeNotices(retained))
+        XCTAssertEqual(history.entries.dropFirst().map(\.event),
+                       [.noticesNotSeen(omitted: 10_000), .observationUnchecked(.completionsUnchecked)],
+                       "The number of lost notices is known, even though the number of unchecked records is not")
+        XCTAssertFalse(history.observeNotices(retained))
+    }
+
+    func testCommittedCompletionBurstSurvivesInterleavedWorkAndFeedsFiftyWaitingSlots() throws {
+        let home = try SyntheticHome()
+        let urls = try (0...30).map { try home.events("synthetic-burst-\($0)", [record("session.start")]) }
+        let collector = home.collector(persistent: true)
+        var rhythm = PetVisualRhythm(reportsTransitions: true)
+        func observe(_ pass: PassResult) {
+            let snapshot = pass.snapshot
+            rhythm.observe(
+                .init(frame: snapshot.petActivity, generatedAt: snapshot.generatedAt,
+                      backfillInProgress: snapshot.backfillInProgress),
+                factualState: .running, statusIsHealth: false, completionReactions: true,
+                canAnimate: true, now: snapshot.generatedAt
+            )
+        }
+        let baseline = collector.runPass(now: now)
+        XCTAssertFalse(baseline.moreWorkPending)
+        XCTAssertTrue(baseline.snapshot.petActivity.liveEvents.isEmpty)
+        observe(baseline)
+        for (index, url) in urls.enumerated() {
+            // One committed slice deliberately exceeds the separate short
+            // reaction history's bound; the other slices interleave work.
+            let completed = (0..<(index == 0 ? 21 : 1)).map {
+                completion(agent: "burst-agent-\($0)", call: "burst-call-\($0)", at: 1)
+            }
+            try home.append(url, jsonLines([record("assistant.turn_start", at: 1)] + completed))
+        }
+        let began = now.addingTimeInterval(1)
+        let burst = collector.runPass(now: began)
+        XCTAssertTrue(burst.committedNewData)
+        XCTAssertFalse(burst.snapshot.backfillInProgress)
+        let events = burst.snapshot.petActivity.liveEvents
+        let completions = events.filter { $0.kind == .subagentCompleted }.map(\.token)
+        let work = events.filter { $0.kind == .workAdded || $0.kind == .workStarted }.map(\.token)
+        XCTAssertEqual(completions.count, 51, "Short display history cannot clip a committed live slice")
+        XCTAssertEqual(work.count, 16, "Only the independent work window is intentionally truncated")
+        let first = try XCTUnwrap(completions.first)
+        let last = try XCTUnwrap(completions.last)
+        XCTAssertTrue(work.contains { first < $0 && $0 < last }, "The burst is interleaved before admission")
+        XCTAssertEqual(Set(events.map(\.token)).count, 67)
+        var journal = PetActivityLog()
+        journal.observeLiveEvents(events)
+        let omitted = journal.entries.compactMap { entry -> Int? in
+            if case .observationGap(let count) = entry.event { return count }
+            return nil
+        }.reduce(0, +)
+        XCTAssertEqual(omitted, 15, "Only the work-window overflow is recorded as not sampled")
+        XCTAssertEqual(journal.entries.filter { $0.event == .observed(.subagentCompleted) }.count, 51)
+        observe(burst)
+        let projection = rhythm.queueSnapshot(at: began)
+        let jump = try XCTUnwrap(projection.playing)
+        XCTAssertEqual(jump.event, .subagentCompleted)
+        XCTAssertEqual(jump.row, .jumping)
+        XCTAssertEqual(jump.startedAt, began)
+        XCTAssertEqual(jump.endsAt, began.addingTimeInterval(5.04))
+        XCTAssertEqual(projection.pending.count, 50)
+        XCTAssertTrue(projection.pending.allSatisfy {
+            $0.event == .subagentCompleted && $0.row == .jumping && $0.queuedAt == began
+                && $0.notBefore == began && $0.expiresAt == began.addingTimeInterval(60)
+        })
+        XCTAssertEqual(rhythm.queue.flatMap(\.liveTokens), Array(completions.dropFirst()))
+        let admission = rhythm.takeReports()
+        XCTAssertEqual(admission.filter { $0.event == .reactionStarted(.jumping) }.flatMap(\.liveTokens), [first])
+        XCTAssertEqual(admission.filter {
+            if case .reactionQueued = $0.event { return true }; return false
+        }.flatMap(\.liveTokens), completions)
+        XCTAssertFalse(admission.contains { $0.event == .reactionSkipped(.queueFull) })
+
+        let atLimit = collector.runPass(now: began.addingTimeInterval(60))
+        XCTAssertEqual(atLimit.snapshot.petActivity.liveEvents, events,
+                       "The collector window is inclusive at sixty seconds, independently of short reaction display")
+        XCTAssertFalse(atLimit.committedNewData)
+        observe(atLimit)
+        XCTAssertEqual(rhythm.takeReports().filter { $0.event == .reactionStarted(.jumping) }.flatMap(\.liveTokens),
+                       Array(completions.dropFirst().prefix(1)), "One waiting reaction can start at its exact TTL")
+        let afterLimit = collector.runPass(now: began.addingTimeInterval(60.001))
+        XCTAssertTrue(afterLimit.snapshot.petActivity.liveEvents.isEmpty)
+        observe(afterLimit)
+        let expiry = rhythm.takeReports().filter { $0.event == .reactionSkipped(.expired) }
+        XCTAssertEqual(expiry.flatMap(\.liveTokens),
+                       Array(completions.dropFirst(2)), "Every expired queue item must be accounted for")
+        let expiryLinks = expiry.map {
+            journal.record($0.event, surface: .desktop, at: $0.at, liveTokens: $0.liveTokens)
+        }
+        XCTAssertEqual(expiryLinks.flatMap(\.links).count, 49)
+        XCTAssertTrue(expiryLinks.allSatisfy { $0.unlinkedSources == 0 })
+        let after = rhythm.queueSnapshot(at: afterLimit.snapshot.generatedAt)
+        XCTAssertTrue(after.pending.isEmpty)
+        XCTAssertEqual(after.playing?.startedAt, atLimit.snapshot.generatedAt, "Pending expiry cannot cut the playing jump")
+    }
+
+    func testFreshCompletionCanClaimCapacityFreedByPromotionOrExpiryInSameCheck() {
+        for (nextCheck, expired) in [(6.041, false), (62.0, true)] {
+            var rhythm = PetVisualRhythm(reportsTransitions: true)
+            func observe(at offset: TimeInterval, tokens: ClosedRange<UInt64>?) {
+                let time = now.addingTimeInterval(offset)
+                let events = tokens?.map { PetLiveEvent(kind: .subagentCompleted, at: time, token: $0) } ?? []
+                rhythm.observe(
+                    .init(frame: .init(sessions: [], ingestionPaused: false, liveEvents: events),
+                          generatedAt: time, backfillInProgress: false),
+                    factualState: .idle, statusIsHealth: false, completionReactions: true, canAnimate: true, now: time
+                )
+            }
+            observe(at: 0, tokens: nil)
+            observe(at: 1, tokens: 1...51)
+            XCTAssertEqual(rhythm.queueSnapshot(at: now.addingTimeInterval(1)).pending.count, 50)
+            _ = rhythm.takeReports()
+            // A fresh completion is present on the same check that frees a slot.
+            observe(at: nextCheck, tokens: 52...52)
+            let reports = rhythm.takeReports()
+            XCTAssertEqual(reports.filter { $0.event == .reactionSkipped(.queueFull) }.flatMap(\.liveTokens), [],
+                           "A due promotion or expiry at \(nextCheck) must make space before admission")
+            XCTAssertEqual(reports.filter { $0.event == .reactionSkipped(.expired) }.flatMap(\.liveTokens),
+                           expired ? Array(2...51) : [])
+            XCTAssertEqual(reports.filter { $0.event == .reactionStarted(.jumping) }.flatMap(\.liveTokens),
+                           expired ? [52] : [2])
+            XCTAssertEqual(rhythm.queue.flatMap(\.liveTokens), expired ? [] : Array(3...52),
+                           "A new eligible completion either plays or waits behind retained FIFO work")
+        }
+    }
+
     func testFirstReadSuppressesFreshHistoryThenTrueLiveAppendReactsOnce() throws {
         let home = try SyntheticHome()
         let source = try home.events("session-a", [record("session.start"), completion()])

@@ -142,12 +142,13 @@ final class PetActivityLogC1Tests: XCTestCase {
 
     func testCorrelationsAreDeduplicatedAndBoundedEvenForOversizedInput() {
         var log = PetActivityLog()
-        log.observeLiveEvents((1...20).map { live(UInt64($0)) })
+        let tokens = Array(UInt64(1)...84)
+        log.observeLiveEvents(tokens.map { live($0) })
         let entry = log.record(
-            .reactionChosen(.workStarted, considered: 20), surface: .header, at: date(0),
-            liveTokens: Array(UInt64(1)...20) + [1, 2, 20]
+            .reactionSkipped(.expired), surface: .header, at: date(0),
+            liveTokens: tokens + [1, 2, 84]
         )
-        XCTAssertEqual(entry.links, Array(UInt64(5)...20))
+        XCTAssertEqual(entry.links, Array(UInt64(5)...84))
         XCTAssertEqual(entry.unlinkedSources, 4)
         let unknown = log.record(.accentSkipped(.unknown), surface: .shared, at: date(0), liveTokens: [999])
         XCTAssertTrue(unknown.links.isEmpty)
@@ -245,13 +246,13 @@ final class PetActivityLogC1Tests: XCTestCase {
 
     func testRealWindowEvictionReportsMissingCountNotMadeUpEventsOrReasons() {
         var collectorWindow = PetLiveEventLog()
-        collectorWindow.appendCompletions(21, now: date(0))
+        collectorWindow.appendCompletions(69, now: date(0))
         var log = PetActivityLog()
         log.observeLiveEvents(collectorWindow.recent(now: date(0)))
-        XCTAssertEqual(log.entries.count, 17)
+        XCTAssertEqual(log.entries.count, 65)
         XCTAssertEqual(log.entries.first?.event, .observationGap(omitted: 5))
-        XCTAssertEqual(log.entries.dropFirst().map(\.event), Array(repeating: .observed(.subagentCompleted), count: 16))
-        XCTAssertEqual(log.liveCursor, 21)
+        XCTAssertEqual(log.entries.dropFirst().map(\.event), Array(repeating: .observed(.subagentCompleted), count: 64))
+        XCTAssertEqual(log.liveCursor, 69)
         collectorWindow.prune(now: date(61))
         XCTAssertTrue(collectorWindow.recent(now: date(61)).isEmpty)
         XCTAssertFalse(log.observeLiveEvents(collectorWindow.recent(now: date(61))))
@@ -291,7 +292,7 @@ final class PetActivityLogC1Tests: XCTestCase {
             rhythm.observe(
                 .init(frame: snapshot.petActivity, generatedAt: snapshot.generatedAt,
                       backfillInProgress: snapshot.backfillInProgress),
-                factualState: .running, completionReactions: true,
+                factualState: .running, statusIsHealth: false, completionReactions: true,
                 canAnimate: true, now: snapshot.generatedAt
             )
             for report in rhythm.takeReports() {
@@ -326,10 +327,11 @@ final class PetActivityLogC1Tests: XCTestCase {
         XCTAssertEqual(log.entries.map(\.event), [
             .observed(.sessionOpened), .observed(.workStarted), .observedSubagent(.other),
             .observed(.subagentCompleted), .reactionNotUsed(.waveReserved),
-            .reactionChosen(.subagentCompleted, considered: 4),
+            .reactionNotUsed(.continuousActivity), .reactionNotUsed(.continuousActivity),
+            .reactionQueued(.subagentCompleted, position: 1),
             .reactionStarted(.jumping)
         ])
-        XCTAssertEqual(log.entries.suffix(2).map(\.links), [[1, 2, 3, 4], [1, 2, 3, 4]])
+        XCTAssertEqual(log.entries.suffix(2).map(\.links), [[4], [4]])
         XCTAssertEqual(rhythm.acknowledgment?.row, .jumping, "Applied is verified pet state, not a pixels claim")
         XCTAssertTrue(log.entries.suffix(2).allSatisfy { $0.unlinkedSources == 0 })
         let text = log.entries.map { $0.event.title + $0.event.detail }.joined()

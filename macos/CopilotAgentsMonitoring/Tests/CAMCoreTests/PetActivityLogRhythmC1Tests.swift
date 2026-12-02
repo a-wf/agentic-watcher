@@ -23,7 +23,7 @@ final class PetActivityLogRhythmC1Tests: XCTestCase {
         _ rhythm: inout PetVisualRhythm, _ seconds: TimeInterval, _ events: [PetLiveEvent] = [],
         canAnimate: Bool = true, state: PetAnimationState = .running
     ) {
-        rhythm.observe(snapshot(seconds, events), factualState: state, completionReactions: true,
+        rhythm.observe(snapshot(seconds, events), factualState: state, statusIsHealth: state == .waiting || state == .failed, completionReactions: true,
                        canAnimate: canAnimate, now: date(seconds))
     }
 
@@ -56,40 +56,31 @@ final class PetActivityLogRhythmC1Tests: XCTestCase {
         }
     }
 
-    func testChosenPendingReplacementProtectedLifeAndCooldownReportsActualDecisionsOnce() throws {
+    func testFiniteQueueReportsIndividualProvenanceWhileContinuousWorkDoesNotQueue() throws {
         var rhythm = PetVisualRhythm(reportsTransitions: true)
         observe(&rhythm, 0)
-        for time in [0.0, 5, 10, 15, 20] {
-            rhythm.observeAmbient(interval: 20, factualState: .running, canAnimate: true,
-                                  now: date(time), random: { _ in 9 })
-        }
-        XCTAssertEqual(rhythm.takeReports().map(\.event), [.restingStarted(seconds: 9)])
         observe(&rhythm, 21, [event(.workAdded, 1, 21), event(.sessionOpened, 2, 21)])
-        let held = rhythm.takeReports()
-        XCTAssertEqual(held.map(\.event), [
-            .reactionNotUsed(.waveReserved), .reactionChosen(.workAdded, considered: 2), .reactionHeld
-        ])
-        XCTAssertEqual(held.map(\.liveTokens), [[2], [1, 2], [1, 2]])
+        let notQueued = rhythm.takeReports()
+        XCTAssertEqual(notQueued.map(\.event), [.reactionNotUsed(.continuousActivity), .reactionNotUsed(.waveReserved)])
+        XCTAssertEqual(notQueued.map(\.liveTokens), [[1], [2]])
         XCTAssertNil(rhythm.acknowledgment)
-        XCTAssertEqual(rhythm.pending?.event, .workAdded)
-        observe(&rhythm, 22, [event(.subagentCompleted, 3, 22)])
-        XCTAssertEqual(rhythm.takeReports().map(\.event), [
-            .reactionChosen(.subagentCompleted, considered: 1), .reactionSkipped(.replaced), .reactionHeld
+        XCTAssertNil(rhythm.pending)
+        observe(&rhythm, 22, [event(.subagentCompleted, 4, 22), event(.subagentCompleted, 3, 22)])
+        let started = rhythm.takeReports()
+        XCTAssertEqual(started.map(\.event), [
+            .reactionQueued(.subagentCompleted, position: 1), .reactionQueued(.subagentCompleted, position: 2),
+            .reactionStarted(.jumping),
         ])
-        observe(&rhythm, 23)
-        let applied = rhythm.takeReports()
-        XCTAssertEqual(applied.map(\.event), [.reactionStarted(.jumping), .restingPaused])
-        XCTAssertEqual(applied.map(\.liveTokens), [[3], []])
+        XCTAssertEqual(started.map(\.liveTokens), [[3], [4], [3]])
         XCTAssertEqual(try XCTUnwrap(rhythm.acknowledgment).row, .jumping)
-        XCTAssertNotNil(rhythm.resumingCue)
-        observe(&rhythm, 24, [event(.workStarted, 4, 24)])
-        XCTAssertEqual(rhythm.takeReports().map(\.event), [
-            .reactionChosen(.workStarted, considered: 1), .reactionSkipped(.cooldown)
-        ])
-        observe(&rhythm, 28, [event(.workStarted, 4, 24)])
-        XCTAssertTrue(rhythm.takeReports().isEmpty, "Expiry or a repeated token is not a new activity")
-        XCTAssertNil(rhythm.acknowledgment)
-        XCTAssertNotNil(rhythm.ambient)
+        observe(&rhythm, 23, [event(.workStarted, 5, 23)])
+        XCTAssertEqual(rhythm.takeReports().map(\.event), [.reactionNotUsed(.continuousActivity)])
+        observe(&rhythm, 27.05, [event(.subagentCompleted, 4, 22)])
+        let next = rhythm.takeReports()
+        XCTAssertEqual(next.map(\.event), [.reactionStarted(.jumping)])
+        XCTAssertEqual(next.map(\.liveTokens), [[4]])
+        observe(&rhythm, 28, [event(.subagentCompleted, 4, 22)])
+        XCTAssertTrue(rhythm.takeReports().isEmpty)
     }
 
     func testReasonsAreOnlyForConsumedEventsAndSuppressionDoesNotReplayAfterRecovery() {
@@ -110,13 +101,13 @@ final class PetActivityLogRhythmC1Tests: XCTestCase {
         }
         var rhythm = PetVisualRhythm(reportsTransitions: true)
         observe(&rhythm, 0)
-        rhythm.observe(snapshot(31, [event(.workStarted, 1, 0)]), factualState: .running,
+        rhythm.observe(snapshot(31, [event(.workStarted, 1, 0)]), factualState: .running, statusIsHealth: false,
                        completionReactions: false, canAnimate: true, now: date(31))
         XCTAssertEqual(rhythm.takeReports().map(\.event), [.reactionNotUsed(.stale)])
-        rhythm.observe(snapshot(32, [event(.subagentCompleted, 2, 32)]), factualState: .running,
+        rhythm.observe(snapshot(32, [event(.subagentCompleted, 2, 32)]), factualState: .running, statusIsHealth: false,
                        completionReactions: false, canAnimate: true, now: date(32))
         XCTAssertEqual(rhythm.takeReports().map(\.event), [.reactionNotUsed(.completionReactionsOff)])
-        rhythm.observe(snapshot(33, [event(.workAdded, 3, 33)], paused: true), factualState: .running,
+        rhythm.observe(snapshot(33, [event(.workAdded, 3, 33)], paused: true), factualState: .running, statusIsHealth: false,
                        completionReactions: true, canAnimate: true, now: date(33))
         XCTAssertEqual(rhythm.takeReports().map(\.event), [.reactionNotUsed(.watcherNotCaughtUp)])
         observe(&rhythm, 34, [event(.workAdded, 3, 33)])
@@ -126,22 +117,28 @@ final class PetActivityLogRhythmC1Tests: XCTestCase {
     func testSuspensionAndNaturalExpiryAreFiniteAndClockDiscontinuityIsNotActivity() {
         var rhythm = PetVisualRhythm(reportsTransitions: true)
         observe(&rhythm, 0)
-        observe(&rhythm, 1, [event(.workStarted, 1, 1)])
+        observe(&rhythm, 1, [event(.subagentCompleted, 1, 1)])
         _ = rhythm.takeReports()
         rhythm.suspend(at: date(2), reason: .pointer)
         XCTAssertEqual(rhythm.takeReports().map(\.event), [.reactionStopped(.pointer)])
         rhythm.suspend(at: date(2), reason: .pointer)
         XCTAssertTrue(rhythm.takeReports().isEmpty)
         for time in [20.0, 25, 30, 35, 40] {
-            rhythm.observeAmbient(interval: 20, factualState: .running, canAnimate: true,
+            rhythm.observeAmbient(interval: 20, factualState: .idle, canAnimate: true,
                                   now: date(time), random: { _ in 9 })
         }
         XCTAssertEqual(rhythm.takeReports().map(\.event), [.restingStarted(seconds: 9)])
-        rhythm.observeAmbient(interval: 20, factualState: .running, canAnimate: true,
-                              now: date(39), random: { _ in XCTFail("Clock reversal cannot sample life"); return 9 })
+        rhythm.observeAmbient(interval: 20, factualState: .idle, canAnimate: true,
+                              now: date(40.5), random: { _ in XCTFail("An active life cannot sample again"); return 9 })
+        rhythm.observeAmbient(interval: 20, factualState: .idle, canAnimate: true,
+                              now: date(40.4), random: { _ in XCTFail("Clock reversal cannot sample life"); return 9 })
         XCTAssertEqual(rhythm.takeReports().map(\.event), [.restingStopped(.discontinuity)])
-        XCTAssertNil(rhythm.ambient)
-        XCTAssertNil(rhythm.nextDeadline(after: date(39)))
+        XCTAssertEqual(rhythm.ambient?.state(at: date(41.099)), .idle)
+        XCTAssertNil(rhythm.ambient?.state(at: date(41.101)))
+        XCTAssertEqual(rhythm.nextDeadline(after: date(40.4)), date(41.1))
+        rhythm.observeAmbient(interval: 20, factualState: .idle, canAnimate: true,
+                              now: date(41.101), random: { _ in XCTFail("Restarted wait cannot sample life"); return 9 })
+        XCTAssertNil(rhythm.activeCue(at: date(41.101)))
     }
 
     func testReportingPreservesStateDeadlinesAndRandomDrawsOverMixedSequence() {
@@ -158,13 +155,13 @@ final class PetActivityLogRhythmC1Tests: XCTestCase {
             let events = liveEvents.filter { $0.at <= date(time) }
             let canAnimate = !(60...65).contains(second)
             let input = snapshot(time, events, paused: second == 30, backfill: second == 31)
-            ordinary.observe(input, factualState: .running, completionReactions: true,
+            ordinary.observe(input, factualState: .idle, statusIsHealth: false, completionReactions: true,
                              canAnimate: canAnimate, now: date(time))
-            reporting.observe(input, factualState: .running, completionReactions: true,
+            reporting.observe(input, factualState: .idle, statusIsHealth: false, completionReactions: true,
                               canAnimate: canAnimate, now: date(time))
-            ordinary.observeAmbient(interval: 20, factualState: .running, canAnimate: canAnimate,
+            ordinary.observeAmbient(interval: 20, factualState: .idle, canAnimate: canAnimate,
                                     now: date(time), random: { _ in ordinaryDraws += 1; return 9 })
-            reporting.observeAmbient(interval: 20, factualState: .running, canAnimate: canAnimate,
+            reporting.observeAmbient(interval: 20, factualState: .idle, canAnimate: canAnimate,
                                      now: date(time), random: { _ in reportingDraws += 1; return 9 })
             XCTAssertEqual(ordinary.acknowledgment, reporting.acknowledgment)
             XCTAssertEqual(ordinary.ambient, reporting.ambient)
@@ -185,15 +182,15 @@ final class PetActivityLogRhythmC1Tests: XCTestCase {
         for second in 1...1_000 { observe(&rhythm, Double(second)) }
         XCTAssertTrue(rhythm.reports.isEmpty)
         XCTAssertNil(rhythm.nextDeadline(after: date(1_000)))
-        for index in 1...200 {
+        for index in 1...300 {
             let time = Double(1_000 + index)
             observe(&rhythm, time, [event(.workAdded, UInt64(index), time)], canAnimate: false)
         }
-        XCTAssertEqual(rhythm.reports.count, 64)
-        XCTAssertEqual(rhythm.reports.first?.liveTokens, [137])
-        XCTAssertEqual(rhythm.reports.last?.liveTokens, [200])
+        XCTAssertEqual(rhythm.reports.count, 256)
+        XCTAssertEqual(rhythm.reports.first?.liveTokens, [45])
+        XCTAssertEqual(rhythm.reports.last?.liveTokens, [300])
         XCTAssertTrue(rhythm.reports.allSatisfy { $0.event == .reactionSkipped(.cannotAnimate) })
-        XCTAssertEqual(rhythm.takeReports().count, 64)
+        XCTAssertEqual(rhythm.takeReports().count, 256)
         XCTAssertTrue(rhythm.takeReports().isEmpty)
     }
 }

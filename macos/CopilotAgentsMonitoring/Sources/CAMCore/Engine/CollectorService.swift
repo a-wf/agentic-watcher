@@ -2,8 +2,10 @@ import CoreServices
 import Foundation
 
 /// Owns the collector on one serial queue and decides when passes run:
-/// FSEvents change signals on the approved roots (sub-second latency after
-/// the source flushes), a bounded polling fallback timer, and immediate
+/// FSEvents change signals on the approved roots and, while it exists, the
+/// dedicated native observer feed directory (`Collector.watchPaths()`;
+/// sub-second latency after the source flushes; the app never writes there,
+/// so no feedback loop), a bounded polling fallback timer, and immediate
 /// follow-up passes while backfill is pending. Requests are coalesced, so at
 /// most one pass is queued at a time.
 public final class CollectorService: @unchecked Sendable {

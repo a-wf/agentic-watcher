@@ -4,7 +4,12 @@
 //
 // Swift-only, single process: the SwiftUI menu-bar app embeds the collector
 // (architecture-proposal.md option L2). No credentials, hooks, telemetry
-// export, IPC, daemon, or CLI. Networking has two narrow manual exceptions: a single
+// export, IPC, daemon, or CLI. Besides the approved Copilot roots, the
+// collector may read one optional local input: bounded, private metadata files
+// in the app's own data directory (`NativeFeed/`) written by the opt-in Copilot
+// CLI observer extension in `integrations/copilot-extension/` (never installed,
+// launched or contacted by the app; plain files, no socket or server; see
+// Sources/CAMCore/Pets/PetNativeFeed.swift). Networking has two narrow manual exceptions: a single
 // HTTPS GET of the public models.dev price catalog, only when the user presses
 // "Refresh" on the Tokens tab's fallback-prices card (no automatic, startup or
 // background requests; no session/model IDs, prompts or usage data are sent; see

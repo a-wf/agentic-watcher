@@ -71,7 +71,7 @@ final class PetReactionPreferencesC1Tests: XCTestCase {
         let key = PresentationPreferences.petReactionFrequencyKey
         let defaults = PetReactionC1Defaults()
         XCTAssertEqual(PresentationPreferences.loadPetReactionFrequency(defaults: defaults), .discreet)
-        XCTAssertEqual(PresentationPreferences.loadPetReactionFrequency(defaults: defaults).cooldown, 15)
+        XCTAssertEqual(PresentationPreferences.loadPetReactionFrequency(defaults: defaults).decorativeSpacing, 15)
         XCTAssertNil(PresentationPreferences.loadPetReactionFrequency(defaults: defaults).ambientInterval)
         XCTAssertFalse(PresentationPreferences.loadPetReactionFrequency(defaults: defaults).wandersOften)
         let invalid: [Any] = [
@@ -104,7 +104,7 @@ final class PetReactionPreferencesC1Tests: XCTestCase {
             XCTAssertEqual(choice, expected)
             PresentationPreferences.savePetReactionFrequency(choice, defaults: defaults)
             XCTAssertEqual(PresentationPreferences.loadPetReactionFrequency(defaults: defaults), expected)
-            XCTAssertEqual(PresentationPreferences.loadPetReactionFrequency(defaults: defaults).cooldown, gap)
+            XCTAssertEqual(PresentationPreferences.loadPetReactionFrequency(defaults: defaults).decorativeSpacing, gap)
             XCTAssertEqual(choice.wandersOften, expected == .frequent)
             XCTAssertEqual(choice.ambientInterval, expected == .discreet ? nil : expected == .moderate ? 45 : 20,
                            "Header/legacy ambient cadence is unchanged")

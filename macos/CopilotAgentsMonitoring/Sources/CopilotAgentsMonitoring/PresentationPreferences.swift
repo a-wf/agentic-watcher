@@ -49,12 +49,16 @@ enum PetExpressionProvider: String, CaseIterable, Equatable, Sendable {
     }
 }
 
-/// Deterministic pet visual cues only, not local-model request pacing.
-/// Foundation-only so preference harnesses do not need CAMCore.
-/// Two separate effects: the start-to-start event `cooldown` between 3 s
-/// reactions to fresh activity (15/8/6 s), and an optional `ambientInterval`
-/// for a meaningless resting animation (none at Discreet) that never counts
-/// as a reaction. Unrelated to the collector's polling fallback.
+/// Decorative pet life only, not Copilot reactions and not local-model
+/// request pacing. Foundation-only so preference harnesses do not need
+/// CAMCore. It sets the minimum spacing between decorative starts
+/// (`decorativeSpacing`, 15/8/6 s: resting life, spontaneous gestures and
+/// optional local-model accents/poses; walks keep their longer gaps), an
+/// optional `ambientInterval` for a meaningless resting animation (none at
+/// Discreet; 45/20 s, stricter than the minimum) and, at Frequent, the
+/// desktop pet's companion life. Copilot reactions and ongoing activity are
+/// never throttled or delayed by it. Unrelated to the collector's polling
+/// fallback.
 enum PetReactionFrequency: String, CaseIterable, Equatable, Sendable {
     case discreet
     case moderate
@@ -80,7 +84,9 @@ enum PetReactionFrequency: String, CaseIterable, Equatable, Sendable {
         }
     }
 
-    var cooldown: TimeInterval {
+    /// Minimum start-to-start spacing of decorative starts (never applied to
+    /// Copilot activity or reactions).
+    var decorativeSpacing: TimeInterval {
         switch self {
         case .discreet: return 15
         case .moderate: return 8
@@ -101,7 +107,8 @@ enum PetReactionFrequency: String, CaseIterable, Equatable, Sendable {
     /// Frequent only: with "Let the pet wander" on, the desktop pet's
     /// resting life comes every 6–10 s, about half the time as a short walk
     /// and otherwise as the Idle animation (replacing the 20 s interval
-    /// there). The header and the event cooldown are unchanged.
+    /// there), only while Copilot shows no ongoing activity. The header is
+    /// unchanged.
     var wandersOften: Bool { self == .frequent }
 
     var label: String {
@@ -119,7 +126,7 @@ enum PetReactionFrequency: String, CaseIterable, Equatable, Sendable {
         case .moderate: resting = "occasional resting animation"
         case .frequent: resting = "more frequent resting animation"
         }
-        return "\(label), at least \(Int(cooldown)) seconds between activity reactions, \(resting)"
+        return "\(label), at least \(Int(decorativeSpacing)) seconds between decorative animations, \(resting); Copilot activity and reactions are not affected"
     }
 }
 

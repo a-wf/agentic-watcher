@@ -176,7 +176,10 @@ public struct PetTransitionDetector: Sendable {
         let baseline = lastToken
         lastToken = max(lastToken ?? 0, newestToken ?? 0)
         guard let baseline else { return PetTransitionBatch() }
+        // Exact dedup by the collector's in-run token: one event per token.
+        var seen = Set<UInt64>()
         let fresh = snapshot.frame.liveEvents.filter { $0.token > baseline }.sorted { $0.token < $1.token }
+            .filter { seen.insert($0.token).inserted }
         var batch = PetTransitionBatch()
         guard !snapshot.frame.ingestionPaused, !snapshot.backfillInProgress else {
             batch.ignored = fresh.map { PetIgnoredLiveEvent(event: $0, reason: .watcherNotCaughtUp) }

@@ -59,6 +59,34 @@ public struct PetLiveEvent: Sendable, Equatable {
     }
 }
 
+/// What a live slice could not check, reported instead of being dropped
+/// silently (anonymous: a kind, a time and an in-run sequence only).
+public enum PetObservationNoticeKind: String, Sendable, Equatable, CaseIterable {
+    /// A live slice held more completion-related records than one slice may
+    /// check (`PetReactionObserver.maxSignals`): to keep exact de-duplication
+    /// none of them reacted. How many were new completions is unknown.
+    case completionsUnchecked
+    /// A live slice held more start/opening records than one slice may
+    /// check (`PetLiveActivityObserver.maxSignals`): no start event was
+    /// derived from it (ongoing activity states still are). Count unknown.
+    case startsUnchecked
+}
+
+/// One anonymous notice (see `PetObservationNoticeKind`).
+public struct PetObservationNotice: Sendable, Equatable {
+    public let kind: PetObservationNoticeKind
+    /// Collector pass time.
+    public let at: Date
+    /// Increases per notice within one app run; carries no identity.
+    public let sequence: UInt64
+
+    public init(kind: PetObservationNoticeKind, at: Date, sequence: UInt64) {
+        self.kind = kind
+        self.at = at
+        self.sequence = sequence
+    }
+}
+
 /// Per-live-slice, in-order classified records (staged until commit).
 struct PetLiveActivityObserver {
     enum Signal: Equatable {
@@ -108,15 +136,38 @@ struct PetLiveActivityObserver {
 }
 
 /// Collector-owned, bounded, memory-only live event sequence.
+///
+/// Two separately bounded windows share one token sequence: verified
+/// sub-agent completions (finite reactions; `maxCompletionEvents`, more
+/// than the pet's 1 playing + 50 waiting) and every other category (starts
+/// and openings, reconciled into the ongoing pose; `maxEvents`). A burst of
+/// starts can therefore never evict completions, and the reverse. An event
+/// dropped from either window before the app read it is still counted by
+/// the activity log as "not seen" (token gap), never silently invented.
 struct PetLiveEventLog {
     /// Work within this long counts as ongoing (no new "started" event).
     static let quietGap: TimeInterval = 60
     /// Events kept for snapshots.
     static let retention: TimeInterval = 60
+    /// Non-completion categories kept (starts, openings).
     static let maxEvents = 16
+    /// Completions kept (at least 51: one playing plus 50 waiting).
+    static let maxCompletionEvents = 64
+    /// Most events one frame can carry.
+    static let maxFrameEvents = maxEvents + maxCompletionEvents
     static let maxSessions = 512
 
-    private(set) var events: [PetLiveEvent] = []
+    /// Notices kept for snapshots (same retention, except that the newest
+    /// is always kept: its consecutive `sequence` lets a reader that missed
+    /// earlier ones, to capacity or expiry, report exactly how many).
+    static let maxNotices = 16
+
+    private(set) var notices: [PetObservationNotice] = []
+    private var nextNotice: UInt64 = 1
+    private var otherEvents: [PetLiveEvent] = []
+    private var completionEvents: [PetLiveEvent] = []
+    /// Both windows, in token (collector) order.
+    var events: [PetLiveEvent] { (otherEvents + completionEvents).sorted { $0.token < $1.token } }
     /// Latest observed work per session (pass time for live records,
     /// record time for history), only while within `quietGap`.
     private var lastWork: [String: Date] = [:]
@@ -176,7 +227,8 @@ struct PetLiveEventLog {
         bound()
     }
 
-    /// Live completion reactions just committed by the same slice.
+    /// Live completion reactions just committed by the same slice (the
+    /// exact count `PetReactionLog.apply` created, never a capped history).
     mutating func appendCompletions(_ count: Int, now: Date) {
         guard count > 0 else { return }
         for _ in 0..<count { append(.subagentCompleted, now: now) }
@@ -184,19 +236,39 @@ struct PetLiveEventLog {
     }
 
     /// Events within `retention` of `now` (oldest first).
+    /// A committed live slice overflowed: reported, never silently lost.
+    mutating func noteOverflow(_ kind: PetObservationNoticeKind, now: Date) {
+        notices.append(PetObservationNotice(kind: kind, at: now, sequence: nextNotice))
+        nextNotice &+= 1
+        if notices.count > Self.maxNotices { notices.removeFirst(notices.count - Self.maxNotices) }
+    }
+
+    /// Notices within `retention` of `now` (oldest first).
+    func recentNotices(now: Date) -> [PetObservationNotice] {
+        var recent = notices.filter { now.timeIntervalSince($0.at) <= Self.retention && $0.at <= now.addingTimeInterval(1) }
+        // The newest is always carried, so no notice can vanish unnoticed.
+        if let newest = notices.last, recent.last != newest { recent.append(newest) }
+        return recent
+    }
+
     func recent(now: Date) -> [PetLiveEvent] {
         events.filter { now.timeIntervalSince($0.at) <= Self.retention && $0.at <= now.addingTimeInterval(1) }
     }
 
     mutating func prune(now: Date) {
-        events.removeAll { now.timeIntervalSince($0.at) > Self.retention }
+        let newest = notices.last
+        notices.removeAll { now.timeIntervalSince($0.at) > Self.retention && $0 != newest }
+        otherEvents.removeAll { now.timeIntervalSince($0.at) > Self.retention }
+        completionEvents.removeAll { now.timeIntervalSince($0.at) > Self.retention }
         lastWork = lastWork.filter { Self.isRecent($0.value, now: now) }
         lastChildWork = lastChildWork.filter { Self.isRecent($0.value, now: now) }
         lastRoleStart = lastRoleStart.filter { Self.isRecent($0.value, now: now) }
     }
 
     mutating func removeAll() {
-        events.removeAll()
+        notices.removeAll()
+        otherEvents.removeAll()
+        completionEvents.removeAll()
         lastWork.removeAll()
         lastChildWork.removeAll()
         lastRoleStart.removeAll()
@@ -208,12 +280,16 @@ struct PetLiveEventLog {
     }
 
     private mutating func append(_ kind: PetExpressionEvent, now: Date, role: PetAgentRole? = nil) {
-        events.append(PetLiveEvent(kind: kind, at: now, token: nextToken, agentRole: role))
+        let event = PetLiveEvent(kind: kind, at: now, token: nextToken, agentRole: role)
+        if kind == .subagentCompleted { completionEvents.append(event) } else { otherEvents.append(event) }
         nextToken &+= 1
     }
 
     private mutating func bound() {
-        if events.count > Self.maxEvents { events.removeFirst(events.count - Self.maxEvents) }
+        if otherEvents.count > Self.maxEvents { otherEvents.removeFirst(otherEvents.count - Self.maxEvents) }
+        if completionEvents.count > Self.maxCompletionEvents {
+            completionEvents.removeFirst(completionEvents.count - Self.maxCompletionEvents)
+        }
         lastWork = Self.capped(lastWork)
         lastChildWork = Self.capped(lastChildWork)
         lastRoleStart = Self.capped(lastRoleStart, limit: Self.maxSessions * 2)

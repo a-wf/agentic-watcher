@@ -32,21 +32,32 @@ import SwiftUI
 ///   life is the caller's own (see `PetVisualRhythm.observeAmbient` and the
 ///   desktop pet's `deferredIdleLife`).
 ///
+/// It also carries each surface's latest actual decorative start (its own
+/// 15/8/6 s gate, `PetVisualRhythm.lastDecorativeStart`) so that a
+/// decoration drawn on a surface by someone else — a local-model accent on
+/// the header pet — is checked against, and charged to, that surface's one
+/// clock. Per surface only: the header's starts never gate the desktop pet
+/// or the other way round, and Copilot or user cues are never involved.
+///
 /// One instance per app run, created by the app delegate; main actor only,
 /// so a start and its report happen before the other surface's next check.
 /// Both surfaces must report with the same wall clock.
 @MainActor
 final class PetAmbientIdleLease {
-    /// Longest hold from its report: a full ambient life plus one event cue
-    /// (a paused life resumes at the cue end with at most its full life
-    /// left), seconds.
+    /// Longest hold from its report: a full ambient life plus one finite
+    /// reaction (a paused life resumes at the reaction end with at most its
+    /// full life left; a reaction is at most 30 s plus its last cycle),
+    /// seconds. Each queued reaction re-reports the hold.
     static let maximumHold: TimeInterval =
-        PetVisualRhythm.ambientDurationRange.upperBound + PetReactionDuration.range.upperBound
+        PetVisualRhythm.ambientDurationRange.upperBound + PetVisualRhythm.maximumFiniteDuration
 
     /// Each surface's Idle life end; only ends after `latest` are kept.
     private var holds: [PetActivityLogSurface: Date] = [:]
     /// The latest time any call was made at (nil before the first call).
     private var latest: Date?
+    /// Each surface's latest actual decorative start (kept across hiding:
+    /// the spacing still applies when it shows again).
+    private var decorativeStarts: [PetActivityLogSurface: Date] = [:]
 
     init() {}
 
@@ -60,12 +71,33 @@ final class PetAmbientIdleLease {
     /// The surface's current Idle life, from its rhythm after a decision
     /// (none, an ended one or a gesture releases it).
     func update(_ surface: PetActivityLogSurface, rhythm: PetVisualRhythm, at now: Date) {
+        if let start = rhythm.lastDecorativeStart { noteDecorativeStart(surface, at: start) }
         advance(to: now)
         guard let end = rhythm.activeIdleLifeEnd(at: now), end > now else {
             holds[surface] = nil
             return
         }
         holds[surface] = min(end, now.addingTimeInterval(Self.maximumHold))
+    }
+
+    /// A decoration actually started showing on `surface` at `date` (later
+    /// starts win; reporting the same start again changes nothing).
+    func noteDecorativeStart(_ surface: PetActivityLogSurface, at date: Date) {
+        if let known = decorativeStarts[surface], known >= date { return }
+        decorativeStarts[surface] = date
+    }
+
+    /// `surface`'s latest actual decorative start (nil: none yet).
+    func decorativeStart(of surface: PetActivityLogSurface) -> Date? {
+        decorativeStarts[surface]
+    }
+
+    /// Whether a decoration may start on `surface` at `now`: at least
+    /// `spacing` after its latest decorative start (a clock moving
+    /// backwards allows one; nothing is caught up).
+    func allowsDecorativeStart(_ surface: PetActivityLogSurface, at now: Date, spacing: TimeInterval) -> Bool {
+        guard spacing.isFinite, spacing > 0, let last = decorativeStarts[surface], now >= last else { return true }
+        return now.timeIntervalSince(last) >= spacing
     }
 
     /// The surface has no Idle life (hidden, torn down).

@@ -16,8 +16,11 @@ import Foundation
 // are never read for this. No substring, case folding or inference.
 //
 // The category is a *type* of helper that started; it says nothing about
-// how long it works, whether it is still running, or whether anyone waits.
-// `planTest` is shown with the Waiting row as a calm posture only.
+// how long it works or whether anyone waits. How long it runs comes only
+// from that same actor's own records (`PetActivity.swift`): while it is a
+// working actor its pose (`PetActivityPose`) loops. `planTest` is shown with
+// the Waiting row as a calm Plan/Test activity posture, never as a wait for
+// the user.
 
 /// Anonymous agent-type category of a verified live sub-agent start.
 public enum PetAgentRole: String, Sendable, CaseIterable, Equatable {
@@ -50,6 +53,52 @@ public enum PetAgentRole: String, Sendable, CaseIterable, Equatable {
         case .review: return "review"
         case .planTest: return "plan/test"
         case .other: return "other/unknown"
+        }
+    }
+}
+
+/// Continuous pose of a working actor (exact role mapping only): reviewer
+/// and test-reviewer → Review; planner and tester → Plan/Test (a calm
+/// activity posture on the Waiting row, never "waiting for you"); the root
+/// and every other or unknown sub-agent → Work.
+public enum PetActivityPose: String, Sendable, CaseIterable, Equatable, Hashable {
+    case work
+    case review
+    case planTest = "plan_test"
+
+    public init(role: PetAgentRole) {
+        switch role {
+        case .review: self = .review
+        case .planTest: self = .planTest
+        case .other: self = .work
+        }
+    }
+
+    /// Shown when several actors work at once: Review, then Plan/Test, then Work.
+    public static let precedence: [PetActivityPose] = [.review, .planTest, .work]
+
+    /// The verified row it loops.
+    public var row: PetAnimationState {
+        switch self {
+        case .work: return .running
+        case .review: return .review
+        case .planTest: return .waiting
+        }
+    }
+
+    public var label: String {
+        switch self {
+        case .work: return "Work"
+        case .review: return "Review"
+        case .planTest: return "Plan/Test"
+        }
+    }
+
+    public var headline: String {
+        switch self {
+        case .work: return "Working"
+        case .review: return "Reviewing"
+        case .planTest: return "Planning or testing"
         }
     }
 }

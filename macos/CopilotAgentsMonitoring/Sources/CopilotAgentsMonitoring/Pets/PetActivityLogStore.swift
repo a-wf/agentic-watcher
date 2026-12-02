@@ -25,6 +25,7 @@ import SwiftUI
 final class PetActivityLogStore: ObservableObject {
     @Published private(set) var log = PetActivityLog()
     private var liveEvents: AnyCancellable?
+    private var notices: AnyCancellable?
 
     init() {}
 
@@ -32,6 +33,18 @@ final class PetActivityLogStore: ObservableObject {
     /// (synchronously; no scheduling, timer or extra request).
     func observeLiveEvents(from snapshots: AnyPublisher<[PetLiveEvent], Never>) {
         liveEvents = snapshots.sink { [weak self] in self?.observeLiveEvents($0) }
+    }
+
+    /// Logs the collector's overflow notices from every snapshot published
+    /// by `snapshots` (synchronously; each once, never invented counts).
+    func observeNotices(from snapshots: AnyPublisher<[PetObservationNotice], Never>) {
+        notices = snapshots.sink { [weak self] in self?.observeNotices($0) }
+    }
+
+    /// Logs the notices above the notice cursor (each once).
+    func observeNotices(_ notices: [PetObservationNotice]) {
+        guard notices.contains(where: { $0.sequence > log.noticeCursor }) else { return }
+        log.observeNotices(notices)
     }
 
     /// Logs the live events above the cursor (each once, gaps counted).
@@ -66,6 +79,8 @@ final class PetActivityLogStore: ObservableObject {
     func shutdown() {
         liveEvents?.cancel()
         liveEvents = nil
+        notices?.cancel()
+        notices = nil
     }
 }
 

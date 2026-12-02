@@ -1,39 +1,54 @@
 import Foundation
 
 // Pet activity: a small, memory-only projection of session activity built
-// from the event types, top-level `agentId` presence and timestamps of
-// records the collector already reads (no `data` field, prompt, tool
-// argument or result is examined; nothing is persisted; no store schema
-// change). It drives the pet animation only.
+// from records the collector already reads and, optionally, from the
+// bounded native observer feed (`PetNativeFeed.swift`). Nothing is
+// persisted; no store schema change. It drives the pet animation only.
 //
-// Semantics (documented, conservative):
-// - Openness and turn activity are separate. A root (no top-level
-//   `agentId`) `session.start` / `session.resume` is an *opening*. A
-//   `assistant.turn_start`, `tool.execution_start` or `subagent.started`
-//   (root or sub-agent) is *work*. A root `session.shutdown` is *terminal*.
-// - A *verified turn end* makes an open session idle without closing it.
-//   No root turn-end record type has been verified against local logs yet,
-//   so `PetActivitySignals.verified.rootTurnEndTypes` is empty: a working
-//   session stays working until 600 s pass without any validly dated
-//   opening/work/turn-end/shutdown record (*inactivity expiry*, reported
-//   separately — never as a turn end), and shutdown is never counted as a
-//   turn end. Other record types are not timestamp-parsed (cost).
-// - A strictly newer root opening/work record after a shutdown reopens the
-//   session; ties keep it closed. Sub-agent records never open or close a
-//   session. Per-kind maxima make the result independent of record order;
-//   ties are resolved toward the less active state (opening/turn end over
-//   work).
-// - Timestamps must parse and be at most `maxFutureSkew` ahead of the
-//   pass time; undated records are ignored, except an undated root
-//   shutdown, which closes the session as of the latest classified record
-//   read before it (when none is known, any later dated opening or work
-//   record reopens it).
-// - After an app restart only stored main-lifecycle times (latest dated
-//   root opening and shutdown) seed the projection; the kinds of records
-//   read before the restart are unknown, so work is detected again only
-//   from newly read records.
-// - Optional sub-agent completion reactions (`PetReactions.swift`) ride
-//   along in the frame; they never change these marks or states.
+// Session log evidence (only `type`, the top-level `agentId`, `timestamp`
+// and, for sub-agent starts, `data.toolCallId` presence plus an exact
+// `data.agentName` comparison are read; no prompt, tool argument or result):
+// - A root (no top-level `agentId`) `session.start` / `session.resume` is an
+//   *opening*. `assistant.turn_start`, `tool.execution_start` or
+//   `subagent.started` is *work* of its actor: the root, or the sub-agent
+//   named by a well-formed top-level `agentId` (hashed per session at once,
+//   `SessionEventAdapter.agentDigest`). A root `session.shutdown` is
+//   *terminal*. A sub-agent's own `subagent.completed` / `subagent.failed`
+//   ends that actor (never a success claim; never ends the root or other
+//   actors). A sub-agent start's exact agent type (`PetAgentRole`) gives its
+//   pose: review → Review, plan/test → Plan/Test, anything else → Work.
+// - No session-log record verifies a root turn end or idle, so from logs
+//   alone working stays working until 600 s pass without any validly dated
+//   classified record (*inactivity expiry*, reported separately — never as
+//   idle, finished or success); a sub-agent actor silent that long no
+//   longer counts as working either.
+// Native feed evidence (only when a fresh, validated feed matches a session
+// under the approved root exactly; see `PetNativeFeed.swift`):
+// - Root `assistant.idle` = *foreground idle*: it ends root work only;
+//   other sessions and sub-agents keep their own state.
+// - `session.idle` = *whole-session quiescence*: it ends root and every
+//   sub-agent of that session as of its time.
+// - `assistant.turn_end` is a model-turn end, not idle and not success; it
+//   is not used. A later turn or tool start reopens work in every case.
+// - *Input requested*: an explicit `ask_user` question (exact
+//   `tool.execution_start` → `elicitation.requested` toolCallId join) that
+//   the native observer has not seen closed by that same actor's exact
+//   request completion/response or ask call end (or abandoned by a session
+//   or sub-agent end/restart). Idle never closes it. Never inferred from
+//   silence, roles, timeouts or tool starts alone, and never claimed
+//   visible or answered.
+// - Aborted idles are kept as such (never success). A stale, disconnected
+//   or rejected feed contributes nothing: the session falls back to log
+//   evidence, never to idle or finished.
+// Merging is by latest time per signal, so newer evidence of either source
+// wins (old log work never overrides a newer native idle, and a newer log
+// work record overrides an older native idle). Ties resolve toward the less
+// active state. Timestamps must parse and be at most `maxFutureSkew` ahead
+// of the pass; an undated root shutdown closes the session as of the
+// latest classified record read before it. After an app restart only
+// stored main-lifecycle times seed the projection; work is detected again
+// only from newly read records (an earlier sub-agent's type is then
+// unknown, shown as Work).
 
 /// Record types per signal. Only `verified` is used in production.
 public struct PetActivitySignals: Sendable, Equatable {
@@ -41,36 +56,102 @@ public struct PetActivitySignals: Sendable, Equatable {
     public var workTypes: Set<String>
     public var rootTurnEndTypes: Set<String>
     public var rootShutdownTypes: Set<String>
+    /// A sub-agent's own end (its top-level `agentId`); ends that actor only.
+    public var childEndTypes: Set<String>
 
-    public init(rootOpeningTypes: Set<String>, workTypes: Set<String>, rootTurnEndTypes: Set<String>, rootShutdownTypes: Set<String>) {
+    public init(
+        rootOpeningTypes: Set<String>, workTypes: Set<String>, rootTurnEndTypes: Set<String>,
+        rootShutdownTypes: Set<String>, childEndTypes: Set<String> = []
+    ) {
         self.rootOpeningTypes = rootOpeningTypes
         self.workTypes = workTypes
         self.rootTurnEndTypes = rootTurnEndTypes
         self.rootShutdownTypes = rootShutdownTypes
+        self.childEndTypes = childEndTypes
     }
 
-    /// Missing signal: no verified root turn-end type (see file comment).
+    /// No session-log root turn-end/idle type is verified (see file comment).
     public static let verified = PetActivitySignals(
         rootOpeningTypes: ["session.start", "session.resume"],
         workTypes: ["assistant.turn_start", "tool.execution_start", "subagent.started"],
         rootTurnEndTypes: [],
-        rootShutdownTypes: ["session.shutdown"]
+        rootShutdownTypes: ["session.shutdown"],
+        childEndTypes: ["subagent.completed", "subagent.failed"]
     )
+}
+
+/// Where the shown Copilot state comes from (labels, never colour alone).
+public enum PetActivityProvenance: String, Sendable, Equatable, CaseIterable {
+    /// A fresh native observer feed matched this session exactly.
+    case nativeLive = "native"
+    /// Session log files only (no verified idle; 10-minute expiry).
+    case sessionLog = "log"
+
+    public var label: String {
+        switch self {
+        case .nativeLive: return "Live (native feed)"
+        case .sessionLog: return "Session log"
+        }
+    }
+}
+
+/// Latest dated marks of one sub-agent actor (anonymous outside the collector).
+public struct PetChildActorMarks: Sendable, Equatable {
+    /// Exact agent-type category from its start (`other` when unknown).
+    public var role: PetAgentRole
+    public var work: Date?
+    public var end: Date?
+
+    public init(role: PetAgentRole = .other, work: Date? = nil, end: Date? = nil) {
+        self.role = role
+        self.work = work
+        self.end = end
+    }
+
+    var newest: Date? { PetSessionActivityMarks.later(work, end) }
+
+    /// Later marks win; a known type is never replaced by `other`.
+    mutating func merge(_ other: PetChildActorMarks) {
+        if other.role != .other { role = other.role }
+        work = PetSessionActivityMarks.later(work, other.work)
+        end = PetSessionActivityMarks.later(end, other.end)
+    }
 }
 
 /// Latest validly dated time per signal for one session.
 public struct PetSessionActivityMarks: Sendable, Equatable {
     public var rootOpening: Date?
     public var rootWork: Date?
+    /// Latest sub-agent work of any actor (aggregate; counts as untracked
+    /// work only while no individual actor is tracked).
     public var childWork: Date?
+    /// Root foreground idle (native `assistant.idle`; no log type).
     public var rootTurnEnd: Date?
     public var rootShutdown: Date?
     /// Latest validly dated classified record (root or sub-agent).
     public var latestEvent: Date?
+    /// Whole-session quiescence (native `session.idle`).
+    public var sessionIdle: Date?
+    /// The latest native idle was aborted/interrupted (never success).
+    public var idleAborted: Bool
+    /// Open explicit `ask_user` question since (native, fresh feed only).
+    public var inputRequested: Date?
+    /// A fresh native feed matched this session.
+    public var nativeLive: Bool
+    /// That feed itself observed root lifecycle evidence (an opening, work
+    /// or an idle) since it joined: only then does it replace the log-only
+    /// inactivity expiry (a feed that joined after the last idle knows
+    /// nothing about earlier work).
+    public var nativeObservedRoot: Bool
+    /// Individual sub-agent actors by exact per-session digest (collector
+    /// only; frames carry ordinal keys).
+    var children: [String: PetChildActorMarks]
 
     public init(
         rootOpening: Date? = nil, rootWork: Date? = nil, childWork: Date? = nil,
-        rootTurnEnd: Date? = nil, rootShutdown: Date? = nil, latestEvent: Date? = nil
+        rootTurnEnd: Date? = nil, rootShutdown: Date? = nil, latestEvent: Date? = nil,
+        sessionIdle: Date? = nil, idleAborted: Bool = false, inputRequested: Date? = nil,
+        nativeLive: Bool = false, nativeObservedRoot: Bool = false, childActors: [PetChildActorMarks] = []
     ) {
         self.rootOpening = rootOpening
         self.rootWork = rootWork
@@ -78,9 +159,27 @@ public struct PetSessionActivityMarks: Sendable, Equatable {
         self.rootTurnEnd = rootTurnEnd
         self.rootShutdown = rootShutdown
         self.latestEvent = latestEvent
+        self.sessionIdle = sessionIdle
+        self.idleAborted = idleAborted
+        self.inputRequested = inputRequested
+        self.nativeLive = nativeLive
+        self.nativeObservedRoot = nativeObservedRoot
+        var keyed: [String: PetChildActorMarks] = [:]
+        for (index, actor) in childActors.enumerated() { keyed[String(index)] = actor }
+        self.children = keyed
     }
 
     public static let inactivityExpiry: TimeInterval = 600
+    /// Tracked sub-agent actors per session (most recent kept).
+    public static let maxChildActors = 32
+
+    /// Anonymous sub-agent actors, most recent first.
+    public var childActors: [PetChildActorMarks] {
+        children.sorted { lhs, rhs in
+            let l = lhs.value.newest ?? .distantPast, r = rhs.value.newest ?? .distantPast
+            return l != r ? l > r : lhs.key < rhs.key
+        }.map(\.value)
+    }
 
     mutating func merge(_ other: PetSessionActivityMarks) {
         rootOpening = Self.later(rootOpening, other.rootOpening)
@@ -89,11 +188,29 @@ public struct PetSessionActivityMarks: Sendable, Equatable {
         rootTurnEnd = Self.later(rootTurnEnd, other.rootTurnEnd)
         rootShutdown = Self.later(rootShutdown, other.rootShutdown)
         latestEvent = Self.later(latestEvent, other.latestEvent)
+        sessionIdle = Self.later(sessionIdle, other.sessionIdle)
+        for (key, actor) in other.children { mergeChild(key, actor) }
+    }
+
+    mutating func mergeChild(_ key: String, _ actor: PetChildActorMarks) {
+        if var existing = children[key] {
+            existing.merge(actor)
+            children[key] = existing
+        } else {
+            children[key] = actor
+        }
+        guard children.count > Self.maxChildActors else { return }
+        let keep = children.sorted { lhs, rhs in
+            let l = lhs.value.newest ?? .distantPast, r = rhs.value.newest ?? .distantPast
+            return l != r ? l > r : lhs.key < rhs.key
+        }.prefix(Self.maxChildActors)
+        children = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
     }
 
     /// Most recent of all marks (retention/eviction order).
     var newest: Date? {
-        [rootOpening, rootWork, childWork, rootTurnEnd, rootShutdown, latestEvent].compactMap { $0 }.max()
+        ([rootOpening, rootWork, childWork, rootTurnEnd, rootShutdown, latestEvent, sessionIdle, inputRequested]
+            + children.values.map(\.newest)).compactMap { $0 }.max()
     }
 
     static func later(_ lhs: Date?, _ rhs: Date?) -> Date? {
@@ -107,41 +224,87 @@ public struct PetSessionActivityMarks: Sendable, Equatable {
 
     /// Deterministic state at `now` (see file comment).
     public func state(now: Date, expiry: TimeInterval = inactivityExpiry) -> PetSessionActivityState {
+        activity(now: now, expiry: expiry).state
+    }
+
+    /// State plus the poses of every currently working actor.
+    public func activity(now: Date, expiry: TimeInterval = inactivityExpiry) -> PetSessionActivity {
         if let shutdown = rootShutdown {
-            guard let reopen = Self.later(rootOpening, rootWork), reopen > shutdown else { return .closed }
+            guard let reopen = Self.later(rootOpening, rootWork), reopen > shutdown else {
+                return PetSessionActivity(state: .closed)
+            }
         }
         func afterFloor(_ date: Date?) -> Date? {
             guard let date else { return nil }
             if let floor = rootShutdown, date <= floor { return nil }
             return date
         }
-        let latest = [afterFloor(latestEvent), afterFloor(rootOpening), afterFloor(rootWork),
-                      afterFloor(childWork), afterFloor(rootTurnEnd)].compactMap { $0 }.max()
-        guard let latest else { return .unknown }
-        // Expired once `expiry` (600 s) has fully elapsed: at exactly 600 s
-        // the session is `.expired`, never reported as a turn end (`.idle`).
-        if now.timeIntervalSince(latest) >= expiry { return .expired }
+        // Only a fresh native feed can report an open question.
+        if nativeLive, afterFloor(inputRequested) != nil {
+            return PetSessionActivity(state: .inputRequested)
+        }
+        // Actor ends are not activity: they never extend the expiry.
+        let latest = ([latestEvent, rootOpening, rootWork, childWork, rootTurnEnd, sessionIdle]
+            + children.values.map(\.work)).compactMap(afterFloor).max()
+        guard let latest else { return PetSessionActivity(state: .unknown) }
+        // Log-only evidence expires once `expiry` (600 s) has fully elapsed:
+        // never reported as idle. A fresh native feed that observed the
+        // root knows the actual state.
+        let nativeKnows = nativeLive && nativeObservedRoot
+        if !nativeKnows, now.timeIntervalSince(latest) >= expiry { return PetSessionActivity(state: .expired) }
         let opening = afterFloor(rootOpening)
-        let work = afterFloor(Self.later(rootWork, childWork))
-        let turnEnd = afterFloor(rootTurnEnd)
-        if let work, work > (opening ?? .distantPast), work > (turnEnd ?? .distantPast) { return .working }
-        if let turnEnd, turnEnd >= (opening ?? .distantPast) { return .idle }
-        if opening != nil { return .opened }
-        return .unknown
+        let foregroundIdle = afterFloor(rootTurnEnd)
+        let quiescent = afterFloor(sessionIdle)
+        var poses: Set<PetActivityPose> = []
+        let rootQuiet = [opening, foregroundIdle, quiescent].compactMap { $0 }.max() ?? .distantPast
+        if let work = afterFloor(rootWork), work > rootQuiet { poses.insert(.work) }
+        let childQuiet = [opening, quiescent].compactMap { $0 }.max() ?? .distantPast
+        for actor in children.values {
+            guard let work = afterFloor(actor.work), work > max(childQuiet, actor.end ?? .distantPast) else { continue }
+            // Log-only: a sub-agent silent for `expiry` no longer counts
+            // (unknown, never idle), even while other actors keep working.
+            if !nativeKnows, now.timeIntervalSince(work) >= expiry { continue }
+            poses.insert(PetActivityPose(role: actor.role))
+        }
+        if children.isEmpty, let work = afterFloor(childWork), work > childQuiet { poses.insert(.work) }
+        if !poses.isEmpty { return PetSessionActivity(state: .working, poses: poses) }
+        if let idle = PetSessionActivityMarks.later(foregroundIdle, quiescent), idle >= (opening ?? .distantPast) {
+            return PetSessionActivity(state: .idle, aborted: idleAborted)
+        }
+        if opening != nil { return PetSessionActivity(state: .opened) }
+        return PetSessionActivity(state: .unknown)
+    }
+}
+
+/// One session's state and the poses of its working actors.
+public struct PetSessionActivity: Sendable, Equatable {
+    public let state: PetSessionActivityState
+    /// Non-empty only for `.working`.
+    public let poses: Set<PetActivityPose>
+    /// `.idle` from an aborted/interrupted loop (never success).
+    public let aborted: Bool
+
+    public init(state: PetSessionActivityState, poses: Set<PetActivityPose> = [], aborted: Bool = false) {
+        self.state = state
+        self.poses = state == .working ? poses : []
+        self.aborted = state == .idle && aborted
     }
 }
 
 public enum PetSessionActivityState: String, Sendable, CaseIterable {
-    /// Turn/tool start newer than any opening or verified turn end, less than
-    /// `inactivityExpiry` ago.
+    /// An explicit `ask_user` question is open (fresh native feed only).
+    case inputRequested
+    /// At least one actor has work newer than its own end, a verified idle
+    /// and the latest opening (log-only: less than `inactivityExpiry` ago).
     case working
     /// Started/resumed; no turn or tool start since.
     case opened
-    /// Verified turn end; still open.
+    /// Verified native foreground idle or session idle; still open.
     case idle
     /// Recent records whose kind does not decide (e.g. only usage records).
     case unknown
-    /// No validly dated record for `inactivityExpiry` (not a turn end, not closed).
+    /// No validly dated record for `inactivityExpiry` (log-only; not idle,
+    /// not closed).
     case expired
     /// Root shutdown observed with no newer root opening/work.
     case closed
@@ -166,12 +329,16 @@ public struct PetActivityObserver: Sendable {
 
     public var isEmpty: Bool { marks == PetSessionActivityMarks() && !undatedShutdown }
 
-    /// Reads only `type`, presence of a top-level `agentId` key, and (for
-    /// classified types) `timestamp`.
-    public mutating func observe(_ object: [String: Any], now: Date) {
+    /// Reads only `type`, the top-level `agentId`, `timestamp` and, for a
+    /// sub-agent `subagent.started`, `data.toolCallId` presence and an exact
+    /// `data.agentName` comparison. Sub-agent actors are tracked only with
+    /// `sessionKey` (their IDs are hashed with it at once).
+    public mutating func observe(_ object: [String: Any], now: Date, sessionKey: String? = nil) {
         guard let type = object["type"] as? String, type.utf8.count <= Self.maxTypeBytes else { return }
-        let isRoot = object["agentId"] == nil
-        let classified = signals.workTypes.contains(type)
+        let attribution = object["agentId"]
+        let isRoot = attribution == nil
+        let childEnd = !isRoot && signals.childEndTypes.contains(type)
+        let classified = signals.workTypes.contains(type) || childEnd
             || (isRoot && (signals.rootOpeningTypes.contains(type) || signals.rootTurnEndTypes.contains(type)
                 || signals.rootShutdownTypes.contains(type)))
         guard classified else { return }
@@ -188,14 +355,26 @@ public struct PetActivityObserver: Sendable {
             return
         }
         guard let timestamp else { return }
-        marks.latestEvent = PetSessionActivityMarks.later(marks.latestEvent, timestamp)
+        // A sub-agent's end is not activity: it never extends the session's
+        // inactivity expiry or changes root marks (only that actor's end).
+        if !childEnd { marks.latestEvent = PetSessionActivityMarks.later(marks.latestEvent, timestamp) }
+        // An exact, well-formed sub-agent identity (hashed at once).
+        let actor: String? = isRoot ? nil : sessionKey.flatMap { key in
+            JSONFields.identifier(attribution).map { SessionEventAdapter.agentDigest(sessionKey: key, agentId: $0) }
+        }
         if isRoot, signals.rootOpeningTypes.contains(type) {
             marks.rootOpening = PetSessionActivityMarks.later(marks.rootOpening, timestamp)
+        } else if childEnd {
+            if let actor { marks.mergeChild(actor, PetChildActorMarks(end: timestamp)) }
         } else if signals.workTypes.contains(type) {
             if isRoot {
                 marks.rootWork = PetSessionActivityMarks.later(marks.rootWork, timestamp)
             } else {
                 marks.childWork = PetSessionActivityMarks.later(marks.childWork, timestamp)
+                if let actor {
+                    let role = PetLiveActivityObserver.role(type: type, object) ?? .other
+                    marks.mergeChild(actor, PetChildActorMarks(role: role, work: timestamp))
+                }
             }
         } else if isRoot, signals.rootTurnEndTypes.contains(type) {
             marks.rootTurnEnd = PetSessionActivityMarks.later(marks.rootTurnEnd, timestamp)
@@ -254,8 +433,14 @@ public struct PetActivityProjection: Sendable {
         }
     }
 
-    /// Anonymous (no session keys), bounded frame for the UI.
-    public func frame(now: Date, seeds: [Seed], ingestionPaused: Bool) -> PetActivityFrame {
+    /// Anonymous (no session keys or agent digests), bounded frame for the
+    /// UI. `native` holds validated, fresh feed marks of exactly matched
+    /// sessions (merged by latest time; their sessions are kept regardless
+    /// of age while the feed stays fresh).
+    public func frame(
+        now: Date, seeds: [Seed], ingestionPaused: Bool,
+        native: [String: PetNativeSessionMarks] = [:], nativeStatus: PetNativeFeedStatus = .absent
+    ) -> PetActivityFrame {
         let cutoff = now.addingTimeInterval(-Self.retention)
         var merged = sessions
         for seed in seeds {
@@ -274,11 +459,26 @@ public struct PetActivityProjection: Sendable {
             marks.latestEvent = PetSessionActivityMarks.later(marks.latestEvent, dated.max())
             merged[seed.sessionKey] = marks
         }
+        for (key, feed) in native {
+            var marks = merged[key] ?? PetSessionActivityMarks()
+            feed.apply(to: &marks)
+            merged[key] = marks
+        }
         let recent = merged.values
-            .filter { ($0.newest ?? .distantPast) >= cutoff }
-            .sorted { ($0.newest ?? .distantPast) > ($1.newest ?? .distantPast) }
+            .filter { $0.nativeLive || ($0.newest ?? .distantPast) >= cutoff }
+            .sorted { lhs, rhs in
+                if lhs.nativeLive != rhs.nativeLive { return lhs.nativeLive }
+                return (lhs.newest ?? .distantPast) > (rhs.newest ?? .distantPast)
+            }
             .prefix(Self.maxFrameSessions)
-        return PetActivityFrame(sessions: Array(recent), ingestionPaused: ingestionPaused)
+            .map { marks -> PetSessionActivityMarks in
+                // Anonymous ordinal keys only (no agent digest leaves).
+                var anonymous = marks
+                anonymous.children = [:]
+                for (index, actor) in marks.childActors.enumerated() { anonymous.children[String(index)] = actor }
+                return anonymous
+            }
+        return PetActivityFrame(sessions: Array(recent), ingestionPaused: ingestionPaused, native: nativeStatus)
     }
 }
 
@@ -293,15 +493,22 @@ public struct PetActivityFrame: Sendable, Equatable {
     /// Recent anonymous live categories, oldest first (visual acknowledgments
     /// and optional expression accents; see `PetLiveEvents.swift`). Never changes states.
     public var liveEvents: [PetLiveEvent]
+    /// Anonymous counts about the optional native feed (no identifiers).
+    public var native: PetNativeFeedStatus
+    /// Recent live slices that could not be checked (see `PetLiveEvents.swift`).
+    public var notices: [PetObservationNotice]
 
     public init(
         sessions: [PetSessionActivityMarks], ingestionPaused: Bool, reactions: [PetReaction] = [],
-        liveEvents: [PetLiveEvent] = []
+        liveEvents: [PetLiveEvent] = [], native: PetNativeFeedStatus = .absent,
+        notices: [PetObservationNotice] = []
     ) {
         self.sessions = sessions
         self.ingestionPaused = ingestionPaused
         self.reactions = reactions
         self.liveEvents = liveEvents
+        self.native = native
+        self.notices = notices
     }
 
     /// Latest reaction detected within `PetReaction.displayLifetime` of
@@ -318,7 +525,16 @@ public struct PetActivityFrame: Sendable, Equatable {
     public func summary(now: Date) -> PetActivitySummary {
         var summary = PetActivitySummary()
         for session in sessions {
-            summary.counts[session.state(now: now), default: 0] += 1
+            let activity = session.activity(now: now)
+            summary.counts[activity.state, default: 0] += 1
+            for pose in activity.poses { summary.poses[pose, default: 0] += 1 }
+            // Labelled live only when the fresh feed itself observed this
+            // session's root lifecycle; a fresh transport that joined later
+            // is not live evidence for log-only activity.
+            if session.nativeLive, session.nativeObservedRoot {
+                summary.nativeLive[activity.state, default: 0] += 1
+            }
+            if activity.aborted { summary.abortedIdle += 1 }
         }
         return summary
     }
@@ -326,18 +542,55 @@ public struct PetActivityFrame: Sendable, Equatable {
 
 public struct PetActivitySummary: Sendable, Equatable {
     public var counts: [PetSessionActivityState: Int] = [:]
+    /// Working sessions per pose (one session may count for several poses).
+    public var poses: [PetActivityPose: Int] = [:]
+    /// Sessions per state whose fresh native feed observed their root
+    /// lifecycle (opening, work or idle) itself.
+    public var nativeLive: [PetSessionActivityState: Int] = [:]
+    /// Idle sessions whose latest native idle was aborted/interrupted.
+    public var abortedIdle = 0
 
     public init() {}
 
     public func count(_ state: PetSessionActivityState) -> Int { counts[state] ?? 0 }
+
+    /// The highest-precedence working pose (Review, then Plan/Test, then Work).
+    public var leadingPose: PetActivityPose? {
+        PetActivityPose.precedence.first { (poses[$0] ?? 0) > 0 }
+    }
+
+    /// Native when any session in `state` came with a fresh native feed.
+    public func provenance(_ state: PetSessionActivityState) -> PetActivityProvenance {
+        (nativeLive[state] ?? 0) > 0 ? .nativeLive : .sessionLog
+    }
 }
 
-/// Factual pet activity + text. Surfaces may choose a calmer visual pose
-/// via `PetVisualRhythm`, without changing this state or its health precedence.
+/// Factual pet activity + text. Continuous activity rows (Work, Review,
+/// Plan/Test, Input requested) loop for as long as they are valid; only
+/// finite rows (opened, finished text) rest on Idle via `PetVisualRhythm`.
 public struct PetActivityPresentation: Sendable, Equatable {
     public let state: PetAnimationState
     public let headline: String
     public let detail: String
+    /// Startup, stale or paused health row: outranks every cue.
+    public let isHealth: Bool
+    /// Ongoing Copilot activity (or an open question): the row loops and
+    /// decoration (resting life, wandering, local-model poses) never replaces it.
+    public let isActivity: Bool
+    /// Source of the Copilot state (nil for health rows and no data).
+    public let source: PetActivityProvenance?
+
+    init(
+        state: PetAnimationState, headline: String, detail: String, isHealth: Bool = false,
+        isActivity: Bool = false, source: PetActivityProvenance? = nil
+    ) {
+        self.state = state
+        self.headline = headline
+        self.detail = detail
+        self.isHealth = isHealth
+        self.isActivity = isActivity
+        self.source = source
+    }
 }
 
 public enum PetActivityResolver {
@@ -351,63 +604,84 @@ public enum PetActivityResolver {
 
     /// - Parameter acknowledgesCompletions: the user opted in to sub-agent
     ///   completion reactions (off by default). Startup, paused and stale
-    ///   states always come first; while any session is working the work
-    ///   state is kept (the reaction only adds a sentence to the detail);
-    ///   otherwise a recent reaction briefly shows `jumping`.
+    ///   states always come first; then an open question, then ongoing
+    ///   work (its pose: Review, then Plan/Test, then Work; the reaction
+    ///   only adds a sentence to the detail); otherwise a recent reaction
+    ///   briefly shows `jumping`.
     public static func resolve(
         frame: PetActivityFrame?, generatedAt: Date?, pollIntervalSeconds: Int, now: Date,
         acknowledgesCompletions: Bool = false
     ) -> PetActivityPresentation {
         guard let frame, let generatedAt else {
             return PetActivityPresentation(
-                state: .waiting, headline: "Watcher starting", detail: "No collection pass has finished yet."
+                state: .waiting, headline: "Watcher starting", detail: "No collection pass has finished yet.",
+                isHealth: true
             )
         }
         if frame.ingestionPaused {
             return PetActivityPresentation(
                 state: .failed, headline: "Collector paused",
-                detail: "History storage could not be read or written, so activity is not being updated."
+                detail: "History storage could not be read or written, so activity is not being updated.",
+                isHealth: true
             )
         }
         let age = now.timeIntervalSince(generatedAt)
         if age > staleAfter(pollIntervalSeconds: pollIntervalSeconds) {
             return PetActivityPresentation(
                 state: .waiting, headline: "Watcher data stale",
-                detail: "The last collection pass finished \(Int(age)) seconds ago; activity may be out of date."
+                detail: "The last collection pass finished \(Int(age)) seconds ago; activity may be out of date.",
+                isHealth: true
             )
         }
         let summary = frame.summary(now: now)
-        let note = "Turn ends are not a verified signal yet: work counts until 10 minutes pass without a new turn or tool start."
         let reaction = acknowledgesCompletions ? frame.acknowledgedReaction(now: now) : nil
-        if summary.count(.working) > 0 {
-            let finished = reaction == nil ? "" : "A sub-agent reported completion just now; work continues. "
+        if summary.count(.inputRequested) > 0 {
             return PetActivityPresentation(
-                state: .running, headline: "Working",
-                detail: "\(finished)\(sessions(summary.count(.working))) with a turn or tool start in the last 10 minutes. \(note)"
+                state: .waiting, headline: "Input requested",
+                detail: "\(sessions(summary.count(.inputRequested))) with an open ask_user question reported by the native observer. Watcher cannot see whether the terminal shows it. It clears only when that exact request completes or that actor's ask call ends (or the session/sub-agent ends or restarts, or the feed is lost); idle alone never clears it, and clearing never means answered.",
+                isActivity: true, source: .nativeLive
+            )
+        }
+        if summary.count(.working) > 0 {
+            let source = summary.provenance(.working)
+            let pose = summary.leadingPose ?? .work
+            let finished = reaction == nil ? "" : "A sub-agent reported completion just now; work continues. "
+            let basis = source == .nativeLive
+                ? "Source: native observer (live)."
+                : "Source: session logs; turn ends are not a verified log signal, so work counts until 10 minutes pass without a new turn or tool start."
+            return PetActivityPresentation(
+                state: pose.row, headline: pose.headline,
+                detail: "\(finished)\(sessions(summary.count(.working))) working (\(poseList(summary))). \(basis)",
+                isActivity: true, source: source
             )
         }
         if reaction != nil {
             return PetActivityPresentation(
                 state: .jumping, headline: "Sub-agent finished",
-                detail: "A sub-agent reported completion just now. This does not mean its session or other work is done."
+                detail: "A sub-agent reported completion just now. This does not mean its session or other work is done.",
+                source: .sessionLog
             )
         }
         if summary.count(.opened) > 0 {
             return PetActivityPresentation(
                 state: .waving, headline: "Session opened",
-                detail: "\(sessions(summary.count(.opened))) started or resumed with no turn or tool start since."
+                detail: "\(sessions(summary.count(.opened))) started or resumed with no turn or tool start since.",
+                source: summary.provenance(.opened)
             )
         }
         if summary.count(.idle) > 0 {
+            let aborted = summary.abortedIdle > 0 ? " The latest loop was interrupted (not a success)." : ""
             return PetActivityPresentation(
                 state: .idle, headline: "Idle",
-                detail: "\(sessions(summary.count(.idle))) open with a verified turn end."
+                detail: "\(sessions(summary.count(.idle))) open and idle, reported by the native observer (idle is not success).\(aborted)",
+                source: .nativeLive
             )
         }
         if summary.count(.unknown) > 0 {
             return PetActivityPresentation(
                 state: .idle, headline: "Idle",
-                detail: "Recent records, but no session start, turn or tool start since the last shutdown or restart."
+                detail: "Recent records, but no session start, turn or tool start since the last shutdown or restart.",
+                source: summary.provenance(.unknown)
             )
         }
         return PetActivityPresentation(
@@ -418,5 +692,65 @@ public enum PetActivityResolver {
 
     private static func sessions(_ count: Int) -> String {
         count == 1 ? "1 session" : "\(count) sessions"
+    }
+
+    private static func poseList(_ summary: PetActivitySummary) -> String {
+        PetActivityPose.precedence.compactMap { pose in
+            (summary.poses[pose] ?? 0) > 0 ? pose.label.lowercased() : nil
+        }.joined(separator: ", ")
+    }
+}
+
+/// What a pet surface is animating now, as a visible and accessible label
+/// (never colour alone). Copilot entries name their evidence source.
+public enum PetShownProvenance: Sendable, Equatable {
+    /// Ongoing Copilot activity or a Copilot reaction.
+    case copilot(PetActivityProvenance)
+    /// Spontaneous decorative life (resting animation, gesture, walk).
+    case pet
+    /// The user's mouse: hover wave, double-click jump, clicks (Oops), following.
+    case mouse
+    /// The user's Actions preview.
+    case actions
+    /// An optional local-model pose (secondary; never a fact).
+    case localModel
+    /// At rest (nothing animating).
+    case none
+
+    public var label: String {
+        switch self {
+        case .copilot(let source): return "Copilot · \(source.label)"
+        case .pet: return "Pet (spontaneous)"
+        case .mouse: return "Mouse"
+        case .actions: return "Your Action"
+        case .localModel: return "Local model"
+        case .none: return "Resting"
+        }
+    }
+
+    /// Short visible badge text for the desktop pet (empty at rest).
+    public var badge: String {
+        switch self {
+        case .copilot(.nativeLive): return "Copilot · Live"
+        case .copilot(.sessionLog): return "Copilot · Log"
+        case .pet: return "Pet"
+        case .mouse: return "Mouse"
+        case .actions: return "You"
+        case .localModel: return "Model"
+        case .none: return ""
+        }
+    }
+
+    /// One-letter badge for the tiny header pet (empty at rest); the full
+    /// `label` is its tooltip and accessibility text.
+    public var compactBadge: String {
+        switch self {
+        case .copilot: return "C"
+        case .pet: return "P"
+        case .mouse: return "M"
+        case .actions: return "Y"
+        case .localModel: return "L"
+        case .none: return ""
+        }
     }
 }

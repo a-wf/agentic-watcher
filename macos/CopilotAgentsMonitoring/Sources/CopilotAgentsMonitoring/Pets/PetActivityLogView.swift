@@ -1,21 +1,32 @@
+import AppKit
 import CAMCore
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// The Pets page "Activity log" (under Actions): the memory-only
+/// The Pets page "Activity history" (under Actions): the memory-only
 /// `PetActivityLogStore` history, newest first, in a bounded-height
-/// scrolling list that updates while open. Text comes only from the
-/// entries' fixed enums (no prompt, model text, name, path or identifier).
-/// Clear empties this list only.
+/// scrolling list that updates while open, inside a collapsible group
+/// (collapsed at first; collapsing only hides it — logging continues and
+/// nothing is cleared). Text comes only from the entries' fixed enums (no
+/// prompt, model text, name, path or identifier). Clear empties this list
+/// only. Export writes the current history as JSON or CSV only when you
+/// press it, to the file you choose (`PetActivityLogExport`); nothing is
+/// saved automatically.
 struct PetActivityLogSection: View {
     @ObservedObject var store: PetActivityLogStore
+    @State private var isExpanded = false
+    @State private var exportMessage: String?
 
     static let listHeight: CGFloat = 200
 
     var body: some View {
         let entries = store.log.entries
-        VStack(alignment: .leading, spacing: 6) {
+        DisclosureGroup(isExpanded: $isExpanded) {
+            content(entries)
+                .padding(.top, 4)
+        } label: {
             HStack(spacing: 8) {
-                Text("Activity log")
+                Text("Activity history")
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
                     .accessibilityAddTraits(.isHeader)
@@ -23,13 +34,43 @@ struct PetActivityLogSection: View {
                 Text(verbatim: "\(entries.count) of \(PetActivityLog.capacity)")
                     .font(.system(size: 10, design: .rounded))
                     .foregroundStyle(Theme.textTertiary)
+                    .monospacedDigit()
                     .accessibilityLabel("\(entries.count) of at most \(PetActivityLog.capacity) entries")
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Pet activity history")
+    }
+
+    @ViewBuilder
+    private func content(_ entries: [PetActivityLogEntry]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Button("Export JSON…") { export(.json) }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11))
+                    .disabled(entries.isEmpty)
+                    .help("Saves the current history as JSON to a file you choose.")
+                    .accessibilityHint("Saves the listed history entries, anonymous categories and times only, to a JSON file you choose. Nothing is saved automatically.")
+                Button("Export CSV…") { export(.csv) }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11))
+                    .disabled(entries.isEmpty)
+                    .help("Saves the current history as CSV to a file you choose.")
+                    .accessibilityHint("Saves the listed history entries, anonymous categories and times only, to a CSV file you choose. Nothing is saved automatically.")
+                Spacer(minLength: 4)
                 Button("Clear") { store.clearEntries() }
                     .buttonStyle(.borderless)
                     .font(.system(size: 11))
                     .disabled(entries.isEmpty)
                     .help("Clears this list only.")
                     .accessibilityHint("Clears the activity log only. Pets, settings and watcher data are not changed, and cleared events are not added again.")
+            }
+            if let exportMessage {
+                Text(verbatim: exportMessage)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if entries.isEmpty {
                 Text("Nothing logged yet. Fresh Copilot activity seen while the app runs (with a sub-agent's anonymous type: review, plan/test or other/unknown), the pet's reactions to it, local-model choices, resting animations and spontaneous gestures, walks, Actions moves, and the pet's replies to your pointer and clicks on the desktop pet (wave, jump, Oops) appear here, each labelled by origin. Earlier history is never added.")
@@ -51,13 +92,50 @@ struct PetActivityLogSection: View {
                 .background(RoundedRectangle(cornerRadius: 6).fill(Theme.background.opacity(0.6)))
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.stroke, lineWidth: 1))
             }
-            Text("Newest first, memory only (at most \(PetActivityLog.capacity) entries, gone when the app quits; never saved or sent). “Applied” means set on that pet's state, not proof it was drawn. Links (#) point only to observations still listed; events the watcher dropped before the app read them are counted, not listed.")
+            Text("Newest first, memory only (at most \(PetActivityLog.capacity) entries, gone when the app quits; never sent, and saved only when you export it). “Applied” means set on that pet's state, not proof it was drawn. Links (#) point only to observations still listed; events the watcher dropped before the app read them are counted, not listed.")
                 .font(.system(size: 10.5))
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Pet activity log")
+    }
+
+    private enum ExportFormat {
+        case json, csv
+    }
+
+    /// Takes the history as it is now, asks where to save it, and writes it
+    /// only to that file (atomically). Cancelling writes nothing.
+    private func export(_ format: ExportFormat) {
+        let entries = store.log.entries
+        let exportedAt = Date()
+        let data: Data
+        do {
+            switch format {
+            case .json: data = try PetActivityLogExport.json(entries, exportedAt: exportedAt)
+            case .csv: data = Data(PetActivityLogExport.csv(entries).utf8)
+            }
+        } catch {
+            exportMessage = "The history could not be prepared for export."
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = "Export Pet Activity History"
+        panel.prompt = "Export"
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.allowedContentTypes = [format == .json ? .json : .commaSeparatedText]
+        panel.nameFieldStringValue = "pet-activity-history.\(format == .json ? "json" : "csv")"
+        // A menu-bar app is usually inactive: bring the panel forward.
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                try data.write(to: url, options: .atomic)
+                exportMessage = "Exported \(entries.count) \(entries.count == 1 ? "entry" : "entries")."
+            } catch {
+                exportMessage = "The file could not be written."
+            }
+        }
     }
 
     private func row(_ entry: PetActivityLogEntry) -> some View {

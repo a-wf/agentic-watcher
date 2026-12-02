@@ -11,13 +11,15 @@ struct FloatingPetActivitySource {
     /// Anonymous, already committed categories; absent for presentation-only sources.
     var rhythmSnapshot: @MainActor () -> PetExpressionSnapshot? = { nil }
     var completionReactions: @MainActor () -> Bool = { false }
-    var reactionCooldown: @MainActor () -> TimeInterval = { PetVisualRhythm.cooldown }
     var minimumReactionDuration: @MainActor () -> TimeInterval = { PetReactionDuration.standard }
     /// Ambient resting gap; nil (the default, and Discreet) means none.
     var ambientInterval: @MainActor () -> TimeInterval? = { nil }
     /// Frequent: with wandering on, the desktop pet's resting life becomes
     /// companion life (see `FloatingPetCoordinator`); false by default.
     var wandersOften: @MainActor () -> Bool = { false }
+    /// Selected minimum spacing between decorative starts (15/8/6 s; never
+    /// applied to Copilot activity or reactions); 0 by default.
+    var decorativeSpacing: @MainActor () -> TimeInterval = { 0 }
 
     @MainActor
     static func model(_ model: AppModel) -> FloatingPetActivitySource {
@@ -33,10 +35,10 @@ struct FloatingPetActivitySource {
                 model.flatMap { PetHeaderButton.rhythmSnapshot(model: $0) }
             },
             completionReactions: { [weak model] in model?.petCompletionReactions ?? false },
-            reactionCooldown: { [weak model] in model?.petReactionFrequency.cooldown ?? PetVisualRhythm.cooldown },
             minimumReactionDuration: { [weak model] in model?.petMinimumReactionDuration ?? PetReactionDuration.standard },
             ambientInterval: { [weak model] in model?.petReactionFrequency.ambientInterval },
-            wandersOften: { [weak model] in model?.petReactionFrequency.wandersOften ?? false }
+            wandersOften: { [weak model] in model?.petReactionFrequency.wandersOften ?? false },
+            decorativeSpacing: { [weak model] in model?.petReactionFrequency.decorativeSpacing ?? 15 }
         )
     }
 }
@@ -212,9 +214,15 @@ typealias FloatingPetSurfaceFactory = @MainActor (_ frame: CGRect, _ content: Fl
 @MainActor
 final class FloatingPetContent: ObservableObject {
     @Published fileprivate(set) var sheet: PetSpriteSheet?
-    /// Rest/health row, or directional running only during actual roaming.
-    /// Factual activity remains private to the coordinator for roaming eligibility.
+    /// Looping Copilot activity pose, rest or health row, or directional
+    /// running only during actual roaming/following. Factual activity
+    /// remains private to the coordinator for roaming eligibility.
     @Published fileprivate(set) var state: PetAnimationState = .idle
+    /// `state` is a startup/stale/paused health row (cues and drawings hide).
+    @Published fileprivate(set) var isHealthRow = false
+    /// What the pet animates now, for its small visible and accessible
+    /// source badge (Copilot · Live/Log, Pet, Mouse, You, Model; none at rest).
+    @Published fileprivate(set) var provenance: PetShownProvenance = .none
     /// The cue shown first: a running Actions preview, else the Oops for
     /// rapid clicks, else the user's pointer cue (a double-click jump or a
     /// hover wave), else a live event cue (or a local-model pose when no
@@ -310,19 +318,31 @@ final class FloatingPetContent: ObservableObject {
 ///   drawn sprite inside the panel; the mask undoes it. Reduce Motion,
 ///   occlusion, hide, a new sheet/size/display/position, an Actions
 ///   preview or a new drag drop it at once; it adds no timer.
-/// - Cues (`PetVisualRhythm`): a fresh verified event cue (3–30 s; start-to-
-///   start cooldown 15/8/6 s) and, at Moderate/Frequent, an occasional
-///   ambient Idle cue (life sampled once in 3–10 s from `motion.random`;
-///   first 3 active seconds protected; a later event pauses it and it
-///   resumes at the same elapsed time/frame after the event). They are
+/// - Activity and cues (`PetVisualRhythm`): ongoing Copilot activity (Work,
+///   Review, Plan/Test, Input requested) is the factual row and loops for as
+///   long as it is valid; finite Copilot reactions (a verified completion's
+///   jump, opt-in) wait in one FIFO queue (50 waiting, 60 s each, no
+///   cooldown) and each plays at least the shortest reaction, completed to
+///   a whole sprite cycle; and, at Moderate/Frequent and only at rest, an
+///   occasional ambient Idle cue (life sampled once in 3–10 s from
+///   `motion.random`; a queued reaction waits only for its current sprite
+///   cycle and the life then yields; one arriving on a cycle boundary
+///   pauses it and it resumes at the same elapsed time/frame after it). They are
 ///   checked on the 5 s activity tick, activity/occlusion/hover/Reduce
 ///   Motion changes and one one-shot `ticker` check at the next cue
-///   deadline (a held event's protection end, the event end or the ambient
-///   end), which exists only while a cue is shown or held. Hidden,
-///   occluded, hovered, dragged, busy, Reduce Motion or a new sheet clears
-///   them at once (no resume); an actual roaming step clears ambient. Cues
-///   never change status, placement, roaming eligibility or the event
-///   cooldown (ambient). With the shared `idleLease`, an Idle life (interval
+///   deadline (a queued reaction's protection end or residence limit, the
+///   reaction end or the ambient end), which exists only while a cue is
+///   shown or queued. Hidden,
+///   occluded, pressed/dragged, busy, Reduce Motion or a new sheet clears
+///   them at once (no resume). Ordinary arbitration never truncates a
+///   sprite cycle (`naturalBoundary`): a new user cue (Actions, Oops,
+///   pointer cue) waits for the end of a Copilot reaction or another user
+///   cue playing, and for decoration (resting life, gesture, local-model
+///   pose) to finish its current cycle, which then ends there; a queued
+///   reaction likewise waits for decoration's cycle end, and while a user
+///   cue plays queued reactions keep waiting. A walk or run step ends
+///   ambient at its current cycle end (speeds unchanged). Cues
+///   never change status, placement or roaming eligibility. With the shared `idleLease`, an Idle life (interval
 ///   or companion opportunity) is not started while the header pet's Idle
 ///   life runs or is paused: an interval one waits for a later check, a
 ///   companion opportunity's Idle life waits on the movement tick
@@ -366,7 +386,7 @@ final class FloatingPetContent: ObservableObject {
 ///   pointer leaving the sprite, a missed mouse-up or clicks elsewhere never
 ///   count and reset the sequence. It is the user's interaction, never an
 ///   error (no verified error record exists), and is logged as such. It
-///   outranks event cues (which are consumed meanwhile, never replayed) and
+///   outranks Copilot reactions (one playing is cut; queued ones wait) and
 ///   is cut by hiding, occlusion, Reduce Motion, a busy import, a drag, a
 ///   health row or a new sheet.
 /// - Pointer cues (`pointerCue`, purely visual, in place, never saved):
@@ -420,8 +440,8 @@ final class FloatingPetContent: ObservableObject {
 ///     time and distance rules; synthetic presses without one: at most 4 pt
 ///     apart), is a repeat click, play one Jumping cycle (0.84 s, stars) in
 ///     place. A third click starts a new pair. The fourth rapid click's Oops
-///     takes precedence (it cuts a jump still playing or drops one held
-///     back). Drags, holds, a missed mouse-up, a release on a transparent
+///     takes precedence (it drops a jump held back, and starts when a jump
+///     still playing ends — never cutting it). Drags, holds, a missed mouse-up, a release on a transparent
 ///     pixel, a press off the sprite, a genuine exit and hiding forget a
 ///     pending click (all but a missed mouse-up also reset the Oops count).
 ///   The pointer mask is always exactly the row shown: a pixel transparent
@@ -433,10 +453,11 @@ final class FloatingPetContent: ObservableObject {
 ///   during the Oops cooldown — then starts (dropped if more than 0.5 s
 ///   late); the Oops, a genuine exit, a hold, a drag, a press off the
 ///   sprite, a missed mouse-up, hiding or any blocker drops it. Marks are
-///   never part of the mask. A jump replaces a wave; a wave never replaces a
-///   jump (playing or held back).
-///   They rank below an Actions preview (which cuts them)
-///   and the Oops, above event cues (consumed meanwhile, never replayed),
+///   never part of the mask. A jump waits for a wave or jump playing to end
+///   (never cutting it); a wave is dropped while a reaction, the Oops or a
+///   pointer cue plays, and waits only for decoration's cycle end.
+///   They rank below an Actions preview (which is refused while they play)
+///   and the Oops, above Copilot reactions (which they never cut; queued ones wait),
 ///   model poses, ambient life, wandering and following; hover itself never
 ///   suppresses them. Hiding, occlusion, Reduce Motion, a busy import, a
 ///   health row, an actual pickup (at once; nothing resumes after the drop)
@@ -487,11 +508,13 @@ final class FloatingPetContent: ObservableObject {
 ///   cleared by an actual step. Runs are not logged.
 /// - Local-model poses (`PetModelAnimationSink`): a validated, fresh
 ///   choice from `PetExpressionController` plays its row for 3 s with its
-///   drawing — after an event cue that is showing (held exactly until its
-///   end, if still within the request's freshness), never over an Actions
-///   preview, an Oops, hover/drag, a health row, Reduce Motion, occlusion or
-///   a busy import; a later fresh event cue cuts it. Ambient and wandering
-///   wait meanwhile. Nothing here runs without a model.
+///   drawing — after a reaction that is showing or a resting life's current
+///   cycle (held exactly until then, if still within the request's
+///   freshness), never over an Actions preview, an Oops, hover/drag, a
+///   health row, Reduce Motion, occlusion, a busy import, ongoing Copilot
+///   activity, another pose playing or a queued reaction; a reaction or
+///   user cue arriving later ends it at its current cycle end. Ambient and
+///   wandering wait meanwhile. Nothing here runs without a model.
 /// - Drawings (`PetCueMark`, `FloatingPetGraffiti.swift`): Work laptop,
 ///   Review magnifier, Wait bubble, Jump stars (every jump shown: verified
 ///   completion, model pose, spontaneous hop, preview; stars never imply a
@@ -507,20 +530,22 @@ final class FloatingPetContent: ObservableObject {
 ///   interval start is off. After each visible 6–10 s rest, one opportunity
 ///   draws once: about half the time a short walk near home (directional
 ///   rows only while moving), otherwise the existing Idle life
-///   (`startAmbientLife`, 3–10 s); then rest again. It also runs while
-///   factual Working rests on Idle (never startup/stale/paused health rows),
-///   under every other roaming guard. A fresh event cue pauses it: a walk
-///   stops in place and continues to the same destination after the 3 s
-///   cue (no catch-up, no new draw); an Idle life resumes at its elapsed
-///   time as before. Suppressed events never replay; a cleared Idle life
-///   only leads to a new rest.
+///   (`startAmbientLife`, 3–10 s); then rest again. It never runs during
+///   ongoing Copilot activity (decoration never replaces the activity
+///   pose) or health rows, and only under every other roaming guard. A
+///   reaction pauses it: a walk stops in place and continues to the same
+///   destination after the reaction (no catch-up, no new draw); an Idle
+///   life resumes at its elapsed time as before. A cleared Idle life only
+///   leads to a new rest.
 /// - Actions (`FloatingPetActions.swift`): a Pets-page press plays one of
-///   the nine verified rows for exactly 3 s (`playAction`), only while the
-///   pet is shown and could animate, its health is not startup/stale/paused,
-///   no event cue is playing and no other preview runs (no queue). It then
-///   outranks automatic life: roaming pauses, ambient is cleared and events
-///   arriving meanwhile are consumed without a cue (never replayed; cooldown
-///   untouched). Run left/right move the pet on the current display with a
+///   the nine verified rows for at least 3 s, ending on a whole sprite cycle
+///   (`playAction`), only while the pet is shown and could animate, its
+///   health is not startup/stale/paused, no reaction, Oops or pointer cue
+///   plays and no other preview runs (no queue); behind decoration it starts
+///   at that decoration's current cycle end. It then
+///   outranks automatic life: roaming pauses, ambient is cleared and Copilot
+///   reactions arriving meanwhile wait in the queue (within its 60 s limit).
+///   Run left/right move the pet on the current display with a
 ///   transient shift (clamped; stops at an edge; never persisted, dropped on
 ///   hide, drag, a new home or Reset Position/wandering off); other rows play
 ///   in place. Any immediate suppression ends it for good. It uses the
@@ -599,6 +624,11 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
 
     /// Latest factual Copilot activity state; calm appearance cannot enable roaming.
     private var statusState: PetAnimationState = .idle
+    /// `statusState` is a startup/stale/paused health row.
+    private var statusIsHealth = false
+    /// Ongoing Copilot activity (or an open question) loops: decoration waits.
+    private var statusIsActivity = false
+    private var statusSource: PetActivityProvenance?
     private var rhythm = PetVisualRhythm()
     /// One-shot check at the rhythm's next deadline (only while a cue is
     /// shown or pending), on the activity `ticker`.
@@ -614,10 +644,16 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     /// cleared Idle life.
     private(set) var deferredIdleLife = false
     private var roamTick: AnyCancellable?
+    /// Copilot activity began during an autonomous walk: the walk's current
+    /// sprite cycle ends here, then the walk pauses and the activity shows
+    /// (nil: no such yield in progress).
+    private var walkYieldAt: Date?
     private var reduceMotionChanges: AnyCancellable?
 
     /// The surface currently takes pointer events (sprite hovered/dragged).
-    private(set) var capturesPointer = false
+    private(set) var capturesPointer = false {
+        didSet { if oldValue != capturesPointer { holdRunClockAtHoverChange() } }
+    }
     /// The pointer is on the pet for every pointer suppression (wandering,
     /// automatic cues and ambient life, Actions, local-model poses): a drag,
     /// the capture, or hovering the row shown without it (a press made
@@ -626,7 +662,9 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     /// The latest probe saw the pointer on an opaque pixel of the row shown,
     /// whether or not the panel takes it (a drag that started elsewhere
     /// crossing the sprite never does): hovering pauses wandering either way.
-    private var pointerOverSprite = false
+    private var pointerOverSprite = false {
+        didSet { if oldValue != pointerOverSprite { holdRunClockAtHoverChange() } }
+    }
     /// Buttons (as `NSEvent.pressedMouseButtons`) pressed on the sprite and
     /// not yet released: the primary from an accepted press, others from the
     /// panel's own secondary/other mouse-down. A bit ends with the panel's
@@ -699,15 +737,24 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     /// A local-model pose, held behind an event cue or playing.
     private struct ModelCue {
         let animation: PetModelAnimation
-        let cue: PetVisualAcknowledgment
+        /// Shortened (never mid-cycle) when it must give way.
+        var cue: PetVisualAcknowledgment
         let liveTokens: [UInt64]
         /// Its start was logged (a held pose logs when it starts).
         var announced: Bool
         /// A Focus accent paired with it: told when the pose really starts
         /// and when it is removed (see `PetModelAnimationPairing`).
         let pairing: PetModelAnimationPairing?
+        /// Set when it was shortened to a cycle end to give way (logged
+        /// when it ends there).
+        var endReason: PetActivityLogReason?
     }
     private var modelCue: ModelCue?
+    /// Clicks reached an Oops while another finite cue played: it starts at
+    /// that cue's natural boundary (nil: none).
+    private var pendingOopsAt: Date?
+    /// An Actions press waiting for a decorative cue to finish its cycle.
+    private var pendingAction: (row: PetAnimationState, startsAt: Date)?
     /// Earliest next spontaneous hop / wave (nil: not sampled yet; both
     /// reset on hide).
     private var gestureNotBefore: Date?
@@ -1138,25 +1185,48 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     private func refreshActivity(allowAcknowledgment: Bool = true) {
         guard !isShutDown else { return }
         let date = now()
+        // A deferred user cue whose natural boundary has come starts first
+        // (it refreshes everything itself).
+        if allowAcknowledgment, surface != nil, startDueUserCue(at: date) { return }
         pruneDragMotion(at: date)
-        statusState = activity.presentation(date).state
+        refreshStatus(at: date)
         checkManualAction(now: date, allowed: allowAcknowledgment)
         checkInteractionCue(now: date, allowed: allowAcknowledgment)
         checkPointerCue(now: date, allowed: allowAcknowledgment)
         checkModelCue(now: date, allowed: allowAcknowledgment)
-        // A running Actions preview, Oops or pointer cue outranks automatic
-        // cues: events are consumed, never replayed.
-        let canAnimate = allowAcknowledgment && surface != nil && !content.isOccluded
-            && !pointerOnPet && !pets.isBusy && !motion.reduceMotion()
-            && manualAction == nil && interactionCue == nil && pointerCue == nil
+        // Safety (hidden, occluded, a press/drag, busy, Reduce Motion, a new
+        // sheet) suppresses automatic cues at once. A plain hover is not a
+        // safety reason: like a running Actions preview, Oops or pointer cue
+        // (the user's own interaction) it holds new automatic cues — a cue
+        // playing finishes its cycles, queued Copilot reactions wait — and
+        // decoration ends at its current cycle end.
+        let safe = allowAcknowledgment && surface != nil && !content.isOccluded
+            && drag == nil && !pets.isBusy && !motion.reduceMotion()
+        let hovered = pointerOnPet && drag == nil
+        let interacting = manualAction != nil || interactionCue != nil || pointerCue != nil
+        let canAnimate = safe && !interacting && !hovered
+        // A local-model pose shown now is decoration: a queued reaction waits
+        // for the end of its current sprite cycle, where it then ends.
+        let modelPlaying = modelCue.map { $0.cue.state(at: date) != nil } ?? false
+        let modelBoundary = modelPlaying ? modelCue?.cue.nextCycleBoundary(after: date) : nil
         rhythm.observe(
-            activity.rhythmSnapshot(), factualState: statusState,
+            activity.rhythmSnapshot(), factualState: statusState, statusIsHealth: statusIsHealth,
             completionReactions: activity.completionReactions(),
-            canAnimate: canAnimate,
-            now: date, reactionCooldown: activity.reactionCooldown(),
-            minimumReactionDuration: activity.minimumReactionDuration()
+            canAnimate: canAnimate, holdsReactions: safe && (interacting || hovered),
+            holdReason: manualAction != nil ? .actionPlaying : (interacting ? .interactionPlaying : .pointer),
+            now: date, minimumReactionDuration: activity.minimumReactionDuration(),
+            decorativeBoundary: modelBoundary
         )
-        // A fresh event cue outranks a local-model pose.
+        if rhythm.pending != nil, modelCue != nil {
+            // Factual reactions are never delayed by decoration beyond a cycle.
+            if modelPlaying {
+                endModelCueAtCycleBoundary(at: date, reason: .reactionPlaying)
+            } else if modelCue.map({ $0.cue.startedAt > date }) ?? false {
+                dropModelCue(reason: .reactionPlaying)
+            }
+        }
+        // A fresh reaction outranks a local-model pose (only one that would
+        // overlap it; by construction a playing one has ended first).
         yieldModelCueToEvent(now: date)
         // Anything that now forbids following pauses it (the probe re-samples
         // a baseline before it may run again; callers update roaming).
@@ -1167,10 +1237,19 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         // A due spontaneous wave or hop replaces an interval Idle life (same
         // clock; companion life has no interval starts and uses walk ends).
         let gesture = surface != nil && !companionLife ? dueGesture(at: date, allowsJump: true) : nil
+        // Ordinary reasons (a walk or run step, a local-model pose) let a
+        // resting life finish its current cycle; nothing new starts while a
+        // pose is held or a user cue waits.
+        let posing = modelCue.map { $0.cue.state(at: date) != nil } ?? false
+        let yieldReason: PetActivityLogReason = hovered ? .pointer : roam.locomotion != nil ? .walking
+            : (follow.locomotion != nil ? .following : .reactionPlaying)
         let gestured = rhythm.observeAmbient(
             interval: activity.ambientInterval(), factualState: statusState,
-            canAnimate: canAnimate && roam.locomotion == nil && follow.locomotion == nil && modelCue == nil, now: date,
-            startsOnInterval: !companionLife, gesture: gesture, idleAllowed: idleAllowed(at: date),
+            canAnimate: safe && !interacting, now: date,
+            startsOnInterval: !companionLife && modelCue == nil && !hasDeferredUserCue,
+            gesture: gesture, idleAllowed: idleAllowed(at: date),
+            yieldsAtCycleBoundary: hovered || roam.locomotion != nil || follow.locomotion != nil || posing,
+            yieldReason: yieldReason, minimumDecorativeSpacing: activity.decorativeSpacing(),
             random: { self.motion.random($0) }
         )
         if gestured, let gesture { noteGestureStarted(gesture, at: date) }
@@ -1184,7 +1263,13 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     /// held event's 3 s handoff, the event end and the return to rest do not
     /// wait for the 5 s tick (the resumed ambient itself needs no check).
     private func scheduleCueCheck(now date: Date) {
-        let deadline = surface == nil || isShutDown ? nil : nextCueDeadline(after: date)
+        var deadline = surface == nil || isShutDown ? nil : nextCueDeadline(after: date)
+        // A playing Actions preview's own end timer owns the next transition
+        // (it refreshes and reschedules when it fires): a later deadline
+        // (e.g. a queued reaction's 60 s limit) needs no second live timer.
+        if let manual = manualAction, manualEnd != nil, let next = deadline, next >= manual.endsAt {
+            deadline = nil
+        }
         guard deadline != cueCheckDeadline else { return }
         cancelCueCheck()
         guard let deadline else { return }
@@ -1229,7 +1314,15 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             cue = pointer
             mark = PetCueMark.forGesture(pointer.row)
         } else if let model = modelCue {
-            if let event = rhythm.acknowledgment, event.state(at: date) != nil {
+            if model.cue.startedAt > date, let before = rhythm.activeCue(at: date) {
+                // Held behind a reaction or a resting life finishing its
+                // cycle: switches exactly at its end, without a check.
+                cue = before
+                mark = before == rhythm.acknowledgment
+                    ? PetCueMark.forReaction(before.row) : PetCueMark.forGesture(before.row)
+                resuming = model.cue
+                resumingMark = PetCueMark.forReaction(model.cue.row)
+            } else if let event = rhythm.acknowledgment, event.state(at: date) != nil {
                 // Held: switches exactly at the event end, without a check.
                 cue = event
                 mark = PetCueMark.forReaction(event.row)
@@ -1278,7 +1371,102 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         // Every rhythm decision is followed by this publication: report the
         // Idle life (started, paused/shifted or cleared) to the shared lease.
         idleLease?.update(.desktop, rhythm: rhythm, at: date)
+        updateProvenance(at: date)
         if rowChanged { releaseCaptureOffShownRow() }
+    }
+
+    /// Publishes the source badge of what is animating now.
+    private func updateProvenance(at date: Date) {
+        let shown = shownProvenance(at: date)
+        if content.provenance != shown { content.provenance = shown }
+    }
+
+    // MARK: Arbitration at natural boundaries
+
+    /// The earliest time a new finite cue may start without truncating the
+    /// one shown now, and whether that one is decoration (which then ends
+    /// there). Copilot reactions and the user's own cues (Actions, Oops,
+    /// pointer cues) play to their end; a local-model pose or a resting
+    /// life/gesture finishes only its current sprite cycle. Nil: nothing
+    /// finite is shown.
+    private func naturalBoundary(at date: Date) -> (date: Date, decorative: Bool, pointer: Bool)? {
+        func end(_ cue: PetVisualAcknowledgment) -> Date { cue.startedAt.addingTimeInterval(cue.duration) }
+        if let manual = manualAction, manual.isPlaying(at: date) { return (manual.endsAt, false, false) }
+        if let oops = interactionCue, oops.state(at: date) != nil { return (end(oops), false, false) }
+        if let pointer = pointerCue, Self.pointerCueIsPlaying(pointer, at: date) {
+            // The user's own newer cue (a jump, the Oops, an Action) takes
+            // over a wave or jump at the end of its current sprite cycle.
+            return (pointer.nextCycleBoundary(after: date), false, true)
+        }
+        if let event = rhythm.acknowledgment, event.state(at: date) != nil { return (end(event), false, false) }
+        if let model = modelCue, model.cue.state(at: date) != nil {
+            let boundary = model.cue.nextCycleBoundary(after: date)
+            return boundary > date ? (boundary, true, false) : nil
+        }
+        if let boundary = rhythm.ambientCycleBoundary(at: date), boundary > date { return (boundary, true, false) }
+        return nil
+    }
+
+    /// A pointer cue playing ends at its current cycle end, for the user's
+    /// newer cue (never midway; logged as ended early).
+    private func endPointerCueAtCycleBoundary(at date: Date) {
+        guard let cue = pointerCue, Self.pointerCueIsPlaying(cue, at: date) else { return }
+        let boundary = cue.nextCycleBoundary(after: date)
+        guard boundary < cue.startedAt.addingTimeInterval(cue.duration) else { return }
+        pointerCue = cue.ending(at: boundary)
+        audit(.pointerCueStopped(cue.row, .interactionPlaying))
+    }
+
+    /// Decoration gives way to a user cue waiting for `naturalBoundary`: a
+    /// playing pose or resting life ends at its current cycle end; a held
+    /// pose or a paused resting life (not visible) is dropped.
+    private func yieldDecoration(at date: Date, reason: PetActivityLogReason) {
+        if let model = modelCue {
+            if model.cue.state(at: date) != nil {
+                endModelCueAtCycleBoundary(at: date, reason: reason)
+            } else if model.cue.startedAt > date {
+                dropModelCue(reason: reason)
+            }
+        }
+        rhythm.endAmbientAtCycleBoundary(now: date, reason: reason)
+        recordRhythmReports()
+        publishCue()
+        scheduleCueCheck(now: date)
+    }
+
+    /// Shortens a playing local-model pose to the end of its current cycle.
+    private func endModelCueAtCycleBoundary(at date: Date, reason: PetActivityLogReason) {
+        guard var model = modelCue, model.cue.state(at: date) != nil else { return }
+        let boundary = model.cue.nextCycleBoundary(after: date)
+        guard boundary < model.cue.startedAt.addingTimeInterval(model.cue.duration) else { return }
+        model.cue = model.cue.ending(at: boundary)
+        if model.endReason == nil { model.endReason = reason }
+        modelCue = model
+    }
+
+    /// A user cue (Actions, Oops, pointer cue) waits for a natural boundary.
+    private var hasDeferredUserCue: Bool {
+        pendingAction != nil || pendingOopsAt != nil || pendingPointerCue != nil
+    }
+
+    /// Starts a deferred user cue whose boundary has come (Actions first,
+    /// then the Oops, then a pointer cue). Each start re-checks every rule
+    /// and refreshes; returns whether one started.
+    private func startDueUserCue(at date: Date) -> Bool {
+        if let pending = pendingAction, date >= pending.startsAt {
+            pendingAction = nil
+            playingAction = nil
+            if playAction(pending.row) { return true }
+        }
+        if let at = pendingOopsAt, date >= at {
+            pendingOopsAt = nil
+            if startOops(at: date) { return true }
+        }
+        if let pending = pendingPointerCue, drag == nil, date >= pending.startsAt {
+            checkPendingPointerCue(at: date)
+            if pointerCue.map({ Self.pointerCueIsPlaying($0, at: date) }) ?? false { return true }
+        }
+        return false
     }
 
     /// No header Idle life is running or paused (see `PetAmbientIdleLease`).
@@ -1291,7 +1479,42 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         updateRoaming()
     }
 
+    /// The factual presentation at `date` (state, health, activity, source).
+    private func refreshStatus(at date: Date) {
+        let presentation = activity.presentation(date)
+        statusState = presentation.state
+        statusIsHealth = presentation.isHealth
+        statusIsActivity = presentation.isActivity
+        statusSource = presentation.source
+    }
+
+    /// The desktop pet's actual finite reaction scheduler at `date`, for the
+    /// Pets page's read-only queue view (nil while the pet is not shown).
+    func reactionQueueSnapshot(at date: Date) -> PetReactionQueueSnapshot? {
+        guard surface != nil, !isShutDown else { return nil }
+        return rhythm.queueSnapshot(at: date)
+    }
+
+    /// What the desktop pet animates at `date`, as a label (Pets page):
+    /// the user's Actions or mouse, a Copilot reaction, a local-model pose,
+    /// spontaneous life, the looping Copilot activity pose or rest.
+    func shownProvenance(at date: Date) -> PetShownProvenance {
+        guard surface != nil, !statusIsHealth else { return .none }
+        if manualAction != nil { return .actions }
+        if interactionCue?.state(at: date) != nil || pointerCuePlaying(at: date) || follow.locomotion != nil {
+            return .mouse
+        }
+        if let event = rhythm.acknowledgment, event.state(at: date) != nil { return .copilot(.sessionLog) }
+        if let model = modelCue, model.cue.state(at: date) != nil { return .localModel }
+        if roam.locomotion != nil { return .pet }
+        if let ambient = rhythm.ambient, ambient.state(at: date) != nil { return .pet }
+        if statusIsActivity, let source = statusSource { return .copilot(source) }
+        return .none
+    }
+
     private func applyDisplayedState() {
+        if content.isHealthRow != statusIsHealth { content.isHealthRow = statusIsHealth }
+        updateProvenance(at: now())
         let state = follow.locomotion?.animationState ?? roam.locomotion?.animationState
             ?? PetVisualRhythm.restState(for: statusState)
         guard content.state != state else { return }
@@ -1353,6 +1576,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         clickCounter.resetSequence()
         stopPointerCue(reason: .hidden)
         pendingPointerCue = nil
+        pendingOopsAt = nil
         doubleClick.reset()
         pointerWithPet = false
         reentryOrigin = nil
@@ -1535,9 +1759,10 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         guard !pointerOnPet, petPressedButtons == 0 else { return .pointer }
         // Following owns the pet while it runs (one movement owner).
         guard !follow.chasing else { return .following }
+        // Never during ongoing Copilot activity (its pose keeps looping).
         guard statusState == .idle
                 || (companionLife && PetVisualRhythm.restState(for: statusState) == .idle) else {
-            return PetVisualRhythm.restState(for: statusState) == .idle ? .copilotActive : .statusRow
+            return statusIsHealth ? .statusRow : .copilotActive
         }
         guard !content.isOccluded else { return .hidden }
         guard !pets.isBusy else { return .busy }
@@ -1560,10 +1785,24 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             reduceMotionChanges?.cancel()
             reduceMotionChanges = nil
         }
+        // During a walk's yield, decide on the activity valid now (work may
+        // have ended or expired without a notification), never a cached one.
+        if walkYieldAt != nil { refreshStatus(at: now()) }
         if let blocker = roamBlocker {
-            stopRoaming(reason: blocker)
+            var reason = blocker
+            if blocker == .copilotActive {
+                // Valid Copilot activity outranks an autonomous walk, but not
+                // midway through a sprite cycle: the walk finishes its current
+                // cycle (same speed), then pauses and the activity shows.
+                if walkMayFinishCycle(at: now()) { return }
+                // A safety or other priority reason stopping it sooner is
+                // the reason it stopped.
+                reason = walkYieldInterruption(at: now()) ?? blocker
+            }
+            stopRoaming(reason: reason)
             return
         }
+        walkYieldAt = nil
         guard roamTick == nil else { return }
         roamTick = motion.ticker(FloatingPetClock.roamInterval) { [weak self] in self?.stepRoam() }
         if isWalking { audit(.walkResumed) }
@@ -1573,6 +1812,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     /// `reason` describes a paused walk in the activity log (nil when the
     /// caller abandons the walk right after, which it logs itself).
     private func stopRoaming(reason: PetActivityLogReason?) {
+        walkYieldAt = nil
         let tick = roamTick
         roamTick = nil
         tick?.cancel()
@@ -1581,6 +1821,47 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         deferredIdleLife = false
         if tick != nil, let reason, isWalking { audit(.walkPaused(reason)) }
         applyDisplayedState()
+    }
+
+    /// Whether an autonomous walk may keep moving at `date` only to finish
+    /// the sprite cycle it is in, because valid Copilot activity began (the
+    /// only roaming blocker then). Every safety or other priority reason
+    /// (hidden, occluded, Reduce Motion, busy, hover/press/drag, health, a
+    /// reaction, Oops, pointer cue, pose, Actions, following) still stops
+    /// it at once. Sets the boundary once (the walk row's wall-clock cycle
+    /// end, matching how the row is drawn); false at or after it.
+    private func walkMayFinishCycle(at date: Date) -> Bool {
+        guard roamTick != nil, let locomotion = roam.locomotion, walkYieldInterruption(at: date) == nil
+        else { return false }
+        let end = walkYieldAt ?? Self.wallClockCycleEnd(of: locomotion.animationState, after: date)
+        walkYieldAt = end
+        return date < end
+    }
+
+    /// The first safety or priority reason that stops a walk at once even
+    /// while Copilot activity would let it finish its cycle (nil: none).
+    private func walkYieldInterruption(at date: Date) -> PetActivityLogReason? {
+        if surface == nil || isShutDown || content.isOccluded { return .hidden }
+        if motion.reduceMotion() { return .reduceMotion }
+        if pets.isBusy { return .busy }
+        if pointerOnPet || petPressedButtons != 0 { return .pointer }
+        if statusIsHealth { return .statusRow }
+        if follow.chasing { return .following }
+        if manualAction != nil { return .actionPlaying }
+        if interactionCue != nil || pointerCuePlaying(at: date) { return .interactionPlaying }
+        if modelCue != nil || rhythm.acknowledgment?.state(at: date) != nil { return .reactionPlaying }
+        return nil
+    }
+
+    /// End of the wall-clock sprite cycle of `row` that `date` is in (the
+    /// renderer loops locomotion rows on wall-clock phase); `date` itself
+    /// when it is on a boundary.
+    static func wallClockCycleEnd(of row: PetAnimationState, after date: Date) -> Date {
+        let loop = Double(row.loopMilliseconds) / 1_000
+        let time = date.timeIntervalSinceReferenceDate
+        guard loop > 0, time.isFinite else { return date }
+        let end = (time / loop).rounded(.up) * loop
+        return end - time < 1e-6 ? date : Date(timeIntervalSinceReferenceDate: end)
     }
 
     /// A walk is under way (moving, or paused on the way).
@@ -1592,6 +1873,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     /// Roaming back to a fresh rest at home; an unfinished walk is logged
     /// as abandoned for `reason`.
     private func resetRoam(reason: PetActivityLogReason) {
+        walkYieldAt = nil
         if isWalking { audit(.walkStopped(reason)) }
         roam.reset()
         deferredIdleLife = false
@@ -1621,7 +1903,17 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     private func stepRoam() {
         guard roamTick != nil else { return }
         retireEndedPointerCue(at: now())
-        guard mayRoam, homeFrame != nil, homeVisibleFrame != nil else {
+        // At the walk's yield boundary, reconcile the activity valid now: if
+        // the work ended or expired meanwhile (even unnotified), the walk
+        // simply continues on this very tick; nothing stale is revived.
+        if let yieldAt = walkYieldAt, now() >= yieldAt {
+            refreshStatus(at: now())
+            if roamBlocker == nil { walkYieldAt = nil }
+        }
+        // Only the walk's current cycle may still run while Copilot activity
+        // waits for it (no new choice: an arrival stops it at once).
+        let finishingCycle = walkYieldAt != nil && walkMayFinishCycle(at: now())
+        guard mayRoam || finishingCycle, homeFrame != nil, homeVisibleFrame != nil else {
             updateRoaming()
             return
         }
@@ -1679,11 +1971,13 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             if settledBefore { maybeStartGesture(at: date) }
         }
         if choice == .idle {
-            if rhythm.mayStartAmbientLife(now: date), !idleAllowed(at: date) {
+            let spacing = activity.decorativeSpacing()
+            if rhythm.mayStartAmbientLife(now: date, minimumDecorativeSpacing: spacing), !idleAllowed(at: date) {
                 // Only the header's Idle life is in the way: wait (`living`).
                 deferredIdleLife = true
             } else if rhythm.startAmbientLife(
-                now: date, idleAllowed: idleAllowed(at: date), random: { self.motion.random($0) }
+                now: date, idleAllowed: idleAllowed(at: date), minimumDecorativeSpacing: spacing,
+                random: { self.motion.random($0) }
             ) {
                 recordRhythmReports()
                 publishCue()
@@ -1693,10 +1987,12 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             }
         }
         if roam.locomotion != nil, rhythm.ambient != nil {
-            // Actual walking is an immediate suppression for ambient (no resume).
-            rhythm.resetAmbient(at: date, reason: .walking)
+            // Actual walking ends ambient (no resume) at the end of its
+            // current sprite cycle, never midway; speeds are unchanged.
+            rhythm.endAmbientAtCycleBoundary(now: date, reason: .walking)
             recordRhythmReports()
             publishCue()
+            scheduleCueCheck(now: date)
         }
         applyDisplayedState()
         applyFrame(displayedFrame())
@@ -1719,7 +2015,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             return true
         }
         let checked = now()
-        guard rhythm.mayStartAmbientLife(now: checked) else {
+        guard rhythm.mayStartAmbientLife(now: checked, minimumDecorativeSpacing: activity.decorativeSpacing()) else {
             dropDeferredIdleLife(at: checked)
             return true
         }
@@ -1742,13 +2038,16 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             return true
         }
         let date = now()
-        guard !ambientLifeIsActive(at: date), rhythm.mayStartAmbientLife(now: date) else {
+        guard !ambientLifeIsActive(at: date),
+              rhythm.mayStartAmbientLife(now: date, minimumDecorativeSpacing: activity.decorativeSpacing()) else {
             dropDeferredIdleLife(at: date)
             return true
         }
         guard idleAllowed(at: date) else { return true }
         deferredIdleLife = false
-        if rhythm.startAmbientLife(now: date, random: { self.motion.random($0) }) {
+        if rhythm.startAmbientLife(
+            now: date, minimumDecorativeSpacing: activity.decorativeSpacing(), random: { self.motion.random($0) }
+        ) {
             recordRhythmReports()
             publishCue()
             scheduleCueCheck(now: date)
@@ -2078,19 +2377,19 @@ extension FloatingPetCoordinator {
     /// anything; the reason is shown on the Pets page.
     func actionAvailability(at date: Date? = nil) -> FloatingPetActionAvailability {
         if let action = manualAction { return .playing(action.row) }
+        if let waiting = pendingAction { return .playing(waiting.row) }
         if let reason = actionSuppressionReason() { return .unavailable(reason) }
         let current = date ?? now()
         // Health rows (startup/stale/paused) keep precedence, as for every cue.
-        let health = activity.presentation(current).state
-        if health == .waiting || health == .failed {
+        if activity.presentation(current).isHealth {
             return .unavailable("Unavailable while the watcher is starting, paused or out of date.")
         }
         // A verified Copilot event cue already playing is never interrupted.
         if rhythm.acknowledgment?.state(at: current) != nil {
             return .unavailable("The pet is reacting to Copilot activity. Try again in a moment.")
         }
-        // The Oops for your clicks is not interrupted either.
-        if interactionCue?.state(at: current) != nil {
+        // The Oops for your clicks is not interrupted either (also one waiting).
+        if interactionCue?.state(at: current) != nil || pendingOopsAt != nil {
             return .unavailable("The pet is reacting to your clicks. Try again in a moment.")
         }
         return .available
@@ -2102,15 +2401,30 @@ extension FloatingPetCoordinator {
         return row.row < sheet.version.rows
     }
 
-    /// Plays `row` on the desktop pet for exactly `FloatingPetManualAction.duration`
-    /// when available; otherwise does nothing (presses during a preview are
-    /// not queued). Returns whether it started.
+    /// Plays `row` on the desktop pet for its whole-cycle
+    /// `FloatingPetManualAction.playDuration` (at least 3 s) when available;
+    /// otherwise does nothing (presses during a preview are not queued).
+    /// Behind a decorative cue it starts at that cue's current cycle end.
+    /// Returns whether it started or was scheduled.
     @discardableResult
     func playAction(_ row: PetAnimationState) -> Bool {
         let date = now()
         guard actionAvailability(at: date) == .available, supportsAction(row) else {
             if activityLog != nil { audit(.manualNotStarted(row, actionRefusal(row, at: date))) }
             return false
+        }
+        // Your newer press supersedes a wave or jump for your pointer held
+        // back for later (never replayed).
+        pendingPointerCue = nil
+        // A resting life, local-model pose or pointer cue finishes its
+        // current sprite cycle first; the preview starts at that cycle end.
+        if let boundary = naturalBoundary(at: date), boundary.decorative || boundary.pointer {
+            yieldDecoration(at: date, reason: .actionPlaying)
+            endPointerCueAtCycleBoundary(at: date)
+            pendingAction = (row, boundary.date)
+            playingAction = row
+            scheduleCueCheck(now: date)
+            return true
         }
         audit(.manualStarted(row))
         manualGeneration &+= 1
@@ -2136,7 +2450,7 @@ extension FloatingPetCoordinator {
         applyFrame(displayedFrame())
         guard manualAction?.generation == action.generation else { return false }
         let generation = action.generation
-        manualEnd = ticker(FloatingPetManualAction.duration) { [weak self] in
+        manualEnd = ticker(action.endsAt.timeIntervalSince(action.startedAt)) { [weak self] in
             guard let self, self.manualAction?.generation == generation else { return }
             self.endManualAction(reason: nil)
             self.activityChanged()
@@ -2146,16 +2460,21 @@ extension FloatingPetCoordinator {
                 self?.stepManualAction(generation: generation)
             }
         }
+        // Now that the preview's end timer exists, a later cue check it
+        // covers is dropped (one live cue deadline).
+        scheduleCueCheck(now: date)
         return true
     }
 
     /// Immediate suppressions shared by start and every later check.
-    private func actionSuppressionReason() -> String? {
-        actionSuppression()?.message
+    private func actionSuppressionReason(includingHover: Bool = true) -> String? {
+        actionSuppression(includingHover: includingHover)?.message
     }
 
     /// The same suppressions with their activity-log reason.
-    private func actionSuppression() -> (message: String, reason: PetActivityLogReason)? {
+    /// `includingHover` false: the checks that may end a preview already
+    /// playing (a plain hover only blocks new starts; a press/drag ends it).
+    private func actionSuppression(includingHover: Bool = true) -> (message: String, reason: PetActivityLogReason)? {
         guard !isShutDown, isEnabled else {
             return (message: "Turn on “Show pet on the desktop” to use Actions.", reason: .hidden)
         }
@@ -2174,7 +2493,7 @@ extension FloatingPetCoordinator {
                 reason: .hidden
             )
         }
-        if pointerOnPet {
+        if includingHover ? pointerOnPet : drag != nil {
             return (message: "Unavailable while the pointer is on the desktop pet.", reason: .pointer)
         }
         return nil
@@ -2184,10 +2503,9 @@ extension FloatingPetCoordinator {
     private func actionRefusal(_ row: PetAnimationState, at date: Date) -> PetActivityLogReason {
         if manualAction != nil { return .actionPlaying }
         if let suppression = actionSuppression() { return suppression.reason }
-        let health = activity.presentation(date).state
-        if health == .waiting || health == .failed { return .statusRow }
+        if activity.presentation(date).isHealth { return .statusRow }
         if rhythm.acknowledgment?.state(at: date) != nil { return .reactionPlaying }
-        if interactionCue?.state(at: date) != nil { return .interactionPlaying }
+        if interactionCue?.state(at: date) != nil || pendingOopsAt != nil { return .interactionPlaying }
         return supportsAction(row) ? .unknown : .unsupported
     }
 
@@ -2195,8 +2513,8 @@ extension FloatingPetCoordinator {
     /// (`allowed` false: a new sheet). Called on every activity refresh.
     private func checkManualAction(now date: Date, allowed: Bool) {
         guard let action = manualAction else { return }
-        if !allowed || !action.isPlaying(at: date) || actionSuppressionReason() != nil
-            || statusState == .waiting || statusState == .failed || !supportsAction(action.row) {
+        if !allowed || !action.isPlaying(at: date) || actionSuppressionReason(includingHover: false) != nil
+            || statusIsHealth || !supportsAction(action.row) {
             // The reason is derived (re-reading the same guards) only for the log.
             let reason: PetActivityLogReason?
             if activityLog == nil || date >= action.endsAt {
@@ -2205,9 +2523,9 @@ extension FloatingPetCoordinator {
                 reason = .unknown
             } else if !allowed {
                 reason = .petChanged
-            } else if let suppression = actionSuppression() {
+            } else if let suppression = actionSuppression(includingHover: false) {
                 reason = suppression.reason
-            } else if statusState == .waiting || statusState == .failed {
+            } else if statusIsHealth {
                 reason = .statusRow
             } else {
                 reason = .petChanged
@@ -2221,6 +2539,12 @@ extension FloatingPetCoordinator {
     /// call, since companion life may fold the wandering offset into it).
     /// `reason` nil means it played its full duration (activity log only).
     private func endManualAction(reason: PetActivityLogReason?) {
+        if let waiting = pendingAction {
+            // A press still waiting for a cycle end is dropped (never replayed).
+            pendingAction = nil
+            if playingAction == waiting.row { playingAction = nil }
+            audit(.manualNotStarted(waiting.row, reason ?? .unknown))
+        }
         let end = manualEnd, tick = manualTick
         manualEnd = nil
         manualTick = nil
@@ -2236,6 +2560,9 @@ extension FloatingPetCoordinator {
             } else {
                 audit(.manualFinished(endedAction.row))
             }
+            // Its end timer no longer owns the next transition: a deadline
+            // it covered (a queued reaction's limit) is scheduled again.
+            if surface != nil, !isShutDown { scheduleCueCheck(now: now()) }
         }
         if ended, companionLife { restartCompanionLife() }
     }
@@ -2264,20 +2591,30 @@ extension FloatingPetCoordinator {
         return current.isFinite ? min(max(current, range.lowerBound), range.upperBound) : 0
     }
 
+    /// A hover begins or ends (capture or over-sprite change): a Run
+    /// preview's movement clock is advanced to now without moving, so only
+    /// time after the pointer has left moves the pet (no catch-up for the
+    /// hovered time, the speed is unchanged).
+    private func holdRunClockAtHoverChange() {
+        guard var action = manualAction, action.direction != nil else { return }
+        action.hold(now: now())
+        manualAction = action
+    }
+
     /// One Run step on the movement tick (only while a Run preview plays).
     private func stepManualAction(generation: UInt64) {
         guard manualTick != nil, var action = manualAction, action.generation == generation else { return }
         let date = now()
-        guard date >= action.startedAt, actionSuppressionReason() == nil,
-              statusState != .waiting, statusState != .failed,
+        guard date >= action.startedAt, actionSuppressionReason(includingHover: false) == nil,
+              !statusIsHealth,
               let placed = placedHomeFrame, let visible = homeVisibleFrame,
               let range = FloatingPetManualAction.shiftRange(home: placed, visibleFrame: visible) else {
             let reason: PetActivityLogReason
             if activityLog == nil || date < action.startedAt {
                 reason = .unknown
-            } else if let suppression = actionSuppression() {
+            } else if let suppression = actionSuppression(includingHover: false) {
                 reason = suppression.reason
-            } else if statusState == .waiting || statusState == .failed {
+            } else if statusIsHealth {
                 reason = .statusRow
             } else {
                 reason = .placementChanged
@@ -2286,7 +2623,13 @@ extension FloatingPetCoordinator {
             activityChanged()
             return
         }
-        manualShift = action.step(now: date, shift: manualShift, range: range)
+        if pointerOnPet {
+            // A hovered pet pauses its run in place (the preview keeps
+            // playing; the speed is unchanged and nothing is caught up).
+            action.hold(now: date)
+        } else {
+            manualShift = action.step(now: date, shift: manualShift, range: range)
+        }
         manualAction = action
         homeFrame = shiftedHomeFrame()
         applyFrame(displayedFrame())
@@ -2320,6 +2663,10 @@ extension FloatingPetCoordinator {
             if !model.announced, model.cue.startedAt > date { deadlines.append(model.cue.startedAt) }
             let end = model.cue.startedAt.addingTimeInterval(model.cue.duration)
             if end > date { deadlines.append(end) }
+        }
+        // Deferred user cues start at their natural boundary.
+        for start in [pendingAction?.startsAt, pendingOopsAt, pendingPointerCue?.startsAt].compactMap({ $0 }) {
+            deadlines.append(max(start, date))
         }
         return deadlines.min()
     }
@@ -2363,28 +2710,45 @@ extension FloatingPetCoordinator {
         guard !isShutDown, isEnabled, surface != nil, !content.isOccluded else { return .hidden }
         if motion.reduceMotion() { return .reduceMotion }
         if pets.isBusy { return .busy }
-        if statusState == .waiting || statusState == .failed { return .statusRow }
+        if statusIsHealth { return .statusRow }
         if manualAction != nil { return .actionPlaying }
         if drag?.moved == true { return .pointer }
         return supportsAction(.failed) ? nil : .unsupported
     }
 
-    private func startOops(at date: Date) {
-        statusState = activity.presentation(date).state
+    @discardableResult
+    private func startOops(at date: Date) -> Bool {
+        refreshStatus(at: date)
         if let reason = oopsBlocker(at: date) {
+            pendingOopsAt = nil
             audit(.oopsNotStarted(reason))
-            return
+            return false
         }
+        // Never truncates the cue shown now: it starts at that cue's natural
+        // boundary (a reaction's or pointer cue's end, decoration's cycle end).
+        if let boundary = naturalBoundary(at: date) {
+            guard boundary.date.timeIntervalSince(date) <= PetVisualRhythm.maxQueueResidence else {
+                audit(.oopsNotStarted(.cyclePlaying))
+                return false
+            }
+            yieldDecoration(at: date, reason: .interactionPlaying)
+            if boundary.pointer { endPointerCueAtCycleBoundary(at: date) }
+            pendingOopsAt = boundary.date
+            scheduleCueCheck(now: date)
+            return false
+        }
+        pendingOopsAt = nil
         interactionCue = PetVisualAcknowledgment(
             row: .failed, startedAt: date, duration: FloatingPetClickCounter.oopsDuration
         )
         audit(.oopsStarted)
-        // Outranks a pointer cue (a jump from the same clicks), event cues and
-        // model poses; ambient, wandering and following wait.
+        // Started at a natural boundary: only an ended pointer cue or a held
+        // (not yet visible) pose can remain; queued reactions wait.
         stopPointerCue(reason: .interactionPlaying)
         dropModelCue(reason: .interactionPlaying)
         refreshActivity()
         updateRoaming()
+        return true
     }
 
     /// Ends a finished Oops (silently) or one that may no longer play.
@@ -2417,7 +2781,7 @@ extension FloatingPetCoordinator {
         guard !isShutDown, isEnabled, surface != nil, !content.isOccluded else { return .hidden }
         if motion.reduceMotion() { return .reduceMotion }
         if pets.isBusy { return .busy }
-        if statusState == .waiting || statusState == .failed { return .statusRow }
+        if statusIsHealth { return .statusRow }
         if manualAction != nil { return .actionPlaying }
         if drag?.moved == true { return .pointer }
         if interactionCue != nil { return .interactionPlaying }
@@ -2430,18 +2794,31 @@ extension FloatingPetCoordinator {
     /// it (never queued or replayed). Returns whether it started.
     @discardableResult
     fileprivate func startPointerCue(_ row: PetAnimationState, at date: Date) -> Bool {
-        statusState = activity.presentation(date).state
+        refreshStatus(at: date)
         // A refused cue is not logged (one per pass of the pointer would flood
         // the log; refused rapid clicks are already reported by the Oops).
         guard pointerCueBlocker(row: row, at: date, starting: true) == nil else { return false }
-        // A jump replaces a wave (or a jump) still playing.
+        // Never truncates the cue shown now. A greeting is dropped behind a
+        // reaction, the Oops or a pointer cue (as before for a wave over a
+        // pointer cue); a jump waits for its end; both wait for decoration
+        // to finish its current sprite cycle.
+        if let boundary = naturalBoundary(at: date) {
+            guard row != .waving || boundary.decorative,
+                  boundary.date.timeIntervalSince(date) <= PetVisualRhythm.maxQueueResidence else { return false }
+            yieldDecoration(at: date, reason: .interactionPlaying)
+            if boundary.pointer { endPointerCueAtCycleBoundary(at: date) }
+            pendingPointerCue = PendingPointerCue(row: row, since: date, startsAt: boundary.date)
+            scheduleCueCheck(now: date)
+            return false
+        }
+        // Only an ended pointer cue can remain here.
         stopPointerCue(reason: .interactionPlaying)
         pointerCue = PetVisualAcknowledgment(
             row: row, startedAt: date, duration: FloatingPetPointerCue.duration(for: row)
         )
         audit(.pointerCueStarted(row))
-        // Outranks event cues and model poses (consumed/dropped, never
-        // replayed); ambient, wandering and following wait.
+        // Started at a natural boundary: queued Copilot reactions wait; only
+        // a held (not yet visible) pose can remain and is dropped.
         dropModelCue(reason: .interactionPlaying)
         refreshActivity()
         updateRoaming()
@@ -2491,9 +2868,22 @@ extension FloatingPetCoordinator {
     fileprivate func retireEndedPointerCue(at date: Date) -> Bool {
         guard let cue = pointerCue, !Self.pointerCueIsPlaying(cue, at: date) else { return false }
         pointerCue = nil
+        restoreCurrentActivity(at: date)
         publishCue()
         scheduleCueCheck(now: date)
         return true
+    }
+
+    /// After a mouse-driven cue or movement ends (a wave or jump retired on
+    /// the probe, a run after the pointer stopping), the pet shows the
+    /// activity that is valid *now*: the factual presentation is read again
+    /// (never the one cached when the interaction began), so ongoing
+    /// Copilot work, review or plan/test returns at once, while one that
+    /// ended or was superseded meanwhile is not revived.
+    private func restoreCurrentActivity(at date: Date) {
+        guard surface != nil, !isShutDown else { return }
+        refreshStatus(at: date)
+        applyDisplayedState()
     }
 
     /// A held-back jump that could not start within this long after its time
@@ -2526,7 +2916,7 @@ extension FloatingPetCoordinator {
             startPointerCue(row, at: date)
             return
         }
-        statusState = activity.presentation(date).state
+        refreshStatus(at: date)
         // Blocked now: dropped, not held back.
         guard pointerCueBlocker(row: row, at: date, starting: true) == nil else { return }
         pendingPointerCue = PendingPointerCue(row: row, since: date, startsAt: heldJumpStart(after: date))
@@ -2585,7 +2975,7 @@ extension FloatingPetCoordinator {
         guard followsCursor, !isShutDown, isEnabled, surface != nil, content.sheet != nil,
               !content.isOccluded, drag == nil, !capturesPointer, petPressedButtons == 0,
               !motion.reduceMotion(), !pets.isBusy,
-              statusState != .waiting, statusState != .failed,
+              !statusIsHealth,
               manualAction == nil, interactionCue == nil, !pointerCuePlaying(at: date), modelCue == nil,
               rhythm.acknowledgment?.state(at: date) == nil,
               let placed = placedHomeFrame, let visible = homeVisibleFrame,
@@ -2620,15 +3010,21 @@ extension FloatingPetCoordinator {
             manualShiftY = next.minY - placed.minY
             homeFrame = shiftedHomeFrame()
             if rhythm.ambient != nil {
-                // An actual run step clears ambient life (no resume).
-                rhythm.resetAmbient(at: date, reason: .following)
+                // An actual run step ends ambient life (no resume) at the end
+                // of its current sprite cycle; the run speed is unchanged.
+                rhythm.endAmbientAtCycleBoundary(now: date, reason: .following)
                 recordRhythmReports()
                 publishCue()
                 scheduleCueCheck(now: date)
             }
             applyFrame(displayedFrame())
         }
-        if next != nil || wasMoving { applyDisplayedState() }
+        if wasMoving, follow.locomotion == nil {
+            // The run after the pointer ended: show the activity valid now.
+            restoreCurrentActivity(at: date)
+        } else if next != nil || wasMoving {
+            applyDisplayedState()
+        }
         // The run ended (arrived or held at an edge): wandering may resume
         // from a fresh rest where the pet stands.
         if wasChasing, !follow.chasing { updateRoaming() }
@@ -2641,7 +3037,7 @@ extension FloatingPetCoordinator {
         let wasMoving = follow.locomotion != nil
         follow.reset()
         guard surface != nil else { return }
-        if wasMoving { applyDisplayedState() }
+        if wasMoving { restoreCurrentActivity(at: now()) }
         if wasChasing { updateRoaming() }
     }
 
@@ -2678,20 +3074,38 @@ extension FloatingPetCoordinator {
             if activityLog != nil { audit(.modelAnimationSkipped(animation, .hidden), tokens: request.liveTokens) }
             return false
         }
-        statusState = activity.presentation(date).state
+        refreshStatus(at: date)
         if let reason = modelCueBlocker(row: row) {
             audit(.modelAnimationSkipped(animation, reason), tokens: request.liveTokens)
+            return false
+        }
+        // Decoration never replaces a playing pose midway nor delays a
+        // queued Copilot reaction.
+        if let current = modelCue, current.cue.state(at: date) != nil {
+            audit(.modelAnimationSkipped(animation, .cyclePlaying), tokens: request.liveTokens)
+            return false
+        }
+        if rhythm.pending != nil {
+            audit(.modelAnimationSkipped(animation, .reactionPlaying), tokens: request.liveTokens)
             return false
         }
         var start = date
         if let event = rhythm.acknowledgment, event.state(at: date) != nil {
             start = event.startedAt.addingTimeInterval(event.duration)
+        } else if let boundary = rhythm.ambientCycleBoundary(at: date), boundary > date {
+            // A resting life finishes its current sprite cycle first.
+            start = boundary
         }
+        // The surface's one decorative gate: never sooner than the selected
+        // spacing after its latest actual decorative start (resting life,
+        // gesture, pose or accent).
+        start = rhythm.earliestDecorativeStart(after: start, spacing: activity.decorativeSpacing())
         let age = start.timeIntervalSince(request.detectedAt)
         guard age >= 0, age <= request.freshness else {
             audit(.modelAnimationSkipped(animation, .reactionPlaying), tokens: request.liveTokens)
             return false
         }
+        // Only a held (not yet visible) pose can be replaced.
         dropModelCue(reason: .replaced)
         let held = start > date
         let pairing = request.pairing
@@ -2704,15 +3118,31 @@ extension FloatingPetCoordinator {
         )
         pairing?.scheduledStart = start
         audit(held ? .modelAnimationHeld(animation) : .modelAnimationStarted(animation), tokens: request.liveTokens)
-        // Ambient (running or paused) yields to the pose; wandering waits.
-        rhythm.resetAmbient(at: date, reason: .reactionPlaying)
+        // Ambient yields to the pose at its current cycle end (a paused one,
+        // not visible, is dropped); wandering waits.
+        rhythm.endAmbientAtCycleBoundary(now: date, reason: .reactionPlaying)
         recordRhythmReports()
         refreshActivity()
         updateRoaming()
         // A pose that started now (and is still this one) starts its paired
         // accent; a held one does when it starts (`checkModelCue`).
+        if !held, modelCue != nil { rhythm.noteDecorativeStart(at: start) }
         if !held, let pairing, modelCue?.pairing === pairing { pairing.started(at: start) }
         return modelCue != nil
+    }
+
+    /// The desktop pet's decorative gate (`PetModelAnimationSink`); a hidden
+    /// pet shows nothing, so it never refuses then.
+    func allowsDecorativeStart(at date: Date) -> Bool {
+        guard surface != nil, !isShutDown else { return true }
+        return rhythm.allowsDecorativeStart(at: date, spacing: activity.decorativeSpacing())
+    }
+
+    /// A standalone local-model accent started showing (it is drawn on the
+    /// desktop pet too).
+    func noteDecorativeStart(at date: Date) {
+        guard surface != nil, !isShutDown else { return }
+        rhythm.noteDecorativeStart(at: date)
     }
 
     func cancelModelAnimation(reason: PetActivityLogReason) {
@@ -2728,7 +3158,9 @@ extension FloatingPetCoordinator {
         if motion.reduceMotion() { return .reduceMotion }
         if pets.isBusy { return .busy }
         if pointerOnPet { return .pointer }
-        if statusState == .waiting || statusState == .failed { return .statusRow }
+        if statusIsHealth { return .statusRow }
+        // Secondary: a local-model pose never replaces ongoing Copilot activity.
+        if statusIsActivity { return .copilotActive }
         if manualAction != nil { return .actionPlaying }
         if interactionCue != nil || pointerCuePlaying(at: now()) { return .interactionPlaying }
         return supportsAction(row) ? nil : .unsupported
@@ -2741,7 +3173,11 @@ extension FloatingPetCoordinator {
         if date >= model.cue.startedAt.addingTimeInterval(model.cue.duration) {
             modelCue = nil
             recordRenderedStart(of: model, at: date)
-            model.pairing?.ended(reason: nil)
+            if let reason = model.endReason {
+                // It gave way at a cycle end.
+                audit(.modelAnimationEnded(model.animation, reason), tokens: model.liveTokens)
+            }
+            model.pairing?.ended(reason: model.endReason)
             return
         }
         if !allowed {
@@ -2749,12 +3185,22 @@ extension FloatingPetCoordinator {
             return
         }
         if let reason = modelCueBlocker(row: model.cue.row) {
-            dropModelCue(reason: reason)
+            // Ordinary reasons — valid Copilot activity beginning, or a plain
+            // hover — are not safety: a playing pose finishes its current
+            // sprite cycle and yields there (then the activity row shows at
+            // once); a held, unseen one is dropped. Safety reasons cut.
+            let ordinary = reason == .copilotActive || (reason == .pointer && drag == nil)
+            if ordinary, model.cue.state(at: date) != nil {
+                endModelCueAtCycleBoundary(at: date, reason: reason)
+            } else {
+                dropModelCue(reason: reason)
+            }
             return
         }
         if !model.announced, date >= model.cue.startedAt {
             model.announced = true
             modelCue = model
+            rhythm.noteDecorativeStart(at: model.cue.startedAt)
             audit(.modelAnimationStarted(model.animation), tokens: model.liveTokens)
             // The held pose starts now: so does its paired accent (with the
             // pose's own start, so both share one expiry).
@@ -2778,7 +3224,10 @@ extension FloatingPetCoordinator {
         let date = now()
         recordRenderedStart(of: model, at: date)
         guard date < model.cue.startedAt.addingTimeInterval(model.cue.duration) else {
-            model.pairing?.ended(reason: nil)
+            if let reason = model.endReason {
+                audit(.modelAnimationEnded(model.animation, reason), tokens: model.liveTokens)
+            }
+            model.pairing?.ended(reason: model.endReason)
             return
         }
         audit(.modelAnimationSkipped(model.animation, reason), tokens: model.liveTokens)
@@ -2792,6 +3241,7 @@ extension FloatingPetCoordinator {
     /// removed before its start is not.
     private func recordRenderedStart(of model: ModelCue, at date: Date) {
         guard !model.announced, date >= model.cue.startedAt else { return }
+        rhythm.noteDecorativeStart(at: model.cue.startedAt)
         audit(.modelAnimationStarted(model.animation), tokens: model.liveTokens)
         model.pairing?.started(at: model.cue.startedAt)
     }
@@ -2850,7 +3300,10 @@ extension FloatingPetCoordinator {
         refreshActivity()
         let start = now()
         guard roamTick != nil, mayRoam, let gesture = dueGesture(at: start, allowsJump: true),
-              rhythm.startAmbientLife(now: start, gesture: gesture, random: { self.motion.random($0) }) else { return }
+              rhythm.startAmbientLife(
+                  now: start, gesture: gesture, minimumDecorativeSpacing: activity.decorativeSpacing(),
+                  random: { self.motion.random($0) }
+              ) else { return }
         noteGestureStarted(gesture, at: start)
         recordRhythmReports()
         publishCue()

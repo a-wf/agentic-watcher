@@ -134,7 +134,7 @@ final class PetActivityTests: XCTestCase {
             PetActivityResolver.resolve(frame: frame, generatedAt: generatedAt, pollIntervalSeconds: 10, now: now)
         }
         XCTAssertEqual(resolve(now).state, .running)
-        XCTAssertTrue(resolve(now).detail.contains("Turn ends are not a verified signal"))
+        XCTAssertTrue(resolve(now).detail.contains("turn ends are not a verified log signal"))
         frame.ingestionPaused = true
         XCTAssertEqual(resolve(now.addingTimeInterval(-1_000)).state, .failed)
         frame.ingestionPaused = false
