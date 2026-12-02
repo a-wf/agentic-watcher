@@ -221,6 +221,55 @@ enum PresentationPreferences {
         defaults.set(value.rawValue, forKey: petReactionFrequencyKey)
     }
 
+    /// Shows the "Copilot" source label on the pets (desktop text badge,
+    /// header "C"); on by default. Only a stored boolean `false` hides it.
+    static let petShowsCopilotBadgeKey = "petShowsCopilotBadge.v1"
+
+    static func loadPetShowsCopilotBadge(defaults: UserDefaults = .standard) -> Bool {
+        guard let number = defaults.object(forKey: petShowsCopilotBadgeKey) as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else { return true }
+        return number.boolValue
+    }
+
+    static func savePetShowsCopilotBadge(_ value: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(value, forKey: petShowsCopilotBadgeKey)
+    }
+
+    /// Evidence window for Copilot animations, seconds (60/180/300). Missing
+    /// or any other value uses the 3-minute default; loading never writes.
+    /// (Raw seconds here: this file stays Foundation-only.)
+    static let petEvidenceWindowKey = "petEvidenceWindowSeconds.v1"
+    static let petEvidenceWindowChoices = [60, 180, 300]
+    static let petEvidenceWindowDefault = 180
+
+    static func loadPetEvidenceWindowSeconds(defaults: UserDefaults = .standard) -> Int {
+        guard let number = defaults.object(forKey: petEvidenceWindowKey) as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue == number.doubleValue.rounded(),
+              petEvidenceWindowChoices.contains(number.intValue) else { return petEvidenceWindowDefault }
+        return number.intValue
+    }
+
+    static func savePetEvidenceWindowSeconds(_ seconds: Int, defaults: UserDefaults = .standard) {
+        guard petEvidenceWindowChoices.contains(seconds) else { return }
+        defaults.set(seconds, forKey: petEvidenceWindowKey)
+    }
+
+    /// Use the optional native observer feed when it is connected; on by
+    /// default. Only a stored boolean `false` turns it off. This never
+    /// installs, enables or approves anything in the Copilot CLI.
+    static let petUsesNativeObserverKey = "petUsesNativeObserver.v1"
+
+    static func loadPetUsesNativeObserver(defaults: UserDefaults = .standard) -> Bool {
+        guard let number = defaults.object(forKey: petUsesNativeObserverKey) as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else { return true }
+        return number.boolValue
+    }
+
+    static func savePetUsesNativeObserver(_ value: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(value, forKey: petUsesNativeObserverKey)
+    }
+
     /// Legacy optional local-model pet accents (Ollama), off by default.
     /// Only this boolean is stored (the recent-event timeline is memory
     /// only). Superseded by `petExpressionProviderKey`: it is read only to

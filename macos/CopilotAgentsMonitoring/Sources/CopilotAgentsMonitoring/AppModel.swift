@@ -169,6 +169,39 @@ final class AppModel: ObservableObject {
 
     @Published private(set) var petMinimumReactionDuration = PetReactionPreference.load()
 
+    /// Shows the "Copilot" source label on the desktop and header pets
+    /// (`petShowsCopilotBadge.v1`, on by default). Hiding it never hides the
+    /// source on the Pets page, in help text or for VoiceOver.
+    @Published var petShowsCopilotBadge: Bool = PresentationPreferences.loadPetShowsCopilotBadge() {
+        didSet {
+            guard petShowsCopilotBadge != oldValue else { return }
+            PresentationPreferences.savePetShowsCopilotBadge(petShowsCopilotBadge)
+        }
+    }
+
+    /// How long one Copilot work record keeps the activity pose (1, 3 or 5
+    /// minutes; default 3). A freshness limit, not a polling interval.
+    @Published var petEvidenceWindow: PetEvidenceWindow = PetEvidenceWindow(
+        rawValue: PresentationPreferences.loadPetEvidenceWindowSeconds()
+    ) ?? .standard {
+        didSet {
+            guard petEvidenceWindow != oldValue else { return }
+            PresentationPreferences.savePetEvidenceWindowSeconds(petEvidenceWindow.rawValue)
+        }
+    }
+
+    /// Use the optional native observer feed when it is connected
+    /// (`petUsesNativeObserver.v1`, on by default). Only the app's own
+    /// reading is switched; nothing is installed, enabled or approved in the
+    /// Copilot CLI.
+    @Published var petUsesNativeObserver: Bool = PresentationPreferences.loadPetUsesNativeObserver() {
+        didSet {
+            guard petUsesNativeObserver != oldValue else { return }
+            PresentationPreferences.savePetUsesNativeObserver(petUsesNativeObserver)
+            service?.setNativeFeedEnabled(petUsesNativeObserver)
+        }
+    }
+
     /// Applies to the next Copilot cue that starts, not one already playing.
     func setPetMinimumReactionDuration(_ seconds: TimeInterval) {
         guard seconds.isFinite else { return }
@@ -231,6 +264,8 @@ final class AppModel: ObservableObject {
             Task { @MainActor [weak self] in self?.apply(update) }
         }
         self.service = service
+        // The app's observer choice applies before the first pass.
+        service.setNativeFeedEnabled(petUsesNativeObserver)
         service.start()
         requestAccounting()
         observeClockChanges()

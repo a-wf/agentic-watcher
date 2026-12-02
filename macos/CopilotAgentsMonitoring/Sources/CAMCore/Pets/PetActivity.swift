@@ -40,6 +40,18 @@ import Foundation
 // - Aborted idles are kept as such (never success). A stale, disconnected
 //   or rejected feed contributes nothing: the session falls back to log
 //   evidence, never to idle or finished.
+// Evidence window (optional `freshness`, the app's 1/3/5-minute setting,
+// `PetEvidenceWindow`): a working actor (root or sub-agent, per session)
+// keeps its pose only while its own latest work record (turn or tool start,
+// sub-agent start) is younger than the window, from either source. An open
+// actor whose work is older is *unconfirmed* (`.unconfirmed`): never idle,
+// finished or success (no idle was reported; a long silent task may still
+// run). A connected feed's heartbeat is never work evidence. A verified
+// native idle still ends that root/session at once, and any new work
+// record makes it working again. The window is a freshness limit checked
+// on the surfaces' existing refreshes, not a polling interval. An open
+// `ask_user` question is an explicit state the fresh feed re-reports on
+// every write, so it is not subject to the window (a stale feed drops it).
 // Merging is by latest time per signal, so newer evidence of either source
 // wins (old log work never overrides a newer native idle, and a newer log
 // work record overrides an older native idle). Ties resolve toward the less
@@ -223,12 +235,19 @@ public struct PetSessionActivityMarks: Sendable, Equatable {
     }
 
     /// Deterministic state at `now` (see file comment).
-    public func state(now: Date, expiry: TimeInterval = inactivityExpiry) -> PetSessionActivityState {
-        activity(now: now, expiry: expiry).state
+    public func state(
+        now: Date, expiry: TimeInterval = inactivityExpiry, freshness: TimeInterval? = nil
+    ) -> PetSessionActivityState {
+        activity(now: now, expiry: expiry, freshness: freshness).state
     }
 
-    /// State plus the poses of every currently working actor.
-    public func activity(now: Date, expiry: TimeInterval = inactivityExpiry) -> PetSessionActivity {
+    /// State plus the poses of every currently working actor. `freshness`
+    /// (nil: none) is the evidence window: an open actor whose latest work
+    /// record is at least that old is unconfirmed, not working (see the file
+    /// comment).
+    public func activity(
+        now: Date, expiry: TimeInterval = inactivityExpiry, freshness: TimeInterval? = nil
+    ) -> PetSessionActivity {
         if let shutdown = rootShutdown {
             guard let reopen = Self.later(rootOpening, rootWork), reopen > shutdown else {
                 return PetSessionActivity(state: .closed)
@@ -256,18 +275,37 @@ public struct PetSessionActivityMarks: Sendable, Equatable {
         let foregroundIdle = afterFloor(rootTurnEnd)
         let quiescent = afterFloor(sessionIdle)
         var poses: Set<PetActivityPose> = []
+        // Open work older than the evidence window (per actor): unconfirmed.
+        var unconfirmed = false
+        var latestFreshWork: Date?
+        var latestByPose: [PetActivityPose: Date] = [:]
+        func confirm(_ work: Date, _ pose: PetActivityPose) {
+            if let freshness, now.timeIntervalSince(work) >= freshness {
+                unconfirmed = true
+                return
+            }
+            poses.insert(pose)
+            latestFreshWork = Self.later(latestFreshWork, work)
+            // Per pose: the latest fresh record of any actor showing it.
+            latestByPose[pose] = Self.later(latestByPose[pose], work)
+        }
         let rootQuiet = [opening, foregroundIdle, quiescent].compactMap { $0 }.max() ?? .distantPast
-        if let work = afterFloor(rootWork), work > rootQuiet { poses.insert(.work) }
+        if let work = afterFloor(rootWork), work > rootQuiet { confirm(work, .work) }
         let childQuiet = [opening, quiescent].compactMap { $0 }.max() ?? .distantPast
         for actor in children.values {
             guard let work = afterFloor(actor.work), work > max(childQuiet, actor.end ?? .distantPast) else { continue }
             // Log-only: a sub-agent silent for `expiry` no longer counts
             // (unknown, never idle), even while other actors keep working.
             if !nativeKnows, now.timeIntervalSince(work) >= expiry { continue }
-            poses.insert(PetActivityPose(role: actor.role))
+            confirm(work, PetActivityPose(role: actor.role))
         }
-        if children.isEmpty, let work = afterFloor(childWork), work > childQuiet { poses.insert(.work) }
-        if !poses.isEmpty { return PetSessionActivity(state: .working, poses: poses) }
+        if children.isEmpty, let work = afterFloor(childWork), work > childQuiet { confirm(work, .work) }
+        if !poses.isEmpty {
+            return PetSessionActivity(
+                state: .working, poses: poses, latestWork: latestFreshWork, latestWorkByPose: latestByPose
+            )
+        }
+        if unconfirmed { return PetSessionActivity(state: .unconfirmed) }
         if let idle = PetSessionActivityMarks.later(foregroundIdle, quiescent), idle >= (opening ?? .distantPast) {
             return PetSessionActivity(state: .idle, aborted: idleAborted)
         }
@@ -283,11 +321,22 @@ public struct PetSessionActivity: Sendable, Equatable {
     public let poses: Set<PetActivityPose>
     /// `.idle` from an aborted/interrupted loop (never success).
     public let aborted: Bool
+    /// `.working` only: the latest work record within the evidence window
+    /// (nil without a window or for other states).
+    public let latestWork: Date?
+    /// `.working` only: per pose, the latest work record within the window
+    /// of the actors (root or sub-agents) showing it (empty without a window).
+    public let latestWorkByPose: [PetActivityPose: Date]
 
-    public init(state: PetSessionActivityState, poses: Set<PetActivityPose> = [], aborted: Bool = false) {
+    public init(
+        state: PetSessionActivityState, poses: Set<PetActivityPose> = [], aborted: Bool = false,
+        latestWork: Date? = nil, latestWorkByPose: [PetActivityPose: Date] = [:]
+    ) {
         self.state = state
         self.poses = state == .working ? poses : []
         self.aborted = state == .idle && aborted
+        self.latestWork = state == .working ? latestWork : nil
+        self.latestWorkByPose = state == .working ? latestWorkByPose : [:]
     }
 }
 
@@ -297,6 +346,9 @@ public enum PetSessionActivityState: String, Sendable, CaseIterable {
     /// At least one actor has work newer than its own end, a verified idle
     /// and the latest opening (log-only: less than `inactivityExpiry` ago).
     case working
+    /// Open work (no idle or end since) whose latest work record is older
+    /// than the evidence window: not confirmed working, never idle.
+    case unconfirmed
     /// Started/resumed; no turn or tool start since.
     case opened
     /// Verified native foreground idle or session idle; still open.
@@ -522,12 +574,16 @@ public struct PetActivityFrame: Sendable, Equatable {
 
     public static let empty = PetActivityFrame(sessions: [], ingestionPaused: false)
 
-    public func summary(now: Date) -> PetActivitySummary {
+    public func summary(now: Date, freshness: TimeInterval? = nil) -> PetActivitySummary {
         var summary = PetActivitySummary()
         for session in sessions {
-            let activity = session.activity(now: now)
+            let activity = session.activity(now: now, freshness: freshness)
             summary.counts[activity.state, default: 0] += 1
             for pose in activity.poses { summary.poses[pose, default: 0] += 1 }
+            summary.latestWorkEvidence = PetSessionActivityMarks.later(summary.latestWorkEvidence, activity.latestWork)
+            for (pose, work) in activity.latestWorkByPose {
+                summary.latestWorkByPose[pose] = PetSessionActivityMarks.later(summary.latestWorkByPose[pose], work)
+            }
             // Labelled live only when the fresh feed itself observed this
             // session's root lifecycle; a fresh transport that joined later
             // is not live evidence for log-only activity.
@@ -549,6 +605,12 @@ public struct PetActivitySummary: Sendable, Equatable {
     public var nativeLive: [PetSessionActivityState: Int] = [:]
     /// Idle sessions whose latest native idle was aborted/interrupted.
     public var abortedIdle = 0
+    /// Latest work record of a working actor within the evidence window
+    /// (nil without a window or when nothing works).
+    public var latestWorkEvidence: Date?
+    /// Per pose, across sessions and actors: the latest work record within
+    /// the window of an actor showing that pose (empty without a window).
+    public var latestWorkByPose: [PetActivityPose: Date] = [:]
 
     public init() {}
 
@@ -579,10 +641,22 @@ public struct PetActivityPresentation: Sendable, Equatable {
     public let isActivity: Bool
     /// Source of the Copilot state (nil for health rows and no data).
     public let source: PetActivityProvenance?
+    /// Ongoing work only, with an evidence window: when the pose rests
+    /// (unconfirmed) unless new work evidence arrives first. Nil: no such
+    /// limit (an open question, no window, or no ongoing work).
+    public let confirmedUntil: Date?
+    /// Not ongoing activity: why no Copilot pose shows (health row, a
+    /// verified idle, unconfirmed evidence or nothing current). Nil while
+    /// activity loops. For the presentation history only.
+    public let restReason: PetActivityLogReason?
+    /// Open Copilot work exists but none is confirmed within the evidence
+    /// window: the pet rests; this is never an idle claim.
+    public var isUnconfirmed: Bool { restReason == .evidenceStale }
 
     init(
         state: PetAnimationState, headline: String, detail: String, isHealth: Bool = false,
-        isActivity: Bool = false, source: PetActivityProvenance? = nil
+        isActivity: Bool = false, source: PetActivityProvenance? = nil, confirmedUntil: Date? = nil,
+        restReason: PetActivityLogReason? = nil
     ) {
         self.state = state
         self.headline = headline
@@ -590,6 +664,34 @@ public struct PetActivityPresentation: Sendable, Equatable {
         self.isHealth = isHealth
         self.isActivity = isActivity
         self.source = source
+        self.confirmedUntil = isActivity ? confirmedUntil : nil
+        self.restReason = isActivity ? nil : (restReason ?? (isHealth ? .statusRow : .copilotEnded))
+    }
+}
+
+/// The user's evidence window for Copilot animations (1, 3 or 5 minutes;
+/// default 3): how long one work record keeps the activity pose (see
+/// `PetSessionActivityMarks.activity(now:expiry:freshness:)`). A freshness
+/// limit evaluated on every existing refresh, not a polling interval.
+public enum PetEvidenceWindow: Int, Sendable, CaseIterable, Identifiable {
+    case oneMinute = 60
+    case threeMinutes = 180
+    case fiveMinutes = 300
+
+    public static let standard: PetEvidenceWindow = .threeMinutes
+
+    public var id: Int { rawValue }
+    public var seconds: TimeInterval { TimeInterval(rawValue) }
+    public var minutes: Int { rawValue / 60 }
+    /// "1 min", "3 min", "5 min".
+    public var label: String { "\(minutes) min" }
+    /// "1 minute", "3 minutes", "5 minutes".
+    public var spelled: String { minutes == 1 ? "1 minute" : "\(minutes) minutes" }
+
+    /// Words for an arbitrary window in seconds (whole minutes when exact).
+    static func words(_ seconds: TimeInterval) -> String {
+        if let known = PetEvidenceWindow(rawValue: Int(seconds.rounded())) { return known.spelled }
+        return "\(Int(seconds.rounded())) seconds"
     }
 }
 
@@ -608,9 +710,12 @@ public enum PetActivityResolver {
     ///   work (its pose: Review, then Plan/Test, then Work; the reaction
     ///   only adds a sentence to the detail); otherwise a recent reaction
     ///   briefly shows `jumping`.
+    /// - Parameter evidenceWindow: the user's evidence window in seconds
+    ///   (`PetEvidenceWindow`; nil: none, the 600 s log expiry only). Work
+    ///   whose latest record is older rests as unconfirmed (never idle).
     public static func resolve(
         frame: PetActivityFrame?, generatedAt: Date?, pollIntervalSeconds: Int, now: Date,
-        acknowledgesCompletions: Bool = false
+        acknowledgesCompletions: Bool = false, evidenceWindow: TimeInterval? = nil
     ) -> PetActivityPresentation {
         guard let frame, let generatedAt else {
             return PetActivityPresentation(
@@ -633,7 +738,8 @@ public enum PetActivityResolver {
                 isHealth: true
             )
         }
-        let summary = frame.summary(now: now)
+        let window = evidenceWindow.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let summary = frame.summary(now: now, freshness: window)
         let reaction = acknowledgesCompletions ? frame.acknowledgedReaction(now: now) : nil
         if summary.count(.inputRequested) > 0 {
             return PetActivityPresentation(
@@ -646,13 +752,28 @@ public enum PetActivityResolver {
             let source = summary.provenance(.working)
             let pose = summary.leadingPose ?? .work
             let finished = reaction == nil ? "" : "A sub-agent reported completion just now; work continues. "
-            let basis = source == .nativeLive
-                ? "Source: native observer (live)."
-                : "Source: session logs; turn ends are not a verified log signal, so work counts until 10 minutes pass without a new turn or tool start."
+            let basis: String
+            if let window {
+                let span = PetEvidenceWindow.words(window)
+                basis = source == .nativeLive
+                    ? "Source: native observer (live). Shown while a new turn or tool start arrives within \(span); otherwise the pet rests as unconfirmed (not idle) until new activity."
+                    : "Source: session logs (turn ends are not a verified log signal). Shown while a new turn or tool start arrives within \(span); otherwise the pet rests as unconfirmed (not idle) until new activity."
+            } else {
+                basis = source == .nativeLive
+                    ? "Source: native observer (live)."
+                    : "Source: session logs; turn ends are not a verified log signal, so work counts until 10 minutes pass without a new turn or tool start."
+            }
             return PetActivityPresentation(
                 state: pose.row, headline: pose.headline,
                 detail: "\(finished)\(sessions(summary.count(.working))) working (\(poseList(summary))). \(basis)",
-                isActivity: true, source: source
+                isActivity: true, source: source,
+                // The shown (leading) pose's own limit: when its last fresh
+                // actor's evidence ages out (then another current pose shows,
+                // or the pet rests as unconfirmed), never a newer record of
+                // another pose.
+                confirmedUntil: window.flatMap { span in
+                    summary.latestWorkByPose[pose].map { $0.addingTimeInterval(span) }
+                }
             )
         }
         if reaction != nil {
@@ -660,6 +781,13 @@ public enum PetActivityResolver {
                 state: .jumping, headline: "Sub-agent finished",
                 detail: "A sub-agent reported completion just now. This does not mean its session or other work is done.",
                 source: .sessionLog
+            )
+        }
+        if let window, summary.count(.unconfirmed) > 0 {
+            return PetActivityPresentation(
+                state: .idle, headline: "Activity unconfirmed",
+                detail: "\(sessions(summary.count(.unconfirmed))) had Copilot work but no new turn or tool start in the last \(PetEvidenceWindow.words(window)). No idle was reported, so this is not idle or finished (a long silent task may still be running); the pet rests until new activity arrives.",
+                source: summary.provenance(.unconfirmed), restReason: .evidenceStale
             )
         }
         if summary.count(.opened) > 0 {
@@ -674,13 +802,15 @@ public enum PetActivityResolver {
             return PetActivityPresentation(
                 state: .idle, headline: "Idle",
                 detail: "\(sessions(summary.count(.idle))) open and idle, reported by the native observer (idle is not success).\(aborted)",
-                source: .nativeLive
+                source: .nativeLive, restReason: .copilotIdle
             )
         }
         if summary.count(.unknown) > 0 {
+            // Not a verified idle (only a native idle is): the pet rests,
+            // but the status never claims idle from unclassified records.
             return PetActivityPresentation(
-                state: .idle, headline: "Idle",
-                detail: "Recent records, but no session start, turn or tool start since the last shutdown or restart.",
+                state: .idle, headline: "Activity unknown",
+                detail: "Recent records, but no session start, turn or tool start since the last shutdown or restart. This is not a reported idle; the pet rests until activity is recognized.",
                 source: summary.provenance(.unknown)
             )
         }
@@ -719,10 +849,10 @@ public enum PetShownProvenance: Sendable, Equatable {
 
     public var label: String {
         switch self {
-        case .copilot(let source): return "Copilot · \(source.label)"
-        case .pet: return "Pet (spontaneous)"
-        case .mouse: return "Mouse"
-        case .actions: return "Your Action"
+        case .copilot(let source): return "Copilot sessions · \(source.label)"
+        case .pet: return "Free pet life (spontaneous)"
+        case .mouse: return "Mouse (your pointer)"
+        case .actions: return "Your Action (manual)"
         case .localModel: return "Local model"
         case .none: return "Resting"
         }
@@ -752,5 +882,23 @@ public enum PetShownProvenance: Sendable, Equatable {
         case .localModel: return "L"
         case .none: return ""
         }
+    }
+
+    /// A Copilot source (ongoing activity or a Copilot reaction).
+    public var isCopilot: Bool {
+        if case .copilot = self { return true }
+        return false
+    }
+
+    /// `badge`, except that a Copilot source shows nothing when the user
+    /// hid the Copilot label (other sources are unaffected; the full
+    /// `label` stays available elsewhere).
+    public func badge(showingCopilot: Bool) -> String {
+        isCopilot && !showingCopilot ? "" : badge
+    }
+
+    /// `compactBadge` under the same rule as `badge(showingCopilot:)`.
+    public func compactBadge(showingCopilot: Bool) -> String {
+        isCopilot && !showingCopilot ? "" : compactBadge
     }
 }

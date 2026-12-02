@@ -11,18 +11,25 @@ import SwiftUI
 // hidden).
 //
 // Visual priority (documented in the coordinator and README):
-// - An Actions preview never starts while a Copilot reaction, the Oops or a
-//   pointer cue is playing, while another preview plays (no overlap) or
-//   under startup/stale/paused health rows; a decorative cue (resting life,
-//   gesture, local-model pose) first finishes its current sprite cycle and
-//   the preview starts then. It plays at least 3 s, ending on a whole cycle.
+// - An Actions preview never cuts a Copilot reaction, the Oops, a pointer
+//   cue or another preview (no overlap) and never starts under
+//   startup/stale/paused health rows. Each press made while one of them
+//   plays or waits (or while earlier requests wait) is its own waiting
+//   entry (Copilot reactions go first; presses stay available while there
+//   is room among the 50 waiting places; each at most 60 s, then logged as
+//   expired) and they start in press order; a
+//   decorative cue (resting life, gesture, local-model pose) first
+//   finishes its current sprite cycle and the preview starts then. It plays
+//   at least 3 s, ending on a whole cycle.
 // - Once started it outranks automatic life: wandering pauses, ambient
 //   resting animation is cleared, and Copilot reactions arriving meanwhile
 //   wait in the reaction queue (within its 60 s limit; nothing is replayed
 //   from history). Factual status, completion text, the header pet and
 //   local-model requests are unaffected.
 // - It plays for its whole-cycle `playDuration` unless an immediate
-//   (safety) suppression ends it first (hidden, occluded, hovered or dragged, Reduce Motion, busy import,
+//   (safety) suppression ends it first (hidden, occluded, an actual drag
+//   — a click or a held press without moving never ends it; a Run pauses in
+//   place while the pointer is on the pet — Reduce Motion, busy import,
 //   new sheet, display/placement change, health row); an ended preview is
 //   never resumed.
 
@@ -388,7 +395,8 @@ struct PetActionsSection: View {
                     button(row, availability: availability)
                 }
             }
-            Text(verbatim: status(availability))
+            Text(verbatim: floatingPet.playingAction.map { "Playing \($0.actionTitle)… Further presses wait their turn." }
+                 ?? status(availability))
                 .font(.system(size: 10.5))
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -401,7 +409,9 @@ struct PetActionsSection: View {
 
     private func button(_ row: PetAnimationState, availability: FloatingPetActionAvailability) -> some View {
         let enabled = availability.isAvailable && floatingPet.supportsAction(row)
-        let playing = availability == .playing(row)
+        // The preview playing (or waiting for a cycle end) is shown on its
+        // button; other buttons stay usable to queue further presses.
+        let playing = floatingPet.playingAction == row
         return Button {
             floatingPet.playAction(row)
         } label: {

@@ -292,6 +292,29 @@ final class PetReactionCollectorC1Tests: XCTestCase {
         XCTAssertEqual(after.playing?.startedAt, atLimit.snapshot.generatedAt, "Pending expiry cannot cut the playing jump")
     }
 
+    func testCommittedSnapshotReservesSixtyFourCompletionsApartFromWork() throws {
+        let home = try SyntheticHome()
+        let urls = try (0..<32).map { try home.events("synthetic-reserve-\($0)", [record("session.start")]) }
+        let collector = home.collector(persistent: true)
+        XCTAssertTrue(collector.runPass(now: now).snapshot.petActivity.liveEvents.isEmpty)
+        for (index, url) in urls.enumerated() {
+            try home.append(url, jsonLines([
+                completion(agent: "reserve-\(index)-a", call: "reserve-call-\(index)-a", at: 1),
+                record("assistant.turn_start", at: 1),
+                completion(agent: "reserve-\(index)-b", call: "reserve-call-\(index)-b", at: 1)
+            ]))
+        }
+        let burst = collector.runPass(now: now.addingTimeInterval(1))
+        XCTAssertTrue(burst.committedNewData)
+        XCTAssertFalse(burst.snapshot.backfillInProgress)
+        let events = burst.snapshot.petActivity.liveEvents
+        let completions = events.filter { $0.kind == .subagentCompleted }
+        let work = events.filter { $0.kind == .workAdded || $0.kind == .workStarted }
+        XCTAssertEqual(completions.count, 64, "The collector reserve exceeds the 51 visible surface slots")
+        XCTAssertEqual(work.count, 16, "Interleaved work has a separate bound")
+        XCTAssertEqual(Set(events.map(\.token)).count, 80)
+    }
+
     func testFreshCompletionCanClaimCapacityFreedByPromotionOrExpiryInSameCheck() {
         for (nextCheck, expired) in [(6.041, false), (62.0, true)] {
             var rhythm = PetVisualRhythm(reportsTransitions: true)

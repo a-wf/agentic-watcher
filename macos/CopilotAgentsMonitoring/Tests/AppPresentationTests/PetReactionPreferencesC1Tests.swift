@@ -4,6 +4,41 @@ import XCTest
 
 // No AppModel, AppKit host, standard defaults, logs or rendered views.
 final class PetReactionPreferencesC1Tests: XCTestCase {
+    func testPetFeedbackPreferencesDefaultOnAndThreeMinutesWithoutWriting() {
+        let defaults = PetReactionC1Defaults()
+        let badge = PresentationPreferences.petShowsCopilotBadgeKey
+        let observer = PresentationPreferences.petUsesNativeObserverKey
+        let window = PresentationPreferences.petEvidenceWindowKey
+        XCTAssertTrue(PresentationPreferences.loadPetShowsCopilotBadge(defaults: defaults))
+        XCTAssertTrue(PresentationPreferences.loadPetUsesNativeObserver(defaults: defaults))
+        XCTAssertEqual(PresentationPreferences.loadPetEvidenceWindowSeconds(defaults: defaults), 180)
+        XCTAssertTrue(defaults.values.isEmpty)
+        for invalid in [0, "false", [false], NSNull()] as [Any] {
+            defaults.values[badge] = invalid
+            defaults.values[observer] = invalid
+            XCTAssertTrue(PresentationPreferences.loadPetShowsCopilotBadge(defaults: defaults))
+            XCTAssertTrue(PresentationPreferences.loadPetUsesNativeObserver(defaults: defaults))
+        }
+        for invalid in [true, "60", 60.5, 120, NSNull()] as [Any] {
+            defaults.values[window] = invalid
+            XCTAssertEqual(PresentationPreferences.loadPetEvidenceWindowSeconds(defaults: defaults), 180)
+        }
+        XCTAssertTrue(defaults.writes.isEmpty)
+
+        PresentationPreferences.savePetShowsCopilotBadge(false, defaults: defaults)
+        XCTAssertFalse(PresentationPreferences.loadPetShowsCopilotBadge(defaults: defaults))
+        XCTAssertTrue(PresentationPreferences.loadPetUsesNativeObserver(defaults: defaults), "Separate opt-outs")
+        PresentationPreferences.savePetUsesNativeObserver(false, defaults: defaults)
+        XCTAssertFalse(PresentationPreferences.loadPetUsesNativeObserver(defaults: defaults))
+        for valid in [60, 180, 300] {
+            PresentationPreferences.savePetEvidenceWindowSeconds(valid, defaults: defaults)
+            XCTAssertEqual(PresentationPreferences.loadPetEvidenceWindowSeconds(defaults: defaults), valid)
+        }
+        PresentationPreferences.savePetEvidenceWindowSeconds(120, defaults: defaults)
+        XCTAssertEqual(PresentationPreferences.loadPetEvidenceWindowSeconds(defaults: defaults), 300)
+        XCTAssertEqual(defaults.writes.map(\.key), [badge, observer, window, window, window])
+    }
+
     func testShortestReactionDefaultsToFiveWithoutWritingMissingOrInvalidValues() {
         let key = PetReactionPreference.minimumDurationKey
         let defaults = PetReactionC1Defaults()

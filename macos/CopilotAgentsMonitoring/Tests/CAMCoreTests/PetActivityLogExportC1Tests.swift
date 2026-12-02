@@ -49,8 +49,20 @@ final class PetActivityLogExportC1Tests: XCTestCase {
         log.record(.pointerCueStarted(.waving), surface: .desktop, at: base.addingTimeInterval(-1))
         XCTAssertEqual(decision.links, [observed.sequence])
         XCTAssertEqual(decision.unlinkedSources, 1)
+        let active = PetActivityResolver.resolve(
+            frame: pass.snapshot.petActivity, generatedAt: pass.snapshot.generatedAt,
+            pollIntervalSeconds: 5, now: pass.snapshot.generatedAt, evidenceWindow: 180
+        )
+        XCTAssertTrue(active.isActivity)
+        XCTAssertEqual(active.state, .running)
+        log.record(.poseShown(active.state, .sessionLog), surface: .desktop, at: base.addingTimeInterval(2))
+        log.record(.poseShown(active.state, .sessionLog), surface: .header, at: base.addingTimeInterval(2))
+        log.record(.poseInterrupted(active.state, by: .mouse), surface: .desktop, at: base.addingTimeInterval(3))
+        log.record(.poseResumed(active.state), surface: .desktop, at: base.addingTimeInterval(4))
+        log.record(.poseEnded(active.state, .hidden), surface: .header, at: base.addingTimeInterval(5))
+        log.record(.poseEnded(active.state, .evidenceStale), surface: .desktop, at: base.addingTimeInterval(181))
 
-        let exportDate = base.addingTimeInterval(23.125)
+        let exportDate = base.addingTimeInterval(183.125)
         let entries = log.entries
         let json = try PetActivityLogExport.json(entries, exportedAt: exportDate)
         let csv = PetActivityLogExport.csv(entries)
@@ -67,7 +79,7 @@ final class PetActivityLogExportC1Tests: XCTestCase {
         XCTAssertEqual(Set(jsonObject.keys), ["format", "version", "exported_at", "capacity", "entry_count", "entries"])
         XCTAssertEqual(jsonObject["format"] as? String, "agentic-watcher-pet-activity-history")
         XCTAssertEqual(jsonObject["version"] as? Int, 1)
-        XCTAssertEqual(jsonObject["exported_at"] as? String, "2026-11-10T12:00:23.125Z")
+        XCTAssertEqual(jsonObject["exported_at"] as? String, "2026-11-10T12:03:03.125Z")
         XCTAssertEqual(jsonObject["capacity"] as? Int, 500)
         XCTAssertEqual(jsonObject["entry_count"] as? Int, entries.count)
         let jsonRows = try XCTUnwrap(jsonObject["entries"] as? [[String: Any]])
@@ -96,6 +108,27 @@ final class PetActivityLogExportC1Tests: XCTestCase {
             ])
         }
         XCTAssertEqual(log.entries, entries, "Serializing does not clear or modify the memory-only history")
+    }
+
+    func testPoseTransitionsShareTheBoundedManualExportHistory() throws {
+        var log = PetActivityLog()
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        for index in 0..<510 {
+            log.record(index.isMultiple(of: 2) ? .poseShown(.review, .nativeLive) : .poseEnded(.review, .copilotIdle),
+                       surface: index < 255 ? .header : .desktop, at: base.addingTimeInterval(Double(index)))
+        }
+        let entries = log.entries
+        XCTAssertEqual(entries.count, 500)
+        XCTAssertEqual(entries.map(\.sequence), Array(UInt64(11)...510))
+        XCTAssertTrue(entries.allSatisfy { $0.links.isEmpty && $0.unlinkedSources == 0 })
+        let json = try PetActivityLogExport.json(entries, exportedAt: base.addingTimeInterval(511))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: json) as? [String: Any])
+        let rows = try XCTUnwrap(object["entries"] as? [[String: Any]])
+        XCTAssertEqual(rows.compactMap { $0["sequence"] as? UInt64 }, entries.map(\.sequence))
+        XCTAssertEqual(rows.filter { $0["surface"] as? String == "header" }.count, 245)
+        XCTAssertEqual(rows.filter { $0["surface"] as? String == "desktop" }.count, 255)
+        XCTAssertEqual(try parseCSV(PetActivityLogExport.csv(entries)).count, 501)
+        XCTAssertEqual(log.entries, entries, "Explicit export does not alter retention or consume history")
     }
 
     func testCSVDelimitersAndFormulaEscapingRoundTripAsText() throws {

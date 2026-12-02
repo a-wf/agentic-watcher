@@ -282,8 +282,9 @@ public struct PetVisualRhythm: Sendable {
     ///   - canAnimate: the surface may show a cue now. False without
     ///     `holdsReactions` is an immediate safety suppression.
     ///   - holdsReactions: `canAnimate` is false only because a user
-    ///     interaction on this surface plays or the pointer hovers the pet
-    ///     (`holdReason`; not a safety reason): a reaction playing finishes,
+    ///     interaction on this surface plays (`holdReason`; not a safety
+    ///     reason; the desktop pet no longer passes a plain hover, since
+    ///     Copilot reactions go first): a reaction playing finishes,
     ///     queued reactions keep waiting and new ones are queued; nothing
     ///     is cut.
     ///   - decorativeBoundary: a decorative cue the caller shows (a
@@ -713,6 +714,20 @@ public struct PetVisualRhythm: Sendable {
 }
 
 extension PetVisualRhythm {
+    /// When the ambient cue shown at `date` actually ends (read-only, for
+    /// the schedule view): its own planned end, or — when a queued reaction
+    /// waits for the end of the sprite cycle current at its arrival — that
+    /// cycle end, where the life yields (`promote`). Nil: none shown.
+    public func ambientEffectiveEnd(at date: Date) -> Date? {
+        guard let ambient, ambient.state(at: date) != nil else { return nil }
+        let end = ambient.startedAt.addingTimeInterval(ambient.duration)
+        if acknowledgment.map({ $0.state(at: date) == nil }) ?? true,
+           let head = queue.first, head.notBefore > date, head.notBefore < end {
+            return head.notBefore
+        }
+        return end
+    }
+
     /// The actual scheduler state at `now`, for read-only inspection (the
     /// Pets page): the finite reaction playing and the waiting ones in
     /// order. Never changes anything; ongoing activity is not a queue item.

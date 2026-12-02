@@ -46,6 +46,9 @@ public final class Collector {
     private var petNativeStatus = PetNativeFeedStatus.absent
     /// Highest (generation, seq) read per feed writer (memory only).
     private var petNativeProgress = PetNativeFeedProgress()
+    /// The user's app choice to use the native observer (on by default).
+    /// Off: the feed is not read at all and nothing native is used.
+    private var nativeFeedEnabled = true
     private var sessionTitles: [String: WorkspaceTitle] = [:]
     private var lastTitleKey: String?
     /// Saved names from `~/.copilot-sessions`, exact eligible session keys
@@ -132,6 +135,18 @@ public final class Collector {
 
     public func update(settings: MonitorSettings) {
         self.settings = settings
+    }
+
+    /// Turns reading of the optional native observer feed on or off (the
+    /// app's preference; never installs, starts or contacts anything). Off
+    /// drops the current native marks at once; the next pass reports
+    /// `.off`.
+    public func setNativeFeedEnabled(_ enabled: Bool) {
+        guard enabled != nativeFeedEnabled else { return }
+        nativeFeedEnabled = enabled
+        clearNativeFeed()
+        petNativeProgress.removeAll()
+        if !enabled { petNativeStatus.directory = .off }
     }
 
     /// Deletes stored aggregates and cursors plus all transient detail text.
@@ -1519,6 +1534,11 @@ public final class Collector {
     /// approved session root this pass nothing can be matched, so nothing
     /// native is used.
     private func refreshNativeFeed(rootIdentity: FileIdentity?, sessionKeys: Set<String>, now: Date) {
+        guard nativeFeedEnabled else {
+            clearNativeFeed()
+            petNativeStatus.directory = .off
+            return
+        }
         guard let directory = nativeFeedDirectory, let rootIdentity else {
             clearNativeFeed()
             return

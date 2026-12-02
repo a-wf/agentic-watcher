@@ -28,8 +28,16 @@ import Foundation
 // payloads (categories, agent-type categories, animation rows, expressions,
 // model animations, reasons, a rounded duration or a count): no prompt,
 // model text, session, agent, name, path, project, time of record or
-// identifier. Memory only: nothing is stored,
-// exported or sent, and it is gone when the app quits.
+// identifier. Memory only: nothing is stored or sent automatically (the
+// user may export it by hand, `PetActivityLogExport.swift`), and it is gone
+// when the app quits.
+//
+// Ongoing Copilot activity poses (Work, Review, Plan/Test, Input requested)
+// are logged per surface when they are actually set as the animation shown,
+// interrupted by another animation, shown again, replaced by another pose,
+// ended (with why: a native idle, unconfirmed evidence, nothing current, a
+// status row) or no longer shown because the pet was hidden
+// (`PetPresentationTracker`): transitions only, never per frame.
 //
 // Bounds: at most `capacity` entries, oldest dropped first (FIFO). Order is
 // the log's own sequence number (assigned on record, never reused, never
@@ -156,6 +164,24 @@ public enum PetActivityLogReason: String, Sendable, CaseIterable {
     /// Another finite animation was playing; ordinary arbitration never
     /// cuts one midway.
     case cyclePlaying
+    /// A native idle was reported for the sessions that were working.
+    case copilotIdle
+    /// No new work evidence within the evidence window (never idle).
+    case evidenceStale
+    /// The Copilot activity is no longer current (ended, closed, only
+    /// opened, or nothing recent).
+    case copilotEnded
+    /// A Copilot reaction was waiting: it goes before mouse and manual
+    /// animations (a mouse animation playing ends at its current cycle end;
+    /// waiting ones keep waiting behind it).
+    case copilotPriority
+    /// All 50 waiting places were taken and a newer Copilot reaction needed
+    /// one: the most recently requested waiting mouse or Actions animation
+    /// gave its place up.
+    case displacedByCopilot
+    /// The pointer genuinely left the pet (or pressed elsewhere) before a
+    /// waiting wave or jump for it could play.
+    case pointerLeft
     case unknown
 
     public var text: String {
@@ -192,8 +218,20 @@ public enum PetActivityLogReason: String, Sendable, CaseIterable {
         case .queueFull:
             return "50 reactions were already waiting; newer ones are not added. A full queue does not mean all 50 play within their 60 s limit."
         case .continuousActivity:
-            return "Ongoing activity is shown as its looping pose (Work, Review or Plan/Test) while it lasts, not as a short reaction."
+            return "Ongoing activity is shown as its looping pose (Work, Review or Plan/Test) while new activity keeps confirming it (within the evidence window), not as a queued reaction."
         case .cyclePlaying: return "Another animation was playing; it is never cut midway."
+        case .copilotIdle:
+            return "The native observer reported idle for the sessions that were working (idle is not success)."
+        case .evidenceStale:
+            return "No new Copilot turn or tool start within the evidence window. No idle was reported, so this is not idle or finished; the pet rests until new activity arrives."
+        case .copilotEnded:
+            return "The Copilot activity is no longer current (it ended, its session closed or only opened, or nothing is recent)."
+        case .copilotPriority:
+            return "A Copilot reaction was waiting. Copilot reactions go first: a mouse animation playing ends at the end of its current cycle; your waiting mouse and Actions animations keep waiting and play after the reactions (each at most 60 s)."
+        case .pointerLeft:
+            return "Your pointer left the pet (or pressed somewhere else) before this wave or jump could play, so it no longer applies."
+        case .displacedByCopilot:
+            return "All 50 waiting places were taken when a newer Copilot reaction arrived. Copilot reactions keep all 50 places, so this most recently requested waiting animation gave its place up."
         case .unknown: return "Reason not recorded."
         }
     }
@@ -262,6 +300,11 @@ public enum PetActivityLogEvent: Sendable, Equatable {
     // already reports refused rapid clicks).
     case pointerCueStarted(PetAnimationState)
     case pointerCueStopped(PetAnimationState, PetActivityLogReason)
+    /// A wave or jump that was waiting (behind Copilot reactions or a cycle
+    /// end) did not start: expired after 60 s, displaced, replaced or no
+    /// room among the 50 waiting places. Refusals at request time are
+    /// still not logged (one per pass of the pointer would flood the log).
+    case pointerCueNotStarted(PetAnimationState, PetActivityLogReason)
     // Local-model animation (desktop)
     case modelAnimationHeld(PetModelAnimation)
     case modelAnimationStarted(PetModelAnimation)
@@ -275,6 +318,19 @@ public enum PetActivityLogEvent: Sendable, Equatable {
     case accentSkipped(PetActivityLogReason)
     case accentCancelled(PetActivityLogReason)
     case accentRemoved(PetActivityLogReason)
+    // Ongoing Copilot activity pose actually set on a surface (header or
+    // desktop; `PetPresentationTracker`): transitions only, never per frame.
+    /// The looping pose became the animation shown (with its source).
+    case poseShown(PetAnimationState, PetActivityProvenance)
+    /// Another animation took its place while the activity stayed valid.
+    case poseInterrupted(PetAnimationState, by: PetShownProvenance)
+    /// Shown again after an interruption (the activity was still valid).
+    case poseResumed(PetAnimationState)
+    /// The leading ongoing activity changed its pose while shown.
+    case poseReplaced(PetAnimationState, by: PetAnimationState)
+    /// The pose is no longer shown: the activity ended, became
+    /// unconfirmed, a status row took over or the surface was hidden.
+    case poseEnded(PetAnimationState, PetActivityLogReason)
 
     public var origin: PetActivityLogOrigin {
         switch self {
@@ -283,7 +339,7 @@ public enum PetActivityLogEvent: Sendable, Equatable {
         case .manualStarted, .manualFinished, .manualStopped, .manualNotStarted: return .manual
         case .gestureStarted: return .gesture
         case .oopsStarted, .oopsNotStarted, .oopsStopped: return .interaction
-        case .pointerCueStarted, .pointerCueStopped: return .pointer
+        case .pointerCueStarted, .pointerCueStopped, .pointerCueNotStarted: return .pointer
         default: return .copilot
         }
     }
@@ -296,10 +352,17 @@ public enum PetActivityLogEvent: Sendable, Equatable {
              .walkPaused, .walkStopped, .manualStopped, .manualNotStarted,
              .accentSkipped, .accentCancelled, .accentRemoved,
              .oopsNotStarted, .oopsStopped, .modelAnimationSkipped, .modelAnimationEnded,
-             .pointerCueStopped:
+             .pointerCueStopped, .pointerCueNotStarted:
             return .suppressed
         case .reactionChosen, .accentRequested, .accentAnswered: return .interpreted
         case .reactionHeld, .reactionQueued, .modelAnimationHeld: return .deferred
+        case .poseInterrupted: return .suppressed
+        case .poseEnded(_, let reason):
+            switch reason {
+            case .hidden, .statusRow, .cannotAnimate, .notPresentable: return .suppressed
+            default: return .ended
+            }
+        case .poseShown, .poseResumed, .poseReplaced: return .applied
         case .reactionStarted, .restingStarted, .restingPaused, .walkStarted, .walkResumed,
              .manualStarted, .accentShown, .gestureStarted, .oopsStarted, .modelAnimationStarted,
              .pointerCueStarted:
@@ -349,6 +412,7 @@ public enum PetActivityLogEvent: Sendable, Equatable {
         case .pointerCueStarted(.waving): return "Wave set (your pointer on the pet)"
         case .pointerCueStarted(let row): return "\(Self.pointerCueName(row)) set (double-click on the pet)"
         case .pointerCueStopped(let row, _): return "\(Self.pointerCueName(row)) cut short"
+        case .pointerCueNotStarted(let row, _): return "Waiting \(Self.pointerCueName(row).lowercased()) not started"
         case .modelAnimationHeld(let animation): return "Local-model pose “\(animation.rawValue)” waiting"
         case .modelAnimationStarted(let animation): return "Local-model pose set: \(animation.rawValue)"
         case .modelAnimationSkipped(let animation, _): return "Local-model pose “\(animation.rawValue)” not shown"
@@ -366,6 +430,15 @@ public enum PetActivityLogEvent: Sendable, Equatable {
         case .accentSkipped: return "No accent"
         case .accentCancelled: return "Local-model request cancelled"
         case .accentRemoved: return "Accent cleared early"
+        case .poseShown(let row, let source):
+            return "Copilot pose shown: \(Self.poseName(row)) (\(source.label))"
+        case .poseInterrupted(let row, let by):
+            return "Copilot pose \(Self.poseName(row)) interrupted by \(by.label)"
+        case .poseResumed(let row): return "Copilot pose \(Self.poseName(row)) shown again"
+        case .poseReplaced(let row, let next):
+            return "Copilot pose changed: \(Self.poseName(row)) → \(Self.poseName(next))"
+        case .poseEnded(let row, .hidden): return "Copilot pose \(Self.poseName(row)) no longer shown (pet hidden)"
+        case .poseEnded(let row, _): return "Copilot pose \(Self.poseName(row)) ended"
         }
     }
 
@@ -391,7 +464,7 @@ public enum PetActivityLogEvent: Sendable, Equatable {
              .accentSkipped(let reason), .accentRemoved(let reason),
              .oopsNotStarted(let reason), .oopsStopped(let reason), .modelAnimationSkipped(_, let reason),
              .modelAnimationEnded(_, let reason),
-             .pointerCueStopped(_, let reason):
+             .pointerCueStopped(_, let reason), .pointerCueNotStarted(_, let reason):
             return reason.text
         case .accentCancelled(let reason): return reason.text + " Its answer is never shown."
         case .reactionChosen(_, let count):
@@ -427,6 +500,25 @@ public enum PetActivityLogEvent: Sendable, Equatable {
         case .accentShown(.focus):
             return "Applied to the shared accent state for 15–30 s; on the desktop pet it shows and ends with its paired pose. What was drawn is not recorded."
         case .accentShown: return "Applied to the shared accent state for 2.5 s; what was drawn is not recorded."
+        case .poseShown:
+            return "Ongoing Copilot activity: its looping pose was set on this pet's state and stays while the activity is valid (one entry per change, never per frame; what was drawn is not recorded)."
+        case .poseInterrupted:
+            return "Another animation took the pet's place; the Copilot activity continues and its pose comes back afterwards if it is still valid then."
+        case .poseResumed:
+            return "The Copilot activity was still valid after the other animation, so its pose came back."
+        case .poseReplaced:
+            return "The leading ongoing activity changed (Review first, then Plan/Test, then Work)."
+        case .poseEnded(_, let reason): return reason.text
+        }
+    }
+
+    /// Plain name of a continuous Copilot pose row.
+    static func poseName(_ row: PetAnimationState) -> String {
+        switch row {
+        case .running: return "Work"
+        case .review: return "Review"
+        case .waiting: return "Waiting posture"
+        default: return row.displayName
         }
     }
 

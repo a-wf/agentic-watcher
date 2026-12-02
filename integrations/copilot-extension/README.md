@@ -102,19 +102,36 @@ replacement.
 
 ## Optional activation (manual; the app never does this)
 
+In Agentic Watcher, **Pets → Use the Copilot CLI native observer when
+connected** is on by default. That only means the app reads the feed when an
+observer you set up writes it; it never copies these files, changes Copilot
+CLI settings, enables experimental mode or approves folder-trust or
+extension-launch prompts. The Pets page shows the effective status from the
+latest pass: *Setup needed* (no `NativeFeed` folder yet), *Waiting for a
+connection* (folder exists, no observer writing now), *Connected* (live feeds
+for N sessions; other recent sessions without one are counted as using
+session logs — sessions started before the observer loaded are never
+observed), *Disconnected* or *Connected elsewhere* (session logs), or a
+refused/unreadable folder. Turning the setting off makes the app ignore the
+feed entirely.
+
 Only if you want it, and at your own discretion (extensions run code inside
 your CLI sessions):
 
 1. Agentic Watcher must have run at least once (it creates
    `~/Library/Application Support/CopilotAgentsMonitoring/`).
-2. Copy the `agentic-watcher-observer/` folder (all three `.mjs` files) into
-   a Copilot CLI extension location, e.g. a project's
+2. Copy the `agentic-watcher-observer/` folder (the three non-test `.mjs`
+   files) into a Copilot CLI extension location, e.g. a project's
    `.github/extensions/agentic-watcher-observer/`, or your user extension
-   directory as described by the Copilot CLI's own extension documentation.
+   directory (`~/.copilot/extensions/agentic-watcher-observer/` per the
+   Copilot CLI's own extension documentation at the time of writing).
 3. Enable extensions as your Copilot CLI version requires (the probe used an
    isolated `settings.json` with `"extensions": { "enabled": true }` and the
-   `--experimental` flag with CLI 1.0.118) and accept the CLI's
-   folder-trust/extension-launch prompts.
+   `--experimental` flag with CLI 1.0.118; that flag may save the
+   experimental setting) and accept the CLI's folder-trust/extension-launch
+   prompts yourself. `/extensions` in the CLI lists and manages them.
+4. Start a new session (or `/clear`): the observer does not attach to
+   sessions that were already running.
 
 To stop: remove the copied folder (or disable extensions). Leftover feed
 files are ignored after 30 s and pruned by a later observer; you may also
@@ -130,5 +147,6 @@ session logs.
   `timers: false`).
 - The app side: `PetNativeFeed.parse(_:now:)` / `PetNativeFeed.read(...)`
   in CAMCore with a test store directory (`StoreLocation.directory`).
-- The Pets page shows "Native observer: …" and the status source
-  ("Live (native feed)" or "Session log").
+- The Pets page shows "Native observer: …", the observer's effective
+  status (Setup needed / Waiting / Connected / Disconnected) and the status
+  source ("Live (native feed)" or "Session log").

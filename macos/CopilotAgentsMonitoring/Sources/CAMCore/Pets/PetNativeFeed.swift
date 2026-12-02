@@ -63,6 +63,9 @@ public struct PetNativeFeedStatus: Sendable, Equatable {
         /// It could not be read.
         case unreadable
         case available
+        /// Not read: the user turned the native observer off in the app
+        /// (session logs only).
+        case off
     }
 
     public var directory: Directory
@@ -97,6 +100,8 @@ public struct PetNativeFeedStatus: Sendable, Equatable {
             return "Native observer: feed folder refused (not private to you); session logs only."
         case .unreadable:
             return "Native observer: feed folder unreadable; session logs only."
+        case .off:
+            return "Native observer: off in Agentic Watcher (session logs only)."
         case .available:
             var parts: [String] = []
             if liveSessions > 0 { parts.append(liveSessions == 1 ? "live for 1 session" : "live for \(liveSessions) sessions") }
@@ -105,6 +110,110 @@ public struct PetNativeFeedStatus: Sendable, Equatable {
             if rejectedFiles > 0 { parts.append("\(rejectedFiles) refused") }
             if parts.isEmpty { return "Native observer: no live feed (session logs only)." }
             return "Native observer: " + parts.joined(separator: ", ") + "."
+        }
+    }
+}
+
+/// The native observer's *effective* status for the Pets page, from the
+/// user's choice in the app and the evidence of the latest pass only. The
+/// app never installs, enables, approves or starts the observer, so "on" in
+/// the app means only "use it when it is connected". "Connected" needs a
+/// fresh, exactly matched feed this pass; other recent sessions without one
+/// are counted as using session logs (never assumed connected).
+public enum PetObserverStatus: Sendable, Equatable {
+    /// Turned off in the app: the feed is not read.
+    case off
+    /// No feed folder: no observer has run on this Mac (or it was removed).
+    case setupNeeded
+    /// The folder exists but no observer is writing now.
+    case waiting
+    /// Fresh feeds for `live` watched sessions; `logOnly` other recent open
+    /// sessions have none (they use session logs).
+    case connected(live: Int, logOnly: Int)
+    /// Only stale or disconnected feeds: session logs are used.
+    case disconnected(stale: Int)
+    /// Fresh feeds, but none for a session this app watches.
+    case unmatched(feeds: Int)
+    /// The folder was refused (not private to you) or could not be read.
+    case refused
+    case unreadable
+
+    /// - Parameters:
+    ///   - desired: the app's "use the native observer" choice (default on).
+    ///   - frame: the latest pass (nil: none yet).
+    public static func resolve(desired: Bool, frame: PetActivityFrame?, now: Date) -> PetObserverStatus {
+        guard desired else { return .off }
+        guard let frame else { return .waiting }
+        let status = frame.native
+        switch status.directory {
+        case .off: return .off
+        case .absent: return .setupNeeded
+        case .untrusted: return .refused
+        case .unreadable: return .unreadable
+        case .available: break
+        }
+        if status.liveSessions > 0 {
+            let logOnly = frame.sessions.filter { marks in
+                guard !marks.nativeLive else { return false }
+                let state = marks.activity(now: now).state
+                return state != .closed && state != .expired
+            }.count
+            return .connected(live: status.liveSessions, logOnly: logOnly)
+        }
+        if status.unmatchedFeeds > 0 { return .unmatched(feeds: status.unmatchedFeeds) }
+        if status.staleFeeds > 0 { return .disconnected(stale: status.staleFeeds) }
+        return .waiting
+    }
+
+    /// Short state name.
+    public var title: String {
+        switch self {
+        case .off: return "Off"
+        case .setupNeeded: return "Setup needed"
+        case .waiting: return "Waiting for a connection"
+        case .connected: return "Connected"
+        case .disconnected: return "Disconnected (session logs)"
+        case .unmatched: return "Connected elsewhere (session logs)"
+        case .refused: return "Feed folder refused (session logs)"
+        case .unreadable: return "Feed folder unreadable (session logs)"
+        }
+    }
+
+    /// One plain sentence (counts only, no identifiers).
+    public var detail: String {
+        switch self {
+        case .off:
+            return "Agentic Watcher does not read the observer feed; the pet uses session logs only."
+        case .setupNeeded:
+            return "No observer feed folder was found: the observer has not run on this Mac yet (or its folder was removed). The pet uses session logs until you set it up."
+        case .waiting:
+            return "The feed folder exists, but no observer is writing now (no Copilot CLI session with it loaded is running, or it has not been approved there). The pet uses session logs."
+        case .connected(let live, let logOnly):
+            let sessions = live == 1 ? "1 session" : "\(live) sessions"
+            let others = logOnly == 0 ? ""
+                : (logOnly == 1 ? " 1 other recent session has no live feed and uses session logs."
+                   : " \(logOnly) other recent sessions have no live feed and use session logs.")
+            return "Live feed for \(sessions) this pass.\(others) Sessions started before the observer loaded are not observed."
+        case .disconnected(let stale):
+            return stale == 1
+                ? "1 observer feed is stale or disconnected, so the pet uses session logs (never idle or finished because of it)."
+                : "\(stale) observer feeds are stale or disconnected, so the pet uses session logs (never idle or finished because of them)."
+        case .unmatched(let feeds):
+            return feeds == 1
+                ? "1 live feed belongs to a Copilot home or session this app does not watch; the pet uses session logs."
+                : "\(feeds) live feeds belong to a Copilot home or sessions this app does not watch; the pet uses session logs."
+        case .refused:
+            return "The NativeFeed folder is not private to you, so nothing in it is read; the pet uses session logs."
+        case .unreadable:
+            return "The NativeFeed folder could not be read; the pet uses session logs."
+        }
+    }
+
+    /// Setup steps help (not connected, not off).
+    public var needsSetupHelp: Bool {
+        switch self {
+        case .setupNeeded, .waiting, .disconnected, .unmatched: return true
+        default: return false
         }
     }
 }

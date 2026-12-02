@@ -204,7 +204,8 @@ struct FloatingPetView: View {
                         if showsCues {
                             FloatingPetGraffitiLayer(
                                 cue: content.acknowledgment, mark: content.cueMark,
-                                resuming: content.resumingCue, resumingMark: content.resumingMark
+                                resuming: content.resumingCue, resumingMark: content.resumingMark,
+                                base: content.stateMark
                             )
                             .frame(width: geometry.size.width, height: geometry.size.height)
                         }
@@ -218,9 +219,12 @@ struct FloatingPetView: View {
             }
             .accessibilityHidden(true)
             .overlay(alignment: .bottom) {
-                if content.sheet != nil, !content.isCarried, !content.provenance.badge.isEmpty {
+                // The "Copilot" label may be hidden by the user (the Pets
+                // page still names the source); other labels always show.
+                let badge = content.provenance.badge(showingCopilot: content.showsCopilotBadge)
+                if content.sheet != nil, !content.isCarried, !badge.isEmpty {
                     PetProvenanceBadge(
-                        text: content.provenance.badge,
+                        text: badge,
                         accessibilityText: "Desktop pet animation: \(content.provenance.label)",
                         fontSize: max(7, min(11, geometry.size.width * 0.085))
                     )

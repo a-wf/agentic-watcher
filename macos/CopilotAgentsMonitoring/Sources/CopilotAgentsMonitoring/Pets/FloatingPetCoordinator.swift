@@ -20,6 +20,8 @@ struct FloatingPetActivitySource {
     /// Selected minimum spacing between decorative starts (15/8/6 s; never
     /// applied to Copilot activity or reactions); 0 by default.
     var decorativeSpacing: @MainActor () -> TimeInterval = { 0 }
+    /// The user shows the "Copilot" source label on the pet (on by default).
+    var showsCopilotBadge: @MainActor () -> Bool = { true }
 
     @MainActor
     static func model(_ model: AppModel) -> FloatingPetActivitySource {
@@ -38,7 +40,8 @@ struct FloatingPetActivitySource {
             minimumReactionDuration: { [weak model] in model?.petMinimumReactionDuration ?? PetReactionDuration.standard },
             ambientInterval: { [weak model] in model?.petReactionFrequency.ambientInterval },
             wandersOften: { [weak model] in model?.petReactionFrequency.wandersOften ?? false },
-            decorativeSpacing: { [weak model] in model?.petReactionFrequency.decorativeSpacing ?? 15 }
+            decorativeSpacing: { [weak model] in model?.petReactionFrequency.decorativeSpacing ?? 15 },
+            showsCopilotBadge: { [weak model] in model?.petShowsCopilotBadge ?? true }
         )
     }
 }
@@ -223,6 +226,13 @@ final class FloatingPetContent: ObservableObject {
     /// What the pet animates now, for its small visible and accessible
     /// source badge (Copilot · Live/Log, Pet, Mouse, You, Model; none at rest).
     @Published fileprivate(set) var provenance: PetShownProvenance = .none
+    /// The user shows the "Copilot" label in that badge (other sources are
+    /// always labelled; the Pets page always lists the source).
+    @Published fileprivate(set) var showsCopilotBadge = true
+    /// Drawing for the looping row `state` itself (the ongoing Copilot
+    /// pose: Work laptop, Review magnifier, Wait bubble), shown only while
+    /// no cue covers it; nil for rest, walks, runs and health rows.
+    @Published fileprivate(set) var stateMark: PetCueMark?
     /// The cue shown first: a running Actions preview, else the Oops for
     /// rapid clicks, else the user's pointer cue (a double-click jump or a
     /// hover wave), else a live event cue (or a local-model pose when no
@@ -333,8 +343,9 @@ final class FloatingPetContent: ObservableObject {
 ///   deadline (a queued reaction's protection end or residence limit, the
 ///   reaction end or the ambient end), which exists only while a cue is
 ///   shown or queued. Hidden,
-///   occluded, pressed/dragged, busy, Reduce Motion or a new sheet clears
-///   them at once (no resume). Ordinary arbitration never truncates a
+///   occluded, actually dragged (past the threshold), busy, Reduce Motion
+///   or a new sheet clears them at once (no resume); a stationary press (a
+///   click in progress) only holds them on standby until the release. Ordinary arbitration never truncates a
 ///   sprite cycle (`naturalBoundary`): a new user cue (Actions, Oops,
 ///   pointer cue) waits for the end of a Copilot reaction or another user
 ///   cue playing, and for decoration (resting life, gesture, local-model
@@ -385,9 +396,11 @@ final class FloatingPetContent: ObservableObject {
 ///   cooldown during which clicks do not count. Drags, holds, hover, a
 ///   pointer leaving the sprite, a missed mouse-up or clicks elsewhere never
 ///   count and reset the sequence. It is the user's interaction, never an
-///   error (no verified error record exists), and is logged as such. It
-///   outranks Copilot reactions (one playing is cut; queued ones wait) and
-///   is cut by hiding, occlusion, Reduce Motion, a busy import, a drag, a
+///   error (no verified error record exists), and is logged as such. Copilot
+///   reactions go first: requested while one plays or waits, it waits
+///   behind them (at most 60 s, within the 50 shared waiting places), and
+///   while it plays a newly queued one makes it end at its current cycle
+///   end (`yieldUserCuesToCopilot`). It is cut by hiding, occlusion, Reduce Motion, a busy import, a drag, a
 ///   health row or a new sheet.
 /// - Pointer cues (`pointerCue`, purely visual, in place, never saved):
 ///   - Visible entries and exits (`probePointer`, independent of the
@@ -456,8 +469,12 @@ final class FloatingPetContent: ObservableObject {
 ///   never part of the mask. A jump waits for a wave or jump playing to end
 ///   (never cutting it); a wave is dropped while a reaction, the Oops or a
 ///   pointer cue plays, and waits only for decoration's cycle end.
-///   They rank below an Actions preview (which is refused while they play)
-///   and the Oops, above Copilot reactions (which they never cut; queued ones wait),
+///   They rank below an Actions preview (a press while they play waits for
+///   their cycle end) and the Oops, and below Copilot reactions: requested
+///   while a reaction plays or waits, or while an Actions preview or the
+///   Oops plays (never cut), it waits as its own entry behind them (at most 60 s; a genuine exit, a press,
+///   a drag or hiding still drop it), and one playing ends at its current
+///   cycle end when a reaction queues (`yieldUserCuesToCopilot`); above
 ///   model poses, ambient life, wandering and following; hover itself never
 ///   suppresses them. Hiding, occlusion, Reduce Motion, a busy import, a
 ///   health row, an actual pickup (at once; nothing resumes after the drop)
@@ -540,9 +557,14 @@ final class FloatingPetContent: ObservableObject {
 /// - Actions (`FloatingPetActions.swift`): a Pets-page press plays one of
 ///   the nine verified rows for at least 3 s, ending on a whole sprite cycle
 ///   (`playAction`), only while the pet is shown and could animate, its
-///   health is not startup/stale/paused, no reaction, Oops or pointer cue
-///   plays and no other preview runs (no queue); behind decoration it starts
-///   at that decoration's current cycle end. It then
+///   health is not startup/stale/paused and it is its turn: each press made
+///   while a Copilot reaction, another preview or the Oops plays or waits
+///   (or while earlier requests of yours wait) is its own waiting entry,
+///   in press order, within the 50 shared waiting places, at most 60 s
+///   (then logged as expired); nothing playing is cut. Waiting requests
+///   start only after the latest snapshot's Copilot events were queued, so
+///   an arrived reaction always goes first. Behind decoration it starts at
+///   that decoration's current cycle end. It then
 ///   outranks automatic life: roaming pauses, ambient is cleared and Copilot
 ///   reactions arriving meanwhile wait in the queue (within its 60 s limit).
 ///   Run left/right move the pet on the current display with a
@@ -629,7 +651,17 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     /// Ongoing Copilot activity (or an open question) loops: decoration waits.
     private var statusIsActivity = false
     private var statusSource: PetActivityProvenance?
+    /// The whole factual presentation of the latest status read (schedule
+    /// and presentation history only).
+    private var statusPresentation: PetActivityPresentation?
     private var rhythm = PetVisualRhythm()
+    /// Presentation history of the desktop pet's ongoing Copilot pose.
+    private var tracker = PetPresentationTracker()
+    /// When the current walk started (schedule view only; nil: none).
+    private var walkStartedAt: Date?
+    /// `hide()` is tearing the surface down: nothing republished meanwhile
+    /// (e.g. by stopping a walk) may count as shown again.
+    private var isHiding = false
     /// One-shot check at the rhythm's next deadline (only while a cue is
     /// shown or pending), on the activity `ticker`.
     private var cueCheck: AnyCancellable?
@@ -748,13 +780,43 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         /// Set when it was shortened to a cycle end to give way (logged
         /// when it ends there).
         var endReason: PetActivityLogReason?
+        /// The request's freshness limit (`detectedAt + freshness`): a held
+        /// pose never starts later than this (schedule view only).
+        let freshUntil: Date
     }
     private var modelCue: ModelCue?
     /// Clicks reached an Oops while another finite cue played: it starts at
     /// that cue's natural boundary (nil: none).
     private var pendingOopsAt: Date?
+    /// When the waiting Oops was first requested (60 s limit and schedule;
+    /// meaningful only while `pendingOopsAt` is set).
+    private var pendingOopsSince: Date?
     /// An Actions press waiting for a decorative cue to finish its cycle.
     private var pendingAction: (row: PetAnimationState, startsAt: Date)?
+    /// When the waiting Actions press was made (60 s limit and schedule;
+    /// meaningful only while `pendingAction` is set).
+    private var pendingActionSince: Date?
+    /// One request of yours kept behind Copilot reactions.
+    struct WaitingUserCue: Equatable {
+        enum Kind: Equatable {
+            case action(PetAnimationState)
+            case oops
+            case pointer(PetAnimationState)
+        }
+        let kind: Kind
+        /// When you made the request (order, 60 s limit, schedule).
+        let since: Date
+        /// An Actions press (it never starts under the pointer).
+        var isAction: Bool {
+            if case .action = kind { return true }
+            return false
+        }
+    }
+    /// Every accepted request of yours that arrived (or became due) while a
+    /// Copilot reaction played or waited, oldest first. Each is its own
+    /// entry (never merged); together with the Copilot reactions and the
+    /// deferred cues at most 50 wait (`enforcePendingCapacity`).
+    private var waitingUserCues: [WaitingUserCue] = []
     /// Earliest next spontaneous hop / wave (nil: not sampled yet; both
     /// reset on hide).
     private var gestureNotBefore: Date?
@@ -968,9 +1030,11 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         let displays = screens.displays()
         let current = displays.first { $0.id == retainedDisplayID && FloatingPetPlacement.fits(frame.size, in: $0.visibleFrame) }
             ?? FloatingPetDisplay(id: retainedDisplayID, frame: visible, visibleFrame: visible)
-        // A drag ends any Actions preview at once (never resumed), and any
-        // landing still playing (the new pickup starts from rest).
-        endManualAction(reason: .pointer)
+        // A landing still playing stops (the new pickup starts from rest). A
+        // press is not yet a drag: an Actions preview playing continues (a
+        // Run pauses in place while the pointer is on the pet) and ends only
+        // if the press becomes an actual drag (`floatingPetDragMoved`); a
+        // plain click never cuts it.
         cancelDragMotion()
         drag = DragSession(
             pressedAt: now(), startPointer: pointer, startFrame: frame, displays: displays,
@@ -988,19 +1052,21 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         guard !isShutDown, surface != nil, var session = drag else { return }
         if pointer.x.isFinite, pointer.y.isFinite { lastKnownPointer = pointer }
         let date = now()
+        let pickedUp = !session.moved
         if !session.moved {
             let dx = pointer.x - session.startPointer.x, dy = pointer.y - session.startPointer.y
             guard dx.isFinite, dy.isFinite, (dx * dx + dy * dy).squareRoot() >= Self.dragThreshold else { return }
             session.moved = true
             // A drag is never a click: the click sequences (and a jump held
-            // back for them) start over.
+            // back for them) start over; waiting waves and jumps no longer
+            // apply (logged).
+            cancelWaitingPointerCues(reason: .pointer)
             endClickSequences()
-            // An actual pickup ends the user's wave or jump for good: nothing
-            // resumes after the drop.
-            if pointerCue != nil {
-                stopPointerCue(reason: .pointer)
-                publishCue()
-            }
+            // An actual pickup ends an Actions preview at once (never
+            // resumed) and the user's wave or jump for good: nothing resumes
+            // after the drop.
+            endManualAction(reason: .pointer)
+            if pointerCue != nil { stopPointerCue(reason: .pointer) }
             // An actual pickup (past the threshold): purely visual squash.
             startDragMotion(session, at: date)
         }
@@ -1017,6 +1083,14 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         } else {
             drag = session
         }
+        // The actual pickup is the safety cut, applied at once (not at the
+        // next activity refresh, which may come only after the drop): the
+        // Copilot reaction playing and every queued one are cut and dropped
+        // (logged "cannot animate", linked to their observations), any
+        // event already in the snapshot is consumed the same way, and what
+        // ended is no longer published (no stale cue). The row shown now
+        // (the factual pose, carried) is what the history records.
+        if pickedUp, drag?.moved == true { refreshActivity() }
     }
 
     func floatingPetDragEnded(at pointer: CGPoint) {
@@ -1185,9 +1259,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     private func refreshActivity(allowAcknowledgment: Bool = true) {
         guard !isShutDown else { return }
         let date = now()
-        // A deferred user cue whose natural boundary has come starts first
-        // (it refreshes everything itself).
-        if allowAcknowledgment, surface != nil, startDueUserCue(at: date) { return }
+        // Your waiting cues older than 60 s are dropped (logged).
+        expireUserPending(at: date)
         pruneDragMotion(at: date)
         refreshStatus(at: date)
         checkManualAction(now: date, allowed: allowAcknowledgment)
@@ -1195,16 +1268,26 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         checkPointerCue(now: date, allowed: allowAcknowledgment)
         checkModelCue(now: date, allowed: allowAcknowledgment)
         // Safety (hidden, occluded, a press/drag, busy, Reduce Motion, a new
-        // sheet) suppresses automatic cues at once. A plain hover is not a
-        // safety reason: like a running Actions preview, Oops or pointer cue
-        // (the user's own interaction) it holds new automatic cues — a cue
-        // playing finishes its cycles, queued Copilot reactions wait — and
-        // decoration ends at its current cycle end.
+        // sheet) suppresses automatic cues at once. A running Actions
+        // preview, Oops or pointer cue (the user's own interaction) holds
+        // Copilot reactions — the cue playing finishes, queued reactions
+        // wait — except that a mouse cue gives way at the end of its current
+        // cycle while a reaction waits (`yieldUserCuesToCopilot`). A plain
+        // hover does not hold Copilot reactions (they go first; the capture
+        // follows the new row's pixels), but decoration still ends at its
+        // current cycle end for it.
+        // A press held on the pet without moving (an ordinary click in
+        // progress) is not a safety reason: Copilot reactions are put on
+        // standby — the one playing continues on its own timeline, queued
+        // ones keep their place, arrival time and 60 s limit, new ones are
+        // queued — and resume after the release. Only an actual drag past
+        // the threshold is the safety cut (logged), as before.
+        let pressHeld = drag != nil && drag?.moved != true
         let safe = allowAcknowledgment && surface != nil && !content.isOccluded
-            && drag == nil && !pets.isBusy && !motion.reduceMotion()
+            && drag?.moved != true && !pets.isBusy && !motion.reduceMotion()
         let hovered = pointerOnPet && drag == nil
         let interacting = manualAction != nil || interactionCue != nil || pointerCue != nil
-        let canAnimate = safe && !interacting && !hovered
+        let canAnimate = safe && !interacting && !pressHeld
         // A local-model pose shown now is decoration: a queued reaction waits
         // for the end of its current sprite cycle, where it then ends.
         let modelPlaying = modelCue.map { $0.cue.state(at: date) != nil } ?? false
@@ -1212,11 +1295,29 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         rhythm.observe(
             activity.rhythmSnapshot(), factualState: statusState, statusIsHealth: statusIsHealth,
             completionReactions: activity.completionReactions(),
-            canAnimate: canAnimate, holdsReactions: safe && (interacting || hovered),
+            canAnimate: canAnimate, holdsReactions: safe && (interacting || pressHeld),
             holdReason: manualAction != nil ? .actionPlaying : (interacting ? .interactionPlaying : .pointer),
             now: date, minimumReactionDuration: activity.minimumReactionDuration(),
-            decorativeBoundary: modelBoundary
+            decorativeBoundary: [modelBoundary, walkCycleBoundary(at: date)].compactMap { $0 }.max()
         )
+        // Copilot reactions go first: a mouse animation playing ends at its
+        // current cycle end; waiting mouse and Actions cues keep waiting
+        // behind the reactions, within the 50 shared waiting places.
+        if rhythm.pending != nil { yieldUserCuesToCopilot(at: date) }
+        absorbDeferredUserCues(at: date)
+        enforcePendingCapacity()
+        // Only now, with this snapshot's Copilot events already queued (an
+        // Action or Oops playing let them wait, never cut), may a cue of
+        // yours start: a deferred one whose cycle end has come, then your
+        // oldest waiting request — never ahead of an arrived Copilot
+        // reaction. Each start refreshes everything itself.
+        // A press held on the pet pauses them (they wait, still bounded by
+        // their 60 s limit; the release refreshes and starts them if still
+        // valid, an actual drag cancels waves and jumps).
+        if allowAcknowledgment, surface != nil, drag == nil, !copilotGoesFirst(at: date) {
+            if startDueUserCue(at: date) { return }
+            if startNextWaitingUserCue(at: date) { return }
+        }
         if rhythm.pending != nil, modelCue != nil {
             // Factual reactions are never delayed by decoration beyond a cycle.
             if modelPlaying {
@@ -1245,7 +1346,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             : (follow.locomotion != nil ? .following : .reactionPlaying)
         let gestured = rhythm.observeAmbient(
             interval: activity.ambientInterval(), factualState: statusState,
-            canAnimate: safe && !interacting, now: date,
+            canAnimate: safe && !interacting && !pressHeld, now: date,
             startsOnInterval: !companionLife && modelCue == nil && !hasDeferredUserCue,
             gesture: gesture, idleAllowed: idleAllowed(at: date),
             yieldsAtCycleBoundary: hovered || roam.locomotion != nil || follow.locomotion != nil || posing,
@@ -1257,6 +1358,267 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         publishCue()
         applyDisplayedState()
         scheduleCueCheck(now: date)
+    }
+
+    /// A queued Copilot reaction waits for an autonomous walk only until the
+    /// end of the walk's sprite cycle current when the reaction arrived
+    /// (fixed, so later checks never push it further), like any decoration;
+    /// the walk then pauses for the reaction. Nil: no walk moving now.
+    private func walkCycleBoundary(at date: Date) -> Date? {
+        guard let locomotion = roam.locomotion else { return nil }
+        return Self.wallClockCycleEnd(of: locomotion.animationState, after: rhythm.pending?.observedAt ?? date)
+    }
+
+    /// A Copilot reaction waits: the Oops or a pointer cue playing ends at
+    /// its current cycle end (never midway; logged once with
+    /// `copilotPriority`). Waiting mouse and Actions cues are kept: they
+    /// start after the Copilot reactions (`copilotGoesFirst`).
+    private func yieldUserCuesToCopilot(at date: Date) {
+        if let oops = interactionCue, oops.state(at: date) != nil {
+            let boundary = oops.nextCycleBoundary(after: date)
+            if boundary < oops.startedAt.addingTimeInterval(oops.duration) {
+                interactionCue = oops.ending(at: boundary)
+                audit(.oopsStopped(.copilotPriority))
+            }
+        }
+        if let pointer = pointerCue, Self.pointerCueIsPlaying(pointer, at: date) {
+            let boundary = pointer.nextCycleBoundary(after: date)
+            if boundary < pointer.startedAt.addingTimeInterval(pointer.duration) {
+                pointerCue = pointer.ending(at: boundary)
+                audit(.pointerCueStopped(pointer.row, .copilotPriority))
+            }
+        }
+    }
+
+    // MARK: Unified waiting animations (Copilot reactions + your cues)
+
+    /// Copilot reactions go first: one plays or waits now, so waiting mouse
+    /// and Actions cues keep waiting (their order changes, nothing is
+    /// dropped for it).
+    private func copilotGoesFirst(at date: Date) -> Bool {
+        (rhythm.acknowledgment.map { $0.state(at: date) != nil } ?? false) || rhythm.pending != nil
+    }
+
+    /// A waiting request of yours whose turn has come stays waiting (it is
+    /// not started, so not refused and lost) while a transient condition
+    /// holds: the pet covered or its display asleep, a pet loading, a
+    /// starting/stale/paused status row, or — for an Actions press, which
+    /// never starts under the pointer — the pointer on the pet. Each of
+    /// these ends with a change that refreshes the pet (occlusion, the pet
+    /// controller, the pointer probe, the activity tick), and the 60 s limit
+    /// still applies. Permanent refusals are not listed here.
+    private func userStartWaits(action: Bool) -> Bool {
+        content.isOccluded || pets.isBusy || statusIsHealth || (action && pointerOnPet)
+    }
+
+    /// An Actions preview or the Oops plays now: neither is ever cut, so a
+    /// new mouse request waits for its turn.
+    private func userCueOwnsPet(at date: Date) -> Bool {
+        manualAction != nil || (interactionCue.map { $0.state(at: date) != nil } ?? false)
+    }
+
+    /// Your waiting cues: the cues deferred to a cycle end (at most one
+    /// Actions press, one Oops, one pointer cue) plus every request kept
+    /// behind Copilot reactions (`waitingUserCues`).
+    /// It also counts a local-model pose held for a later start: every
+    /// finite animation waiting on this pet shares the 50 places.
+    private var userPendingCount: Int {
+        (pendingAction != nil ? 1 : 0) + (pendingOopsAt != nil ? 1 : 0) + (pendingPointerCue != nil ? 1 : 0)
+            + waitingUserCues.count + (hasHeldModelCue ? 1 : 0)
+    }
+
+    /// A local-model pose waits for a later start (listed as waiting).
+    private var hasHeldModelCue: Bool {
+        modelCue.map { $0.cue.startedAt > now() } ?? false
+    }
+
+    /// One more waiting cue fits within the 50 shared waiting places
+    /// (`replacing`: it takes the place of a waiting cue of its own kind).
+    private func hasPendingRoom(replacing: Bool) -> Bool {
+        rhythm.queue.count + userPendingCount - (replacing ? 1 : 0) < PetAnimationSchedule.pendingCapacity
+    }
+
+    /// Keeps one accepted request of yours behind Copilot reactions, in
+    /// request order (each distinct request is its own entry; nothing is
+    /// merged). Returns false (logged "queue full") without room.
+    @discardableResult
+    private func enqueueWaitingUserCue(_ kind: WaitingUserCue.Kind, since: Date) -> Bool {
+        guard hasPendingRoom(replacing: false) else {
+            auditNotStarted(kind, .queueFull)
+            return false
+        }
+        let index = waitingUserCues.firstIndex { $0.since > since } ?? waitingUserCues.endIndex
+        waitingUserCues.insert(WaitingUserCue(kind: kind, since: since), at: index)
+        return true
+    }
+
+    /// The not-started entry of one waiting request of yours.
+    private func auditNotStarted(_ kind: WaitingUserCue.Kind, _ reason: PetActivityLogReason) {
+        switch kind {
+        case .action(let row): audit(.manualNotStarted(row, reason))
+        case .oops: audit(.oopsNotStarted(reason))
+        case .pointer(let row): audit(.pointerCueNotStarted(row, reason))
+        }
+    }
+
+    /// While a Copilot reaction plays or waits, cues deferred to a cycle end
+    /// (and a held-back jump whose time has come) join the waiting list
+    /// with their original request time: they start after the reactions.
+    private func absorbDeferredUserCues(at date: Date) {
+        guard copilotGoesFirst(at: date) else { return }
+        if let waiting = pendingAction {
+            pendingAction = nil
+            if playingAction == waiting.row { playingAction = nil }
+            waitingUserCues.insert(
+                WaitingUserCue(kind: .action(waiting.row), since: pendingActionSince ?? date),
+                at: waitingUserCues.firstIndex { $0.since > (pendingActionSince ?? date) } ?? waitingUserCues.endIndex
+            )
+        }
+        if pendingOopsAt != nil {
+            pendingOopsAt = nil
+            let since = pendingOopsSince ?? date
+            waitingUserCues.insert(
+                WaitingUserCue(kind: .oops, since: since),
+                at: waitingUserCues.firstIndex { $0.since > since } ?? waitingUserCues.endIndex
+            )
+        }
+        if let held = pendingPointerCue, held.startsAt <= date {
+            pendingPointerCue = nil
+            waitingUserCues.insert(
+                WaitingUserCue(kind: .pointer(held.row), since: held.since),
+                at: waitingUserCues.firstIndex { $0.since > held.since } ?? waitingUserCues.endIndex
+            )
+        }
+    }
+
+    /// Starts your oldest waiting request once no Copilot reaction plays or
+    /// waits and none of your own cues plays or waits for a cycle end. Each
+    /// start goes through its usual rules (a refusal is logged by them, or
+    /// here for a pointer cue) and the next one is tried; a cue deferred to
+    /// a cycle end keeps its request time. Returns whether one started or
+    /// was deferred (it refreshes everything itself).
+    private func startNextWaitingUserCue(at date: Date) -> Bool {
+        guard !waitingUserCues.isEmpty, drag == nil, !copilotGoesFirst(at: date), manualAction == nil,
+              interactionCue?.state(at: date) == nil, !pointerCuePlaying(at: date),
+              pendingAction == nil, pendingOopsAt == nil, pendingPointerCue == nil else { return false }
+        while let head = waitingUserCues.first {
+            // A transient condition keeps the head (and so the order) waiting
+            // with its original time and 60 s limit, instead of a refusal
+            // that would lose it; real refusals (unsupported move, Reduce
+            // Motion, an actual drag…) are taken and logged by its start.
+            if userStartWaits(action: head.isAction) {
+                return false
+            }
+            waitingUserCues.removeFirst()
+            switch head.kind {
+            case .action(let row):
+                if playAction(row, queued: true) {
+                    if pendingAction != nil { pendingActionSince = head.since }
+                    return true
+                }
+            case .oops:
+                if startOops(at: date, queued: true) { return true }
+                if pendingOopsAt != nil {
+                    pendingOopsSince = head.since
+                    return true
+                }
+            case .pointer(let row):
+                if startPointerCue(row, at: date, queued: true) { return true }
+                if let deferred = pendingPointerCue {
+                    pendingPointerCue = PendingPointerCue(row: deferred.row, since: head.since, startsAt: deferred.startsAt)
+                    return true
+                }
+                audit(.pointerCueNotStarted(row, pointerCueBlocker(row: row, at: date, starting: true) ?? .unknown))
+            }
+        }
+        return false
+    }
+
+    /// Your cues that waited longer than `PetVisualRhythm.maxQueueResidence`
+    /// (60 s from the request, like Copilot reactions) are dropped, logged
+    /// as expired.
+    private func expireUserPending(at date: Date) {
+        let limit = PetVisualRhythm.maxQueueResidence
+        func expired(_ since: Date?) -> Bool {
+            guard let since else { return false }
+            let age = date.timeIntervalSince(since)
+            return !(age >= 0 && age <= limit)
+        }
+        if let waiting = pendingAction, expired(pendingActionSince) {
+            pendingAction = nil
+            if playingAction == waiting.row { playingAction = nil }
+            audit(.manualNotStarted(waiting.row, .expired))
+        }
+        if pendingOopsAt != nil, expired(pendingOopsSince) {
+            pendingOopsAt = nil
+            audit(.oopsNotStarted(.expired))
+        }
+        if let held = pendingPointerCue, expired(held.since) {
+            pendingPointerCue = nil
+            audit(.pointerCueNotStarted(held.row, .expired))
+        }
+        let gone = waitingUserCues.filter { expired($0.since) }
+        guard !gone.isEmpty else { return }
+        waitingUserCues.removeAll { expired($0.since) }
+        for cue in gone { auditNotStarted(cue.kind, .expired) }
+    }
+
+    /// A wave or jump that waits for the pointer (held back or behind
+    /// Copilot reactions) no longer applies once the pointer genuinely
+    /// left the pet, pressed elsewhere or dragged it: dropped, logged with
+    /// `reason`. A waiting Oops (a completed click burst) is kept.
+    private func cancelWaitingPointerCues(reason: PetActivityLogReason) {
+        if let held = pendingPointerCue {
+            pendingPointerCue = nil
+            audit(.pointerCueNotStarted(held.row, reason))
+        }
+        let gone = waitingUserCues.filter { if case .pointer = $0.kind { return true } else { return false } }
+        guard !gone.isEmpty else { return }
+        waitingUserCues.removeAll { if case .pointer = $0.kind { return true } else { return false } }
+        for cue in gone { auditNotStarted(cue.kind, reason) }
+    }
+
+    /// Drops every waiting request of yours for `reason` (hiding), logged.
+    private func dropWaitingUserCues(reason: PetActivityLogReason) {
+        let gone = waitingUserCues
+        waitingUserCues.removeAll()
+        for cue in gone { auditNotStarted(cue.kind, reason) }
+    }
+
+    /// At most 50 finite animations wait in total. Copilot reactions keep
+    /// all 50 places: when a newly queued reaction makes the total exceed
+    /// 50, your most recently requested waiting cue gives its place up
+    /// (logged `displacedByCopilot`); with only Copilot reactions waiting,
+    /// the rhythm itself skips a 51st as "queue full".
+    private func enforcePendingCapacity() {
+        while rhythm.queue.count + userPendingCount > PetAnimationSchedule.pendingCapacity, userPendingCount > 0 {
+            // Decoration gives its place up first.
+            if hasHeldModelCue {
+                dropModelCue(reason: .displacedByCopilot)
+                continue
+            }
+            let action = pendingAction.map { _ in pendingActionSince ?? .distantPast }
+            let oops = pendingOopsAt.map { _ in pendingOopsSince ?? .distantPast }
+            let pointer = pendingPointerCue?.since
+            let listed = waitingUserCues.last?.since
+            let newest = [action, oops, pointer, listed].compactMap { $0 }.max() ?? .distantPast
+            if let last = waitingUserCues.last, listed == newest {
+                waitingUserCues.removeLast()
+                auditNotStarted(last.kind, .displacedByCopilot)
+            } else if let held = pendingPointerCue, pointer == newest {
+                pendingPointerCue = nil
+                audit(.pointerCueNotStarted(held.row, .displacedByCopilot))
+            } else if oops == newest, pendingOopsAt != nil {
+                pendingOopsAt = nil
+                audit(.oopsNotStarted(.displacedByCopilot))
+            } else if let waiting = pendingAction {
+                pendingAction = nil
+                if playingAction == waiting.row { playingAction = nil }
+                audit(.manualNotStarted(waiting.row, .displacedByCopilot))
+            } else {
+                break
+            }
+        }
     }
 
     /// Keeps at most one one-shot check at the rhythm's next deadline, so a
@@ -1303,34 +1665,35 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         var resumingMark: PetCueMark?
         var pairedTarget: PetExpressionOverlay?
         var pairedCue: PetVisualAcknowledgment?
+        // One drawing per row actually shown, whatever its origin (Actions,
+        // mouse, Copilot, local model, free pet life; `PetCueMark.forRow`).
         if let manual = manualAction {
             cue = manual.cue
-            mark = PetCueMark.forPreview(manual.row)
+            mark = PetCueMark.forRow(manual.row)
         } else if let oops = interactionCue {
             cue = oops
-            mark = .oops
+            mark = PetCueMark.forRow(oops.row)
         } else if let pointer = pointerCue {
             // Greeting strokes for a wave, stars for a jump (never attention).
             cue = pointer
-            mark = PetCueMark.forGesture(pointer.row)
+            mark = PetCueMark.forRow(pointer.row)
         } else if let model = modelCue {
             if model.cue.startedAt > date, let before = rhythm.activeCue(at: date) {
                 // Held behind a reaction or a resting life finishing its
                 // cycle: switches exactly at its end, without a check.
                 cue = before
-                mark = before == rhythm.acknowledgment
-                    ? PetCueMark.forReaction(before.row) : PetCueMark.forGesture(before.row)
+                mark = PetCueMark.forRow(before.row)
                 resuming = model.cue
-                resumingMark = PetCueMark.forReaction(model.cue.row)
+                resumingMark = PetCueMark.forRow(model.cue.row)
             } else if let event = rhythm.acknowledgment, event.state(at: date) != nil {
                 // Held: switches exactly at the event end, without a check.
                 cue = event
-                mark = PetCueMark.forReaction(event.row)
+                mark = PetCueMark.forRow(event.row)
                 resuming = model.cue
-                resumingMark = PetCueMark.forReaction(model.cue.row)
+                resumingMark = PetCueMark.forRow(model.cue.row)
             } else {
                 cue = model.cue
-                mark = PetCueMark.forReaction(model.cue.row)
+                mark = PetCueMark.forRow(model.cue.row)
             }
             // Its paired target switches on the very same timeline.
             if let pairing = model.pairing {
@@ -1342,15 +1705,11 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             }
         } else {
             cue = rhythm.displayedCue
-            // An event cue has its reaction drawing; an ambient gesture its
-            // gesture drawing (stars, greeting); an Idle life none.
-            if let event = rhythm.acknowledgment {
-                mark = PetCueMark.forReaction(event.row)
-            } else {
-                mark = rhythm.ambient.flatMap { PetCueMark.forGesture($0.row) }
-            }
+            // An event cue has its row's drawing; an ambient gesture its
+            // drawing (stars, greeting); an Idle life none.
+            mark = cue.flatMap { PetCueMark.forRow($0.row) }
             resuming = rhythm.resumingCue
-            resumingMark = rhythm.resumingCue.flatMap { PetCueMark.forGesture($0.row) }
+            resumingMark = rhythm.resumingCue.flatMap { PetCueMark.forRow($0.row) }
         }
         var rowChanged = false
         if content.acknowledgment != cue {
@@ -1375,10 +1734,28 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         if rowChanged { releaseCaptureOffShownRow() }
     }
 
-    /// Publishes the source badge of what is animating now.
+    /// Publishes the source badge of what is animating now, and records the
+    /// ongoing Copilot pose's presentation transitions.
     private func updateProvenance(at date: Date) {
         let shown = shownProvenance(at: date)
         if content.provenance != shown { content.provenance = shown }
+        let badge = activity.showsCopilotBadge()
+        if content.showsCopilotBadge != badge { content.showsCopilotBadge = badge }
+        trackPresentation(at: date, visible: surface != nil && !content.isOccluded && !isHiding)
+    }
+
+    /// Presentation history of the ongoing Copilot pose on this surface
+    /// (shown, interrupted by another animation, shown again, replaced,
+    /// ended with why, hidden): transitions only, from the publications
+    /// that already happen (no timer, tick or check of its own).
+    private func trackPresentation(at date: Date, visible: Bool) {
+        let active = statusIsActivity && !statusIsHealth ? statusState : nil
+        let events = tracker.observe(
+            activeRow: active, source: statusSource,
+            coveredBy: active == nil ? nil : overlayProvenance(at: date),
+            visible: visible, endReason: statusPresentation?.restReason, now: date
+        )
+        for event in events { audit(event) }
     }
 
     // MARK: Arbitration at natural boundaries
@@ -1446,21 +1823,31 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
 
     /// A user cue (Actions, Oops, pointer cue) waits for a natural boundary.
     private var hasDeferredUserCue: Bool {
-        pendingAction != nil || pendingOopsAt != nil || pendingPointerCue != nil
+        pendingAction != nil || pendingOopsAt != nil || pendingPointerCue != nil || !waitingUserCues.isEmpty
     }
 
     /// Starts a deferred user cue whose boundary has come (Actions first,
     /// then the Oops, then a pointer cue). Each start re-checks every rule
     /// and refreshes; returns whether one started.
     private func startDueUserCue(at date: Date) -> Bool {
-        if let pending = pendingAction, date >= pending.startsAt {
+        // A transient condition (pointer on the pet for an Action, covered,
+        // a loading pet, a status row) keeps a due cue waiting with its
+        // original request time and 60 s limit; the change that clears it
+        // refreshes, so no check is scheduled meanwhile (`nextCueDeadline`).
+        if let pending = pendingAction, date >= pending.startsAt, !userStartWaits(action: true) {
+            let since = pendingActionSince
             pendingAction = nil
             playingAction = nil
-            if playAction(pending.row) { return true }
+            let started = playAction(pending.row, queued: true)
+            // Waiting again (a cycle end): it keeps its original 60 s limit.
+            if pendingAction != nil, let since { pendingActionSince = since }
+            if started { return true }
         }
-        if let at = pendingOopsAt, date >= at {
+        if let at = pendingOopsAt, date >= at, !userStartWaits(action: false) {
+            let since = pendingOopsSince
             pendingOopsAt = nil
-            if startOops(at: date) { return true }
+            if startOops(at: date, queued: true) { return true }
+            if pendingOopsAt != nil, let since { pendingOopsSince = since }
         }
         if let pending = pendingPointerCue, drag == nil, date >= pending.startsAt {
             checkPendingPointerCue(at: date)
@@ -1486,6 +1873,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         statusIsHealth = presentation.isHealth
         statusIsActivity = presentation.isActivity
         statusSource = presentation.source
+        statusPresentation = presentation
     }
 
     /// The desktop pet's actual finite reaction scheduler at `date`, for the
@@ -1500,6 +1888,14 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     /// spontaneous life, the looping Copilot activity pose or rest.
     func shownProvenance(at date: Date) -> PetShownProvenance {
         guard surface != nil, !statusIsHealth else { return .none }
+        if let cover = overlayProvenance(at: date) { return cover }
+        if statusIsActivity, let source = statusSource { return .copilot(source) }
+        return .none
+    }
+
+    /// The source of an animation shown instead of the factual row (a cue,
+    /// a walk or a run after the pointer); nil: the factual row shows.
+    private func overlayProvenance(at date: Date) -> PetShownProvenance? {
         if manualAction != nil { return .actions }
         if interactionCue?.state(at: date) != nil || pointerCuePlaying(at: date) || follow.locomotion != nil {
             return .mouse
@@ -1508,8 +1904,166 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         if let model = modelCue, model.cue.state(at: date) != nil { return .localModel }
         if roam.locomotion != nil { return .pet }
         if let ambient = rhythm.ambient, ambient.state(at: date) != nil { return .pet }
-        if statusIsActivity, let source = statusSource { return .copilot(source) }
-        return .none
+        return nil
+    }
+
+    /// The desktop pet's actual animation schedule at `date` for the Pets
+    /// page (nil while not shown): the animation set now with its source,
+    /// start and planned end; the ongoing Copilot pose behind it; the
+    /// finite animations really waiting, in start order (Copilot reactions
+    /// first, then your waiting Actions press, Oops and pointer cue, then a
+    /// local-model pose held for a cycle end; at most 50 in total, see
+    /// `enforcePendingCapacity`); decoration paused behind a reaction; and
+    /// the real free-life timer. Read only: nothing changes.
+    func animationSchedule(at date: Date) -> PetAnimationSchedule? {
+        guard surface != nil, !isShutDown else { return nil }
+        // A starting/stale/paused status row: nothing plays (cues are cut
+        // for safety), but what this pet really keeps waiting — requests of
+        // yours held until the status recovers, with their own request
+        // times and 60 s limits — is still listed and counted.
+        let health = statusIsHealth
+        func finite(_ cue: PetVisualAcknowledgment, _ source: PetShownProvenance, _ title: String) -> PetAnimationSchedule.Entry {
+            .init(
+                row: cue.row, source: source, title: title, kind: .finite,
+                startedAt: cue.startedAt, endsAt: cue.startedAt.addingTimeInterval(cue.duration)
+            )
+        }
+        let continuous = health ? nil : statusPresentation.flatMap {
+            PetAnimationSchedule.continuous($0, since: tracker.pose == statusState ? tracker.shownSince : nil)
+        }
+        let queue = rhythm.queueSnapshot(at: date)
+        var current: PetAnimationSchedule.Entry?
+        if health {
+            current = nil
+        } else if let manual = manualAction, manual.isPlaying(at: date) {
+            current = .init(
+                row: manual.row, source: .actions, title: "Action: \(manual.row.displayName)", kind: .finite,
+                startedAt: manual.startedAt, endsAt: manual.endsAt
+            )
+        } else if let oops = interactionCue, oops.state(at: date) != nil {
+            current = finite(oops, .mouse, "Oops (your clicks)")
+        } else if let pointer = pointerCue, Self.pointerCueIsPlaying(pointer, at: date) {
+            current = finite(pointer, .mouse, Self.pointerCueTitle(pointer.row))
+        } else if let playing = queue.playing {
+            current = .init(
+                row: playing.row, source: .copilot(.sessionLog),
+                title: PetAnimationSchedule.reactionTitle(playing.event, row: playing.row), kind: .finite,
+                startedAt: playing.startedAt, endsAt: playing.endsAt
+            )
+        } else if let model = modelCue, model.cue.state(at: date) != nil {
+            current = finite(model.cue, .localModel, "Local-model pose: \(model.animation.rawValue)")
+        } else if let run = follow.locomotion {
+            current = .init(
+                row: run.animationState, source: .mouse, title: "Running after your pointer", kind: .locomotion,
+                endNote: "until it is near the pointer or something pauses it"
+            )
+        } else if let walk = roam.locomotion {
+            current = .init(
+                row: walk.animationState, source: .pet, title: "Walk (spontaneous)", kind: .locomotion,
+                startedAt: walkStartedAt,
+                endNote: "about \(Int(roam.walkDuration.rounded())) s of walking planned, until it reaches its spot"
+            )
+        } else if let ambient = rhythm.ambient, ambient.state(at: date) != nil {
+            // Its effective end: a waiting reaction takes over at the cycle
+            // end current at its arrival (never the planned end then).
+            current = .init(
+                row: ambient.row, source: .pet, title: PetHeaderRhythm.ambientTitle(ambient.row), kind: .finite,
+                startedAt: ambient.startedAt,
+                endsAt: rhythm.ambientEffectiveEnd(at: date) ?? ambient.startedAt.addingTimeInterval(ambient.duration)
+            )
+        } else {
+            current = continuous
+        }
+        var pending = queue.pending.map {
+            PetAnimationSchedule.Pending(
+                row: $0.row, source: .copilot(.sessionLog),
+                title: PetAnimationSchedule.reactionTitle($0.event, row: $0.row),
+                queuedAt: $0.queuedAt, notBefore: $0.notBefore, expiresAt: $0.expiresAt
+            )
+        }
+        // Your waiting cues follow the Copilot reactions (which go first),
+        // in the order they would start: Actions, then the Oops, then a
+        // pointer cue; each at most 60 s from its request.
+        func limit(_ since: Date?) -> Date? { since?.addingTimeInterval(PetVisualRhythm.maxQueueResidence) }
+        if let waiting = pendingAction {
+            pending.append(.init(
+                row: waiting.row, source: .actions, title: "Action: \(waiting.row.displayName)",
+                queuedAt: pendingActionSince, notBefore: waiting.startsAt, expiresAt: limit(pendingActionSince)
+            ))
+        }
+        if let at = pendingOopsAt {
+            pending.append(.init(
+                row: .failed, source: .mouse, title: "Oops (your clicks)", queuedAt: pendingOopsSince,
+                notBefore: at, expiresAt: limit(pendingOopsSince)
+            ))
+        }
+        if let held = pendingPointerCue {
+            pending.append(.init(
+                row: held.row, source: .mouse, title: Self.pointerCueTitle(held.row), queuedAt: held.since,
+                notBefore: held.startsAt, expiresAt: limit(held.since)
+            ))
+        }
+        for cue in waitingUserCues {
+            switch cue.kind {
+            case .action(let action):
+                pending.append(.init(
+                    row: action, source: .actions, title: "Action: \(action.displayName)",
+                    queuedAt: cue.since, expiresAt: limit(cue.since)
+                ))
+            case .oops:
+                pending.append(.init(
+                    row: .failed, source: .mouse, title: "Oops (your clicks)",
+                    queuedAt: cue.since, expiresAt: limit(cue.since)
+                ))
+            case .pointer(let pointer):
+                pending.append(.init(
+                    row: pointer, source: .mouse, title: Self.pointerCueTitle(pointer),
+                    queuedAt: cue.since, expiresAt: limit(cue.since)
+                ))
+            }
+        }
+        if let model = modelCue, model.cue.startedAt > date {
+            // It starts at its held start or not at all; its request's
+            // freshness limit is the latest it could ever start.
+            pending.append(.init(
+                row: model.cue.row, source: .localModel, title: "Local-model pose: \(model.animation.rawValue)",
+                notBefore: model.cue.startedAt, expiresAt: model.freshUntil
+            ))
+        }
+        var paused: [PetAnimationSchedule.Paused] = []
+        if let resuming = rhythm.resumingCue, let playing = queue.playing {
+            let remaining = resuming.startedAt.addingTimeInterval(resuming.duration).timeIntervalSince(playing.endsAt)
+            paused.append(.init(
+                row: resuming.row, source: .pet, title: PetHeaderRhythm.ambientTitle(resuming.row),
+                note: "continues for about \(Int(max(0, remaining).rounded())) s after the Copilot reaction"
+            ))
+        }
+        if isWalking, roamTick == nil {
+            paused.append(.init(
+                row: roam.facing.animationState, source: .pet, title: "Walk (spontaneous)",
+                note: "paused; continues to the same spot when wandering may run again"
+            ))
+        }
+        var next: String?
+        if roamTick != nil, case .resting(let until?) = roam.phase, until > date {
+            let wait = PetAnimationScheduleSection.seconds(until.timeIntervalSince(date))
+            next = companionLife
+                ? "Next free-life chance in about \(wait) (a walk or a resting animation, drawn only then)."
+                : "Next walk attempt in about \(wait) (only if there is room then)."
+        }
+        let finiteNow = current.map { $0.kind != .continuous } ?? false
+        return PetAnimationSchedule(
+            current: current, underlying: finiteNow ? continuous : nil, pending: pending, paused: paused,
+            next: health ? nil : next,
+            note: health
+                ? "\(statusPresentation?.headline ?? "Status"): a status row shows; no animation plays\(pending.isEmpty ? "." : " (the waiting ones start after it, if still valid).")"
+                : (current == nil ? "At rest: \(statusPresentation?.headline ?? "no activity")." : nil)
+        )
+    }
+
+    /// Plain name of the user's pointer cue.
+    static func pointerCueTitle(_ row: PetAnimationState) -> String {
+        row == .waving ? "Wave (your pointer on the pet)" : "Jump (your double-click)"
     }
 
     private func applyDisplayedState() {
@@ -1517,6 +2071,9 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         updateProvenance(at: now())
         let state = follow.locomotion?.animationState ?? roam.locomotion?.animationState
             ?? PetVisualRhythm.restState(for: statusState)
+        // The looping row's own drawing (the same row → drawing map as cues).
+        let stateMark = statusIsHealth ? nil : PetCueMark.forRow(state)
+        if content.stateMark != stateMark { content.stateMark = stateMark }
         guard content.state != state else { return }
         content.state = state
         // Keep the new row's visible pixels inside the panel too.
@@ -1569,14 +2126,33 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     }
 
     private func hide() {
+        // From here on the pet is not shown: publications made while tearing
+        // down (stopping a walk, clearing cues) never log the pose as shown.
+        isHiding = true
+        defer { isHiding = false }
+        // An ongoing Copilot pose shown here is no longer shown (logged once).
+        if surface != nil { trackPresentation(at: now(), visible: false) }
+        // Your requests waiting behind Copilot reactions are dropped (logged).
+        dropWaitingUserCues(reason: .hidden)
         endManualAction(reason: .hidden)
         manualShift = 0
         manualShiftY = 0
         stopInteractionCue(reason: .hidden)
         clickCounter.resetSequence()
         stopPointerCue(reason: .hidden)
-        pendingPointerCue = nil
-        pendingOopsAt = nil
+        // Hiding clears this pet's whole queue, each cancellation logged:
+        // waiting cues of yours (above and here), the Copilot reactions
+        // (`rhythm.suspend` below) and a held local-model pose. Nothing
+        // cleared is replayed when it is shown again (live tokens already
+        // consumed stay consumed).
+        if let held = pendingPointerCue {
+            pendingPointerCue = nil
+            audit(.pointerCueNotStarted(held.row, .hidden))
+        }
+        if pendingOopsAt != nil {
+            pendingOopsAt = nil
+            audit(.oopsNotStarted(.hidden))
+        }
         doubleClick.reset()
         pointerWithPet = false
         reentryOrigin = nil
@@ -1874,6 +2450,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
     /// as abandoned for `reason`.
     private func resetRoam(reason: PetActivityLogReason) {
         walkYieldAt = nil
+        walkStartedAt = nil
         if isWalking { audit(.walkStopped(reason)) }
         roam.reset()
         deferredIdleLife = false
@@ -1964,8 +2541,10 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             companion: companion, random: { self.motion.random($0) }
         )
         if !walkedBefore, isWalking {
+            walkStartedAt = date
             audit(.walkStarted)
         } else if walkedBefore, !isWalking {
+            walkStartedAt = nil
             // Arrival is the only way a step ends a walk from inside its range.
             audit(settledBefore ? .walkFinished : .walkStopped(.placementChanged))
             if settledBefore { maybeStartGesture(at: date) }
@@ -2224,6 +2803,8 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             let intoEmptySpace = !hitsSprite(pointer, in: frame, row: content.state)
                 && (lastOnSpritePointer.map { Self.distance($0, pointer) > Self.strandTolerance } ?? true)
             if wasOnSprite || !FloatingPetPlacement.contains(frame, pointer) || intoEmptySpace {
+                // A genuine exit: waiting waves and jumps no longer apply.
+                cancelWaitingPointerCues(reason: .pointerLeft)
                 endClickSequences()
                 pointerWithPet = false
                 reentryOrigin = pointer
@@ -2250,7 +2831,10 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         // (the panel takes only the row shown): the click sequences on the
         // pet end (no monitors: only the button state). A genuine press on
         // the sprite not yet delivered is on the row shown, so it is kept.
-        if buttonDown, drag == nil, !onShownRow { endClickSequences() }
+        if buttonDown, drag == nil, !onShownRow {
+            cancelWaitingPointerCues(reason: .pointerLeft)
+            endClickSequences()
+        }
         let captureChanges = captures != capturesPointer
         setCapturesPointer(captures)
         guard probeTick != nil, surface != nil else { return }
@@ -2376,21 +2960,18 @@ extension FloatingPetCoordinator {
     /// Whether a preview may start now. Never enables, shows or focuses
     /// anything; the reason is shown on the Pets page.
     func actionAvailability(at date: Date? = nil) -> FloatingPetActionAvailability {
-        if let action = manualAction { return .playing(action.row) }
-        if let waiting = pendingAction { return .playing(waiting.row) }
-        if let reason = actionSuppressionReason() { return .unavailable(reason) }
         let current = date ?? now()
+        if let reason = actionSuppressionReason() { return .unavailable(reason) }
         // Health rows (startup/stale/paused) keep precedence, as for every cue.
         if activity.presentation(current).isHealth {
             return .unavailable("Unavailable while the watcher is starting, paused or out of date.")
         }
-        // A verified Copilot event cue already playing is never interrupted.
-        if rhythm.acknowledgment?.state(at: current) != nil {
-            return .unavailable("The pet is reacting to Copilot activity. Try again in a moment.")
-        }
-        // The Oops for your clicks is not interrupted either (also one waiting).
-        if interactionCue?.state(at: current) != nil || pendingOopsAt != nil {
-            return .unavailable("The pet is reacting to your clicks. Try again in a moment.")
+        // Nothing playing is ever interrupted: a press made while a Copilot
+        // reaction, another Action or the Oops plays or waits is its own
+        // waiting entry (`playAction`), as long as one of the 50 shared
+        // waiting places is free.
+        if !hasPendingRoom(replacing: false) {
+            return .unavailable("\(PetAnimationSchedule.pendingCapacity) animations are already waiting. Try again in a moment.")
         }
         return .available
     }
@@ -2402,26 +2983,50 @@ extension FloatingPetCoordinator {
     }
 
     /// Plays `row` on the desktop pet for its whole-cycle
-    /// `FloatingPetManualAction.playDuration` (at least 3 s) when available;
-    /// otherwise does nothing (presses during a preview are not queued).
-    /// Behind a decorative cue it starts at that cue's current cycle end.
-    /// Returns whether it started or was scheduled.
+    /// `FloatingPetManualAction.playDuration` (at least 3 s) when available.
+    /// Each press made while a Copilot reaction, another Action or the Oops
+    /// plays or waits, or while earlier requests of yours wait, is its own
+    /// waiting entry (in press order, at most 60 s, within the 50 shared
+    /// places). Behind a decorative cue or a pointer cue it starts at that
+    /// cue's current cycle end. Returns whether it started or was scheduled.
     @discardableResult
     func playAction(_ row: PetAnimationState) -> Bool {
+        playAction(row, queued: false)
+    }
+
+    /// `queued`: the press is being started from the waiting list or a
+    /// cycle-end deferral (its turn has come; it is not queued again).
+    @discardableResult
+    private func playAction(_ row: PetAnimationState, queued: Bool) -> Bool {
         let date = now()
         guard actionAvailability(at: date) == .available, supportsAction(row) else {
             if activityLog != nil { audit(.manualNotStarted(row, actionRefusal(row, at: date))) }
             return false
         }
         // Your newer press supersedes a wave or jump for your pointer held
-        // back for later (never replayed).
-        pendingPointerCue = nil
+        // back for later (never replayed; logged as replaced).
+        if let held = pendingPointerCue {
+            pendingPointerCue = nil
+            audit(.pointerCueNotStarted(held.row, .replaced))
+        }
+        // Copilot reactions playing or waiting go first; an Action or the
+        // Oops playing or waiting is never cut; earlier waiting requests
+        // keep their turn: this press waits as its own entry (at most 60 s,
+        // then logged as expired) and starts in order.
+        let busy = manualAction != nil || pendingAction != nil
+            || interactionCue?.state(at: date) != nil || pendingOopsAt != nil || !waitingUserCues.isEmpty
+        if copilotGoesFirst(at: date) || (!queued && busy) {
+            guard enqueueWaitingUserCue(.action(row), since: date) else { return false }
+            scheduleCueCheck(now: date)
+            return true
+        }
         // A resting life, local-model pose or pointer cue finishes its
         // current sprite cycle first; the preview starts at that cycle end.
         if let boundary = naturalBoundary(at: date), boundary.decorative || boundary.pointer {
             yieldDecoration(at: date, reason: .actionPlaying)
             endPointerCueAtCycleBoundary(at: date)
             pendingAction = (row, boundary.date)
+            pendingActionSince = date
             playingAction = row
             scheduleCueCheck(now: date)
             return true
@@ -2473,7 +3078,8 @@ extension FloatingPetCoordinator {
 
     /// The same suppressions with their activity-log reason.
     /// `includingHover` false: the checks that may end a preview already
-    /// playing (a plain hover only blocks new starts; a press/drag ends it).
+    /// playing (a plain hover or a press only blocks new starts; an actual
+    /// drag past the threshold ends it; a click never does).
     private func actionSuppression(includingHover: Bool = true) -> (message: String, reason: PetActivityLogReason)? {
         guard !isShutDown, isEnabled else {
             return (message: "Turn on “Show pet on the desktop” to use Actions.", reason: .hidden)
@@ -2493,7 +3099,9 @@ extension FloatingPetCoordinator {
                 reason: .hidden
             )
         }
-        if includingHover ? pointerOnPet : drag != nil {
+        // New starts: any pointer on the pet (also a press). A preview
+        // already playing ends only for an actual drag, never for a click.
+        if includingHover ? pointerOnPet : drag?.moved == true {
             return (message: "Unavailable while the pointer is on the desktop pet.", reason: .pointer)
         }
         return nil
@@ -2501,11 +3109,9 @@ extension FloatingPetCoordinator {
 
     /// Why a press was refused (activity log only; mirrors `actionAvailability`).
     private func actionRefusal(_ row: PetAnimationState, at date: Date) -> PetActivityLogReason {
-        if manualAction != nil { return .actionPlaying }
         if let suppression = actionSuppression() { return suppression.reason }
         if activity.presentation(date).isHealth { return .statusRow }
-        if rhythm.acknowledgment?.state(at: date) != nil { return .reactionPlaying }
-        if interactionCue?.state(at: date) != nil || pendingOopsAt != nil { return .interactionPlaying }
+        if !hasPendingRoom(replacing: false) { return .queueFull }
         return supportsAction(row) ? .unknown : .unsupported
     }
 
@@ -2664,9 +3270,39 @@ extension FloatingPetCoordinator {
             let end = model.cue.startedAt.addingTimeInterval(model.cue.duration)
             if end > date { deadlines.append(end) }
         }
-        // Deferred user cues start at their natural boundary.
-        for start in [pendingAction?.startsAt, pendingOopsAt, pendingPointerCue?.startsAt].compactMap({ $0 }) {
-            deadlines.append(max(start, date))
+        // Deferred user cues start at their natural boundary, but only once
+        // no Copilot reaction plays or waits (that reaction's end is the
+        // rhythm's own deadline); each is dropped at its 60 s limit.
+        // While a press is held on the pet nothing of yours starts (the
+        // release refreshes), so no check is scheduled for it then.
+        if drag == nil, !copilotGoesFirst(at: date) {
+            // A cue held by a transient condition gets no check (the change
+            // that ends it refreshes): no timer spin.
+            let starts = [
+                userStartWaits(action: true) ? nil : pendingAction?.startsAt,
+                userStartWaits(action: false) ? nil : pendingOopsAt,
+                pendingPointerCue?.startsAt
+            ]
+            for start in starts.compactMap({ $0 }) {
+                deadlines.append(max(start, date))
+            }
+        }
+        // A request of yours waiting behind Copilot reactions whose blockers
+        // are gone (no reaction plays or waits, nothing of yours plays or
+        // waits for a cycle end) is started by a prompt check, even when the
+        // cue before it was retired outside a refresh (e.g. by the probe).
+        if let head = waitingUserCues.first, drag == nil, !copilotGoesFirst(at: date), manualAction == nil,
+           !userStartWaits(action: head.isAction),
+           interactionCue?.state(at: date) == nil, !pointerCuePlaying(at: date),
+           pendingAction == nil, pendingOopsAt == nil, pendingPointerCue == nil {
+            deadlines.append(date)
+        }
+        let since = [
+            pendingAction == nil ? nil : pendingActionSince, pendingOopsAt == nil ? nil : pendingOopsSince,
+            pendingPointerCue?.since
+        ] + waitingUserCues.map(\.since)
+        for start in since.compactMap({ $0 }) {
+            deadlines.append(max(start.addingTimeInterval(PetVisualRhythm.maxQueueResidence), date))
         }
         return deadlines.min()
     }
@@ -2689,8 +3325,18 @@ extension FloatingPetCoordinator {
         )
         if outcome == .reached {
             doubleClick.reset()
-            // The Oops wins over a jump held back for these clicks.
+            // The Oops wins over a jump held back for these clicks, also
+            // one of these clicks kept behind Copilot reactions (logged).
             pendingPointerCue = nil
+            let burst = waitingUserCues.filter {
+                $0.kind == .pointer(.jumping) && date.timeIntervalSince($0.since) <= FloatingPetClickCounter.window
+            }
+            if !burst.isEmpty {
+                waitingUserCues.removeAll {
+                    $0.kind == .pointer(.jumping) && date.timeIntervalSince($0.since) <= FloatingPetClickCounter.window
+                }
+                for _ in burst { audit(.pointerCueNotStarted(.jumping, .replaced)) }
+            }
             startOops(at: date)
         } else if doubled {
             requestPointerCue(.jumping, at: pointer, date: date)
@@ -2706,22 +3352,35 @@ extension FloatingPetCoordinator {
     }
 
     /// Why an Oops may not play now (nil: it may).
-    private func oopsBlocker(at date: Date) -> PetActivityLogReason? {
+    /// `ignoringUserCues`: an Actions preview playing is not a refusal (a
+    /// new Oops then waits for its turn instead); every other rule applies.
+    private func oopsBlocker(at date: Date, ignoringUserCues: Bool = false) -> PetActivityLogReason? {
         guard !isShutDown, isEnabled, surface != nil, !content.isOccluded else { return .hidden }
         if motion.reduceMotion() { return .reduceMotion }
         if pets.isBusy { return .busy }
         if statusIsHealth { return .statusRow }
-        if manualAction != nil { return .actionPlaying }
+        if !ignoringUserCues, manualAction != nil { return .actionPlaying }
         if drag?.moved == true { return .pointer }
         return supportsAction(.failed) ? nil : .unsupported
     }
 
     @discardableResult
-    private func startOops(at date: Date) -> Bool {
+    /// `queued`: started from the waiting list or a cycle-end deferral.
+    private func startOops(at date: Date, queued: Bool = false) -> Bool {
         refreshStatus(at: date)
-        if let reason = oopsBlocker(at: date) {
+        if let reason = oopsBlocker(at: date, ignoringUserCues: true) {
             pendingOopsAt = nil
             audit(.oopsNotStarted(reason))
+            return false
+        }
+        // Copilot reactions playing or waiting go first, an Actions preview
+        // playing is never cut, and earlier waiting requests of yours keep
+        // their turn: the Oops waits behind them (at most 60 s) within the
+        // 50 shared waiting places.
+        if copilotGoesFirst(at: date) || manualAction != nil || (!queued && !waitingUserCues.isEmpty) {
+            // Each accepted burst is its own entry (logged "queue full"
+            // without room).
+            if enqueueWaitingUserCue(.oops, since: date) { scheduleCueCheck(now: date) }
             return false
         }
         // Never truncates the cue shown now: it starts at that cue's natural
@@ -2733,6 +3392,7 @@ extension FloatingPetCoordinator {
             }
             yieldDecoration(at: date, reason: .interactionPlaying)
             if boundary.pointer { endPointerCueAtCycleBoundary(at: date) }
+            if pendingOopsAt == nil { pendingOopsSince = date }
             pendingOopsAt = boundary.date
             scheduleCueCheck(now: date)
             return false
@@ -2777,14 +3437,19 @@ extension FloatingPetCoordinator {
     /// Why a pointer cue of `row` may not play now (nil: it may). `starting`
     /// adds the start-only rule: a wave never replaces a playing pointer cue
     /// (a jump does).
-    private func pointerCueBlocker(row: PetAnimationState, at date: Date, starting: Bool) -> PetActivityLogReason? {
+    /// `ignoringUserCues`: an Actions preview or the Oops playing is not a
+    /// refusal (a new request then waits for its turn instead); every other
+    /// rule, including "no wave over a playing pointer cue", applies.
+    private func pointerCueBlocker(
+        row: PetAnimationState, at date: Date, starting: Bool, ignoringUserCues: Bool = false
+    ) -> PetActivityLogReason? {
         guard !isShutDown, isEnabled, surface != nil, !content.isOccluded else { return .hidden }
         if motion.reduceMotion() { return .reduceMotion }
         if pets.isBusy { return .busy }
         if statusIsHealth { return .statusRow }
-        if manualAction != nil { return .actionPlaying }
+        if !ignoringUserCues, manualAction != nil { return .actionPlaying }
         if drag?.moved == true { return .pointer }
-        if interactionCue != nil { return .interactionPlaying }
+        if !ignoringUserCues, interactionCue != nil { return .interactionPlaying }
         if starting, row == .waving, pointerCuePlaying(at: date) { return .interactionPlaying }
         return supportsAction(row) ? nil : .unsupported
     }
@@ -2793,15 +3458,29 @@ extension FloatingPetCoordinator {
     /// click) in place for `FloatingPetPointerCue.duration(for:)`, or drops
     /// it (never queued or replayed). Returns whether it started.
     @discardableResult
-    fileprivate func startPointerCue(_ row: PetAnimationState, at date: Date) -> Bool {
+    /// `queued`: started from the waiting list or a held-back deferral.
+    fileprivate func startPointerCue(_ row: PetAnimationState, at date: Date, queued: Bool = false) -> Bool {
         refreshStatus(at: date)
         // A refused cue is not logged (one per pass of the pointer would flood
         // the log; refused rapid clicks are already reported by the Oops).
-        guard pointerCueBlocker(row: row, at: date, starting: true) == nil else { return false }
-        // Never truncates the cue shown now. A greeting is dropped behind a
-        // reaction, the Oops or a pointer cue (as before for a wave over a
-        // pointer cue); a jump waits for its end; both wait for decoration
-        // to finish its current sprite cycle.
+        guard pointerCueBlocker(row: row, at: date, starting: true, ignoringUserCues: true) == nil else {
+            return false
+        }
+        // Copilot reactions playing or waiting go first, and an Actions
+        // preview or the Oops playing is never cut: the cue waits
+        // behind them (at most 60 s; a genuine exit, a press, a drag or
+        // hiding still drop it as before) within the 50 shared places.
+        if copilotGoesFirst(at: date) || userCueOwnsPet(at: date) || (!queued && !waitingUserCues.isEmpty) {
+            // Each accepted request (a double-click, an arrival) is its own
+            // entry behind Copilot reactions and earlier requests of yours
+            // (logged "queue full" without room).
+            if enqueueWaitingUserCue(.pointer(row), since: date) { scheduleCueCheck(now: date) }
+            return false
+        }
+        // Never truncates the cue shown now (Copilot reactions are handled
+        // above). A greeting is dropped behind the Oops or a pointer cue (as
+        // before); a jump waits for its end; both wait for decoration to
+        // finish its current sprite cycle.
         if let boundary = naturalBoundary(at: date) {
             guard row != .waving || boundary.decorative,
                   boundary.date.timeIntervalSince(date) <= PetVisualRhythm.maxQueueResidence else { return false }
@@ -2828,9 +3507,12 @@ extension FloatingPetCoordinator {
     /// Ends a finished pointer cue (silently) or one that may no longer play;
     /// a held-back one is dropped (never replayed) on the same rules.
     fileprivate func checkPointerCue(now date: Date, allowed: Bool) {
-        if let pending = pendingPointerCue,
-           !allowed || pointerCueBlocker(row: pending.row, at: date, starting: false) != nil {
-            pendingPointerCue = nil
+        if let pending = pendingPointerCue {
+            let blocker = allowed ? pointerCueBlocker(row: pending.row, at: date, starting: false) : PetActivityLogReason.petChanged
+            if let blocker {
+                pendingPointerCue = nil
+                audit(.pointerCueNotStarted(pending.row, blocker))
+            }
         }
         guard let cue = pointerCue else { return }
         if !Self.pointerCueIsPlaying(cue, at: date) {
@@ -2911,7 +3593,26 @@ extension FloatingPetCoordinator {
             startPointerCue(.waving, at: date)
             return
         }
-        pendingPointerCue = nil
+        if copilotGoesFirst(at: date) || userCueOwnsPet(at: date) {
+            // Behind Copilot reactions, an Actions preview or the Oops: a
+            // jump held back for the previous clicks joins the waiting list,
+            // and this double-click is its own new entry (never a
+            // replacement).
+            if let held = pendingPointerCue {
+                pendingPointerCue = nil
+                waitingUserCues.insert(
+                    WaitingUserCue(kind: .pointer(held.row), since: held.since),
+                    at: waitingUserCues.firstIndex { $0.since > held.since } ?? waitingUserCues.endIndex
+                )
+            }
+            startPointerCue(row, at: date)
+            return
+        }
+        if let held = pendingPointerCue {
+            // Your newer double-click takes the place of a held-back jump.
+            pendingPointerCue = nil
+            audit(.pointerCueNotStarted(held.row, .replaced))
+        }
         if let frame = surfaceFrame, hitsSprite(pointer, in: frame, row: row) {
             startPointerCue(row, at: date)
             return
@@ -2919,6 +3620,10 @@ extension FloatingPetCoordinator {
         refreshStatus(at: date)
         // Blocked now: dropped, not held back.
         guard pointerCueBlocker(row: row, at: date, starting: true) == nil else { return }
+        guard hasPendingRoom(replacing: false) else {
+            audit(.pointerCueNotStarted(row, .queueFull))
+            return
+        }
         pendingPointerCue = PendingPointerCue(row: row, since: date, startsAt: heldJumpStart(after: date))
     }
 
@@ -2937,6 +3642,7 @@ extension FloatingPetCoordinator {
     /// e.g. after a stalled probe), without starting anything. A valid one,
     /// due or not, is kept.
     fileprivate func dropStalePendingPointerCue(at date: Date) {
+        holdPendingPointerCueBehindCopilot(at: date)
         guard let pending = pendingPointerCue else { return }
         let age = date.timeIntervalSince(pending.since)
         let late = date.timeIntervalSince(pending.startsAt)
@@ -2945,20 +3651,39 @@ extension FloatingPetCoordinator {
         }
     }
 
+    /// A due held-back pointer cue joins the waiting list while a Copilot
+    /// reaction plays or waits (so it is never "late" because of the
+    /// reactions); its 60 s limit counts from its request and is logged
+    /// when reached.
+    fileprivate func holdPendingPointerCueBehindCopilot(at date: Date) {
+        guard let pending = pendingPointerCue, date >= pending.startsAt, copilotGoesFirst(at: date) else { return }
+        let age = date.timeIntervalSince(pending.since)
+        guard age.isFinite, age >= 0, age <= PetVisualRhythm.maxQueueResidence else {
+            pendingPointerCue = nil
+            audit(.pointerCueNotStarted(pending.row, .expired))
+            return
+        }
+        // Joins the waiting list with its request time (starts after the
+        // reactions; never "late" because of them).
+        absorbDeferredUserCues(at: date)
+    }
+
     /// Starts or drops a held-back jump (on the pointer probe's tick).
     fileprivate func checkPendingPointerCue(at date: Date) {
+        holdPendingPointerCueBehindCopilot(at: date)
         guard let pending = pendingPointerCue else { return }
         let age = date.timeIntervalSince(pending.since)
         guard age.isFinite, age >= 0, drag?.moved != true else {
             pendingPointerCue = nil
             return
         }
-        // A press on the pet in progress may continue the clicking.
-        guard drag == nil, date >= pending.startsAt else { return }
+        // A press on the pet in progress may continue the clicking; Copilot
+        // reactions playing or waiting go first.
+        guard drag == nil, date >= pending.startsAt, !copilotGoesFirst(at: date) else { return }
         pendingPointerCue = nil
         // Late (sleep, a stalled probe): dropped, never replayed.
         guard date.timeIntervalSince(pending.startsAt) <= Self.jumpLateness else { return }
-        startPointerCue(pending.row, at: date)
+        startPointerCue(pending.row, at: date, queued: true)
     }
 
     /// Cuts the pointer cue for good (never resumed); logged only while it played.
@@ -3105,6 +3830,12 @@ extension FloatingPetCoordinator {
             audit(.modelAnimationSkipped(animation, .reactionPlaying), tokens: request.liveTokens)
             return false
         }
+        // A pose held for a later start takes one of the 50 shared waiting
+        // places (a held pose it replaces gives its own up).
+        if start > date, !hasPendingRoom(replacing: hasHeldModelCue) {
+            audit(.modelAnimationSkipped(animation, .queueFull), tokens: request.liveTokens)
+            return false
+        }
         // Only a held (not yet visible) pose can be replaced.
         dropModelCue(reason: .replaced)
         let held = start > date
@@ -3114,7 +3845,8 @@ extension FloatingPetCoordinator {
             cue: PetVisualAcknowledgment(
                 row: row, startedAt: start, duration: pairing?.duration ?? 3
             ),
-            liveTokens: request.liveTokens, announced: !held, pairing: pairing
+            liveTokens: request.liveTokens, announced: !held, pairing: pairing,
+            freshUntil: request.detectedAt.addingTimeInterval(request.freshness)
         )
         pairing?.scheduledStart = start
         audit(held ? .modelAnimationHeld(animation) : .modelAnimationStarted(animation), tokens: request.liveTokens)

@@ -149,6 +149,33 @@ test('same IDs in different joined sessions cannot affect the other session', ()
   assert.equal(doc(b).root.sessionIdle, null);
 });
 
+test('heartbeats do not renew actor work after scoped idle; only new start records do', () => {
+  const a = new ObserverState('session-a'), b = new ObserverState('session-b');
+  for (const state of [a, b]) {
+    state.observe(event('assistant.turn_start', 1));
+    state.observe(event('subagent.started', 2, { toolCallId: rawCall, agentName: 'reviewer' }, rawActor));
+  }
+  a.observe(event('assistant.idle', 3));
+  a.observe(event('session.idle', 4));
+  const before = doc(a, 4), heartbeat = doc(a, 185), other = doc(b, 185);
+  assert.notEqual(heartbeat.heartbeatAt, before.heartbeatAt);
+  assert.deepEqual(heartbeat.root, before.root);
+  assert.deepEqual(heartbeat.children, before.children);
+  assert.equal(heartbeat.children[0].end, null, 'session idle is a floor, not a child completion');
+  assert.equal(other.root.idle, null);
+  assert.equal(other.root.sessionIdle, null);
+  assert.equal(other.children[0].work, start + 2000);
+
+  a.observe(event('session.resume', 186));
+  assert.equal(doc(a, 186).root.work, start + 1000, 'resume is an opening, not fresh work');
+  a.observe(event('tool.execution_start', 187, { toolCallId: rawCall }, rawActor));
+  const resumed = doc(a, 187);
+  assert.equal(resumed.root.work, start + 1000, 'child work must not renew foreground work');
+  assert.equal(resumed.children[0].work, start + 187000);
+  assert.equal(resumed.children[0].role, 'review');
+  assert.deepEqual(doc(b, 187).children, other.children, 'the other session did not resume');
+});
+
 test('question and actor memory and emitted metadata are bounded', () => {
   const state = new ObserverState(session);
   for (let i = 0; i < 80; i++) {

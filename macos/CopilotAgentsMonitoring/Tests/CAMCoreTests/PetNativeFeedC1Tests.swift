@@ -48,6 +48,69 @@ final class PetNativeFeedC1Tests: XCTestCase {
         return feed
     }
 
+    func testCollectorObserverStatusAndScopedIdleStayTruthfulAcrossHeartbeatOptOutAndDisconnect() throws {
+        let home = try SyntheticHome()
+        try home.events(session, [event("assistant.turn_start")])
+        try home.events("other-synthetic-observer-session", [event("assistant.turn_start")])
+        let id = try identity(home.path(".copilot/session-state"))
+        let collector = home.collector(persistent: true)
+        func check(
+            _ offset: TimeInterval, _ status: PetObserverStatus,
+            poses: [PetActivityPose: Int], idle: Int, unconfirmed: Int = 0
+        ) {
+            let now = start.addingTimeInterval(offset)
+            let frame = collector.runPass(now: now).snapshot.petActivity
+            XCTAssertEqual(PetObserverStatus.resolve(desired: true, frame: frame, now: now), status)
+            let summary = frame.summary(now: now, freshness: 180)
+            XCTAssertEqual(summary.poses, poses)
+            XCTAssertEqual(summary.count(.idle), idle)
+            XCTAssertEqual(summary.count(.unconfirmed), unconfirmed)
+            XCTAssertTrue(frame.liveEvents.isEmpty, "A feed or heartbeat never fabricates a finite completion")
+        }
+        func put(_ seq: Int, at seconds: Int64, rootIdle: Int64? = nil, sessionIdle: Int64? = nil,
+                 childWork: Int64? = nil, connected: Bool = true, key: String? = nil) throws -> URL {
+            var value = document(id, key: key, seq: seq, heartbeat: ms + seconds * 1000, connected: connected)
+            var root = try XCTUnwrap(value["root"] as? [String: Any])
+            if let rootIdle { root["idle"] = ms + rootIdle * 1000 }
+            if let sessionIdle { root["sessionIdle"] = ms + sessionIdle * 1000 }
+            if let childWork {
+                value["children"] = [[
+                    "agent": String(repeating: "b", count: 32), "role": "review",
+                    "work": ms + childWork * 1000, "end": NSNull()
+                ]]
+            }
+            value["root"] = root
+            return try install(value, in: home.storeURL.appendingPathComponent("NativeFeed"))
+        }
+
+        XCTAssertEqual(PetObserverStatus.resolve(desired: true, frame: nil, now: start), .waiting)
+        XCTAssertEqual(PetObserverStatus.resolve(desired: false, frame: nil, now: start), .off)
+        check(0, .setupNeeded, poses: [.work: 2], idle: 0)
+        _ = try privateFeed(home)
+        check(0, .waiting, poses: [.work: 2], idle: 0)
+        _ = try put(1, at: 1, key: "unmatched-synthetic-session")
+        check(1, .unmatched(feeds: 1), poses: [.work: 2], idle: 0)
+        _ = try put(2, at: 2, childWork: 1)
+        check(2, .connected(live: 1, logOnly: 1), poses: [.review: 1, .work: 2], idle: 0)
+        _ = try put(3, at: 3, rootIdle: 3, childWork: 1)
+        check(3, .connected(live: 1, logOnly: 1), poses: [.review: 1, .work: 1], idle: 0)
+        _ = try put(4, at: 4, rootIdle: 3, sessionIdle: 4, childWork: 1)
+        check(4, .connected(live: 1, logOnly: 1), poses: [.work: 1], idle: 1)
+        _ = try put(5, at: 5, rootIdle: 3, sessionIdle: 4, childWork: 5)
+        check(5, .connected(live: 1, logOnly: 1), poses: [.review: 1, .work: 1], idle: 0)
+
+        let path = try put(6, at: 185, rootIdle: 3, sessionIdle: 4, childWork: 5)
+        check(185, .connected(live: 1, logOnly: 1), poses: [:], idle: 0, unconfirmed: 2)
+        let before = try Data(contentsOf: path)
+        collector.setNativeFeedEnabled(false)
+        check(186, .off, poses: [:], idle: 0, unconfirmed: 2)
+        XCTAssertEqual(try Data(contentsOf: path), before, "Opt-out does not edit the observer or its data")
+        collector.setNativeFeedEnabled(true)
+        check(187, .connected(live: 1, logOnly: 1), poses: [:], idle: 0, unconfirmed: 2)
+        _ = try put(7, at: 188, rootIdle: 3, sessionIdle: 4, childWork: 5, connected: false)
+        check(188, .disconnected(stale: 1), poses: [:], idle: 0, unconfirmed: 2)
+    }
+
     func testStrictDecoderRejectsSchemaDriftDuplicateKeysAndBounds() throws {
         let id = FileIdentity(device: 12, inode: 34)
         let good = document(id)

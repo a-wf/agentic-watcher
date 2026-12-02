@@ -57,11 +57,13 @@ struct PetHeaderButton: View {
                 }
             }
             // One-letter source badge (C Copilot, P Pet); the full source is
-            // in the help text and the button's accessibility label.
+            // in the help text and the button's accessibility label. The
+            // "Copilot" label can be hidden (the source stays in both).
             .overlay(alignment: .bottomLeading) {
                 let shown = rhythm.provenance(presentation: presentation, at: now)
-                if pets.displaySheet != nil, !shown.compactBadge.isEmpty {
-                    PetProvenanceBadge(text: shown.compactBadge, accessibilityText: nil, fontSize: 6.5)
+                let badge = shown.compactBadge(showingCopilot: model.petShowsCopilotBadge)
+                if pets.displaySheet != nil, !badge.isEmpty {
+                    PetProvenanceBadge(text: badge, accessibilityText: nil, fontSize: 6.5)
                 }
             }
             .contentShape(Rectangle())
@@ -91,6 +93,7 @@ struct PetHeaderButton: View {
         .onChange(of: reduceMotion) { _ in observeRhythm(canAnimate: false) }
         .onChange(of: presentation.state) { _ in observeRhythm(canAnimate: canAnimate) }
         .onChange(of: model.petCompletionReactions) { _ in observeRhythm(canAnimate: canAnimate) }
+        .onChange(of: model.petEvidenceWindow) { _ in observeRhythm(canAnimate: canAnimate) }
         // The existing 1 s header timeline only advances time (an unchanged
         // snapshot yields no events): it retires ended cues, hands a held
         // queued reaction over at ambient's cycle end and checks ambient. A frequency
@@ -108,6 +111,7 @@ struct PetHeaderButton: View {
         // Acceptance uses actual arrival time; animation still uses its timeline.
         let date = Date()
         let presentation = Self.presentation(model: model, now: date)
+        let shown = pets.popoverVisible && pets.displaySheet != nil
         rhythm.observe(
             Self.rhythmSnapshot(model: model), factualState: presentation.state,
             statusIsHealth: presentation.isHealth,
@@ -115,11 +119,14 @@ struct PetHeaderButton: View {
             minimumReactionDuration: model.petMinimumReactionDuration,
             ambientInterval: model.petReactionFrequency.ambientInterval,
             decorativeSpacing: model.petReactionFrequency.decorativeSpacing,
-            log: activityLog, idleLease: idleLease
+            log: activityLog, idleLease: idleLease,
+            presentation: presentation, visible: shown
         )
         // The actual scheduler state for the Pets page (nil: not shown).
-        let shown = pets.popoverVisible && pets.displaySheet != nil
-        queueBoard?.updateHeader(shown ? rhythm.rhythm.queueSnapshot(at: date) : nil)
+        queueBoard?.updateHeader(
+            shown ? rhythm.rhythm.queueSnapshot(at: date) : nil,
+            schedule: shown ? rhythm.schedule(presentation: presentation, at: date) : nil
+        )
     }
 
     static func rhythmSnapshot(model: AppModel) -> PetExpressionSnapshot? {
@@ -134,7 +141,8 @@ struct PetHeaderButton: View {
         PetActivityResolver.resolve(
             frame: model.snapshot?.petActivity, generatedAt: model.snapshot?.generatedAt,
             pollIntervalSeconds: model.settings.pollIntervalSeconds, now: now,
-            acknowledgesCompletions: model.petCompletionReactions
+            acknowledgesCompletions: model.petCompletionReactions,
+            evidenceWindow: model.petEvidenceWindow.seconds
         )
     }
 
@@ -176,6 +184,8 @@ struct PetHeaderButton: View {
 /// are never affected.
 struct PetHeaderRhythm {
     private(set) var rhythm = PetVisualRhythm(reportsTransitions: true)
+    /// Presentation history of the header's ongoing Copilot pose.
+    private(set) var tracker = PetPresentationTracker()
 
     var displayedCue: PetVisualAcknowledgment? { rhythm.displayedCue }
     var resumingCue: PetVisualAcknowledgment? { rhythm.resumingCue }
@@ -185,10 +195,76 @@ struct PetHeaderRhythm {
     /// nothing.
     func provenance(presentation: PetActivityPresentation, at date: Date) -> PetShownProvenance {
         if presentation.isHealth { return .none }
-        if let event = rhythm.acknowledgment, event.state(at: date) != nil { return .copilot(.sessionLog) }
-        if let ambient = rhythm.ambient, ambient.state(at: date) != nil { return .pet }
+        if let cover = overlay(at: date) { return cover }
         if presentation.isActivity, let source = presentation.source { return .copilot(source) }
         return .none
+    }
+
+    /// The source of a cue shown instead of the factual row (nil: none).
+    private func overlay(at date: Date) -> PetShownProvenance? {
+        if let event = rhythm.acknowledgment, event.state(at: date) != nil { return .copilot(.sessionLog) }
+        if let ambient = rhythm.ambient, ambient.state(at: date) != nil { return .pet }
+        return nil
+    }
+
+    /// The header's actual animation schedule at `date` (Pets page): the
+    /// Copilot reaction or resting life playing, else the looping Copilot
+    /// pose, the reactions waiting and a resting life paused behind one.
+    /// The header has no walks, mouse cues, Actions or model poses.
+    func schedule(presentation: PetActivityPresentation, at date: Date) -> PetAnimationSchedule {
+        if presentation.isHealth {
+            return PetAnimationSchedule(
+                current: nil, note: "\(presentation.headline): a status row shows; no animation plays."
+            )
+        }
+        let queue = rhythm.queueSnapshot(at: date)
+        let pending = queue.pending.map {
+            PetAnimationSchedule.Pending(
+                row: $0.row, source: .copilot(.sessionLog),
+                title: PetAnimationSchedule.reactionTitle($0.event, row: $0.row),
+                queuedAt: $0.queuedAt, notBefore: $0.notBefore, expiresAt: $0.expiresAt
+            )
+        }
+        let continuous = PetAnimationSchedule.continuous(presentation, since: tracker.shownSince)
+        var current: PetAnimationSchedule.Entry?
+        if let playing = queue.playing {
+            current = .init(
+                row: playing.row, source: .copilot(.sessionLog),
+                title: PetAnimationSchedule.reactionTitle(playing.event, row: playing.row), kind: .finite,
+                startedAt: playing.startedAt, endsAt: playing.endsAt
+            )
+        } else if let ambient = rhythm.ambient, ambient.state(at: date) != nil {
+            current = .init(
+                row: ambient.row, source: .pet, title: Self.ambientTitle(ambient.row), kind: .finite,
+                startedAt: ambient.startedAt,
+                endsAt: rhythm.ambientEffectiveEnd(at: date) ?? ambient.startedAt.addingTimeInterval(ambient.duration)
+            )
+        } else {
+            current = continuous
+        }
+        var paused: [PetAnimationSchedule.Paused] = []
+        if let resuming = rhythm.resumingCue, let playing = queue.playing {
+            let remaining = resuming.startedAt.addingTimeInterval(resuming.duration).timeIntervalSince(playing.endsAt)
+            paused.append(.init(
+                row: resuming.row, source: .pet, title: Self.ambientTitle(resuming.row),
+                note: "continues for about \(Int(max(0, remaining).rounded())) s after the Copilot reaction"
+            ))
+        }
+        return PetAnimationSchedule(
+            current: current, underlying: current?.kind == .finite ? continuous : nil,
+            pending: pending, paused: paused,
+            note: current == nil ? "At rest: \(presentation.headline)." : nil
+        )
+    }
+
+    /// Name of a free pet life cue.
+    static func ambientTitle(_ row: PetAnimationState) -> String {
+        switch row {
+        case .idle: return "Resting animation"
+        case .jumping: return "Spontaneous hop"
+        case .waving: return "Spontaneous wave"
+        default: return "Spontaneous \(row.displayName.lowercased())"
+        }
     }
 
     @MainActor
@@ -200,7 +276,9 @@ struct PetHeaderRhythm {
         decorativeSpacing: TimeInterval = 0,
         log: PetActivityLogStore?,
         idleLease: PetAmbientIdleLease? = nil,
-        random: (ClosedRange<Double>) -> Double = { Double.random(in: $0) }
+        random: (ClosedRange<Double>) -> Double = { Double.random(in: $0) },
+        presentation: PetActivityPresentation? = nil,
+        visible: Bool = true
     ) {
         // One decorative clock for the header: a local-model accent drawn
         // here since the last check (charged to the lease) counts too.
@@ -218,6 +296,21 @@ struct PetHeaderRhythm {
         )
         idleLease?.update(.header, rhythm: rhythm, at: now)
         record(to: log)
+        if let presentation { track(presentation, visible: visible, now: now, log: log) }
+    }
+
+    /// Logs the header's ongoing Copilot pose transitions (shown,
+    /// interrupted, shown again, replaced, ended, hidden) after a check.
+    @MainActor
+    private mutating func track(
+        _ presentation: PetActivityPresentation, visible: Bool, now: Date, log: PetActivityLogStore?
+    ) {
+        let active = presentation.isActivity && !presentation.isHealth ? presentation.state : nil
+        let events = tracker.observe(
+            activeRow: active, source: presentation.source, coveredBy: overlay(at: now),
+            visible: visible, endReason: presentation.restReason, now: now
+        )
+        for event in events { log?.record(event, surface: .header, at: now) }
     }
 
     @MainActor
@@ -226,6 +319,10 @@ struct PetHeaderRhythm {
         rhythm.resetAmbient(at: now, reason: .hidden)
         idleLease?.release(.header)
         record(to: log)
+        let events = tracker.observe(
+            activeRow: nil, source: nil, coveredBy: nil, visible: false, endReason: .hidden, now: now
+        )
+        for event in events { log?.record(event, surface: .header, at: now) }
     }
 
     @MainActor
@@ -336,8 +433,8 @@ struct PetPageView: View {
                 presentation: PetHeaderButton.presentation(model: model, now: context.date),
                 activityLog: activityLog,
                 queue: .init(
-                    desktop: floatingPet.reactionQueueSnapshot(at: context.date),
-                    header: queueBoard?.header, now: context.date
+                    desktop: floatingPet.animationSchedule(at: context.date),
+                    header: queueBoard?.headerSchedule, now: context.date
                 )
             )
         }
@@ -359,8 +456,8 @@ struct PetManagerView: View {
     var queue: QueueState? = nil
 
     struct QueueState {
-        let desktop: PetReactionQueueSnapshot?
-        let header: PetReactionQueueSnapshot?
+        let desktop: PetAnimationSchedule?
+        let header: PetAnimationSchedule?
         let now: Date
     }
     @State private var pendingRemoval: String?
@@ -376,9 +473,7 @@ struct PetManagerView: View {
                 PetActionsSection(floatingPet: floatingPet)
                 if let queue {
                     Divider().overlay(Theme.stroke)
-                    PetReactionQueueSection(
-                        desktop: queue.desktop, header: queue.header, presentation: presentation, now: queue.now
-                    )
+                    PetAnimationScheduleSection(desktop: queue.desktop, header: queue.header, now: queue.now)
                 }
                 if let activityLog {
                     Divider().overlay(Theme.stroke)
@@ -421,7 +516,8 @@ struct PetManagerView: View {
                         .foregroundStyle(Theme.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
                     // Provenance as text (never colour alone): the status
-                    // source and what the desktop pet animates now.
+                    // source and what the desktop pet animates now. Always
+                    // here, also when the on-pet Copilot label is hidden.
                     Text(verbatim: "Status source: \(presentation.source?.label ?? "none") · Desktop pet now: \(floatingPet.isShowing ? floatingPet.shownProvenance(at: Date()).label : "not shown")")
                         .font(.system(size: 10.5))
                         .foregroundStyle(Theme.textSecondary)
@@ -440,6 +536,16 @@ struct PetManagerView: View {
             .toggleStyle(.checkbox)
             .font(.system(size: 11))
             .disabled(pets.isBusy)
+            Toggle("Show the “Copilot” label on the pet", isOn: $model.petShowsCopilotBadge)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11))
+                .help("The small “Copilot” label under the desktop pet and the “C” on the header pet while they show a Copilot animation. Other labels (Pet, Mouse, You, Model) stay.")
+                .accessibilityHint("Off hides only the Copilot source label drawn on the desktop and header pets. The source is still listed on this page, in the header pet's help text and for VoiceOver.")
+            if !model.petShowsCopilotBadge {
+                note("The Copilot label is hidden on the pets; the source of every animation is still listed on this page (Desktop pet now, Animation schedule, history) and in the header pet's help and VoiceOver text.")
+            }
+            evidenceWindowControl
+            PetObserverSection(model: model)
             VStack(alignment: .leading, spacing: 4) {
                 Text("Resting life frequency").font(.system(size: 11))
                 HStack(spacing: 8) {
@@ -516,6 +622,29 @@ struct PetManagerView: View {
         }
     }
 
+    // MARK: Evidence window
+
+    private var evidenceWindowControl: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text("Copilot evidence window").font(.system(size: 11))
+                Picker("Copilot evidence window", selection: $model.petEvidenceWindow) {
+                    ForEach(PetEvidenceWindow.allCases) { window in
+                        Text(verbatim: window.label)
+                            .accessibilityLabel(window.spelled)
+                            .tag(window)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .accessibilityLabel("Copilot evidence window")
+                .accessibilityValue(model.petEvidenceWindow.spelled)
+            }
+            note("A Copilot animation (Work, Review, Plan/Test) keeps looping only while its session or helper produced a new turn or tool start within this window (default 3 min). After that the pet rests and the status says “Activity unconfirmed” — never idle: no idle was reported, and a long silent task may still be running. Any new activity starts it again at once, and an idle reported by the native observer ends that session's work at once (other sessions keep their own state). This is a freshness limit checked every second (header) and every 5 s (desktop) and on each watcher pass, not a scan interval. An open question (Input requested) stays while the observer reports it open.")
+        }
+    }
+
     // MARK: Desktop pet
 
     private var desktopControls: some View {
@@ -553,11 +682,11 @@ struct PetManagerView: View {
             .font(.system(size: 11))
             .accessibilityHint(model.petReactionFrequency.wandersOften
                 ? "At Frequent, the desktop pet comes alive every 6 to 10 seconds: about half the time a short walk left or right near its spot, otherwise its resting animation, also while Copilot works."
-                : "The desktop pet slowly walks a short way left and right while Copilot is idle.")
+                : "The desktop pet slowly walks a short way left and right while no Copilot activity is shown (idle, or activity unconfirmed within the evidence window).")
             if floatingPet.roams {
                 note(model.petReactionFrequency.wandersOften
                      ? "At Frequent it comes alive every 6–10 seconds: about half the time a short walk near its spot, otherwise its resting animation, also while Copilot works. This is not activity; reactions to fresh activity come first. Pauses while the watcher is starting, stale or paused, during imports, while you point at or drag it, while hidden, and with Reduce Motion."
-                     : "Walks a short way while Copilot is idle. Pauses during activity, imports, while you point at or drag it, while hidden, and with Reduce Motion.")
+                     : "Walks a short way while no Copilot activity is shown (idle, or unconfirmed within the evidence window — which is not idle). Pauses during activity, imports, while you point at or drag it, while hidden, and with Reduce Motion.")
                 Stepper(
                     value: Binding(
                         get: { floatingPet.minimumWalkDuration },

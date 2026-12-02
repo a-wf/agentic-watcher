@@ -61,6 +61,96 @@ final class PetContinuityC1Tests: XCTestCase {
         XCTAssertEqual(status.source, .sessionLog, "a fresh transport is not live evidence for a log-only actor")
     }
 
+    func testEvidenceWindowExpiresEachActorIndependentlyAndOnlyNewWorkResumesItsPose() {
+        XCTAssertEqual(PetEvidenceWindow.standard, .threeMinutes)
+        XCTAssertEqual(PetEvidenceWindow.allCases.map(\.rawValue).sorted(), [60, 180, 300])
+        for window in [60.0, 180, 300] {
+            var a = PetSessionActivityMarks(rootWork: date(0), childActors: [
+                .init(role: .review, work: date(1)), .init(role: .planTest, work: date(10))
+            ])
+            PetNativeSessionMarks(rootWork: date(0)).apply(to: &a)
+            let b = PetSessionActivityMarks(rootWork: date(20))
+            func frame() -> PetActivityFrame {
+                .init(sessions: [a, b], ingestionPaused: false)
+            }
+            func presentation(at time: TimeInterval) -> PetActivityPresentation {
+                PetActivityResolver.resolve(frame: frame(), generatedAt: date(time), pollIntervalSeconds: 5,
+                                            now: date(time), evidenceWindow: window)
+            }
+            XCTAssertEqual(frame().summary(now: date(window), freshness: window).poses,
+                           [.review: 1, .planTest: 1, .work: 1], "A's root expires without aging B's root")
+            XCTAssertEqual(presentation(at: window + 0.999).state, .review)
+            XCTAssertEqual(presentation(at: window + 1).state, .waiting)
+            XCTAssertEqual(presentation(at: window + 10).state, .running)
+            let expired = presentation(at: window + 20)
+            XCTAssertTrue(expired.isUnconfirmed)
+            XCTAssertFalse(expired.isActivity)
+            XCTAssertFalse(expired.isHealth)
+            XCTAssertEqual(expired.state, .idle, "The rest sprite does not claim idle")
+            XCTAssertEqual(frame().summary(now: date(window + 20), freshness: window).count(.idle), 0)
+
+            PetNativeSessionMarks(rootOpening: date(window + 21)).apply(to: &a)
+            XCTAssertFalse(presentation(at: window + 21).isActivity, "Session resume alone is not a turn or tool start")
+            var newWork = PetNativeSessionMarks()
+            newWork.children["0"] = .init(role: .review, work: date(window + 22))
+            newWork.apply(to: &a)
+            let resumed = presentation(at: window + 22)
+            XCTAssertTrue(resumed.isActivity)
+            XCTAssertEqual(resumed.state, .review)
+            XCTAssertEqual(resumed.source, .nativeLive)
+            XCTAssertEqual(resumed.confirmedUntil, date(2 * window + 22))
+            XCTAssertEqual(frame().summary(now: date(window + 22), freshness: window).poses, [.review: 1])
+        }
+    }
+
+    func testUnclassifiedRecentEvidenceDoesNotClaimVerifiedIdle() {
+        let frame = PetActivityFrame(sessions: [.init(latestEvent: date(1))], ingestionPaused: false)
+        let now = date(2)
+        XCTAssertEqual(frame.summary(now: now, freshness: 180).count(.unknown), 1)
+        XCTAssertEqual(frame.summary(now: now, freshness: 180).count(.idle), 0)
+        let rest = PetActivityResolver.resolve(
+            frame: frame, generatedAt: now, pollIntervalSeconds: 5, now: now, evidenceWindow: 180
+        )
+        XCTAssertFalse(rest.isActivity)
+        XCTAssertEqual(rest.state, .idle)
+        XCTAssertNotEqual(rest.headline, "Idle", "A truthful rest status must not promote unknown evidence to idle")
+    }
+
+    func testLeadingPoseExpiresAtNewestLiveEvidenceForThatPoseOnly() {
+        var a = PetSessionActivityMarks(rootWork: date(42), childActors: [
+            .init(role: .review, work: date(1)),
+            .init(role: .review, work: date(10)),
+            .init(role: .planTest, work: date(40))
+        ])
+        var b = PetSessionActivityMarks(rootWork: date(44), childActors: [.init(role: .review, work: date(23))])
+        func presentation(_ offset: TimeInterval) -> PetActivityPresentation {
+            PetActivityResolver.resolve(
+                frame: .init(sessions: [a, b], ingestionPaused: false), generatedAt: date(offset),
+                pollIntervalSeconds: 5, now: date(offset), evidenceWindow: 60
+            )
+        }
+        XCTAssertEqual(presentation(45).state, .review)
+        XCTAssertEqual(presentation(45).confirmedUntil, date(83), "Newer testing and root work cannot extend Review")
+        PetNativeSessionMarks(sessionIdle: date(46)).apply(to: &b)
+        XCTAssertEqual(presentation(46).state, .review, "B's idle does not end A's Review")
+        XCTAssertEqual(presentation(46).confirmedUntil, date(70), "B's ended actor no longer extends Review")
+        var reviewCompleted = PetNativeSessionMarks()
+        reviewCompleted.children["1"] = .init(role: .review, end: date(47))
+        reviewCompleted.apply(to: &a)
+        XCTAssertEqual(presentation(47).state, .review)
+        XCTAssertEqual(presentation(47).confirmedUntil, date(61), "The older still-active Review actor remains")
+        XCTAssertEqual(presentation(60.999).state, .review)
+        XCTAssertEqual(presentation(61).state, .waiting)
+        XCTAssertEqual(presentation(61).confirmedUntil, date(100), "Plan/Test takes over with its own deadline")
+        XCTAssertEqual(presentation(100).state, .running)
+        XCTAssertEqual(presentation(100).confirmedUntil, date(102), "Work has its own deadline; B is still idle")
+        let rest = presentation(108)
+        XCTAssertTrue(rest.isUnconfirmed)
+        XCTAssertFalse(rest.isActivity)
+        XCTAssertNil(rest.confirmedUntil)
+        XCTAssertNotEqual(rest.headline, "Idle")
+    }
+
     private func offer(
         _ rhythm: inout PetVisualRhythm, at time: TimeInterval, tokens: [UInt64] = [],
         enabled: Bool = true, held: Bool = false, minimum: TimeInterval = 5

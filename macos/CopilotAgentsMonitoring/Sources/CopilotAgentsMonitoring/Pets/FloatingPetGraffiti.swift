@@ -25,6 +25,13 @@ import SwiftUI
 //   request for the user's action. No source provides one yet, so nothing
 //   produces it today: never with Wave (a spontaneous gesture, live or
 //   previewed), never as a false alert.
+// One map for every origin (`PetCueMark.forRow`): the drawing follows the
+// row actually shown, whether a Copilot reaction, the ongoing Copilot pose
+// (Work, Review, Plan/Test or Input requested loop with their laptop,
+// magnifier or bubble while no cue covers them), the user's Actions or
+// mouse, a local-model pose or free pet life. One drawing at a time: a
+// cue's drawing replaces the pose's while the cue shows, and the pose's
+// returns only with the pose (never stale, never duplicated).
 // None for walks, rest, an Idle life or health rows; the factual
 // scope accent of the local-model `focus` expression is separate and
 // unchanged. Drawn inside the panel bounds (so the transparent panel never
@@ -64,6 +71,25 @@ enum PetCueMark: String, Equatable, CaseIterable {
         }
     }
 
+    /// Drawing for any row actually shown, whatever its origin (Copilot
+    /// reaction or ongoing pose, Actions, mouse, local model, free pet life):
+    /// Running → laptop, Review → magnifier, Waiting → bubble (a posture),
+    /// Jumping → stars, Waving → greeting strokes, Failed → Oops splashes;
+    /// none for Idle and the run rows. The same as `forReaction`,
+    /// `forPreview` and `forGesture` wherever those apply; never the
+    /// attention mark.
+    static func forRow(_ row: PetAnimationState) -> PetCueMark? {
+        switch row {
+        case .running: return .work
+        case .review: return .review
+        case .waiting: return .wait
+        case .jumping: return .celebrate
+        case .waving: return .greeting
+        case .failed: return .oops
+        case .idle, .runningLeft, .runningRight: return nil
+        }
+    }
+
     /// Drawing for a spontaneous ambient gesture row (an Idle life: none).
     static func forGesture(_ row: PetAnimationState) -> PetCueMark? {
         switch row {
@@ -88,12 +114,16 @@ enum PetCueMark: String, Equatable, CaseIterable {
 }
 
 /// Shows the mark of the cue visible now (the event/preview cue, else a
-/// held pose once it starts). Oops adds only finite swap dates, not a timer.
+/// held pose once it starts), else the drawing of the looping row itself
+/// (`base`, the ongoing Copilot pose) while no cue shows. Oops adds only
+/// finite swap dates, not a timer.
 struct FloatingPetGraffitiLayer: View {
     let cue: PetVisualAcknowledgment?
     let mark: PetCueMark?
     let resuming: PetVisualAcknowledgment?
     let resumingMark: PetCueMark?
+    /// Drawing of the looping row under the cues (nil: none).
+    var base: PetCueMark? = nil
 
     var body: some View {
         TimelineView(.explicit(Self.dates(cue: cue, mark: mark, resuming: resuming, resumingMark: resumingMark))) { context in
@@ -102,6 +132,9 @@ struct FloatingPetGraffitiLayer: View {
                     mark: shown.mark,
                     oopsSwapped: Int((max(0, context.date.timeIntervalSince(shown.cue.startedAt)) + 0.000001) / Self.swapInterval) % 2 == 1
                 )
+            } else if let base, !Self.cueShows(cue: cue, resuming: resuming, at: context.date) {
+                // The looping row shows (no cue covers it): its own drawing.
+                PetGraffitiDrawing(mark: base)
             }
         }
         .allowsHitTesting(false)
@@ -126,6 +159,11 @@ struct FloatingPetGraffitiLayer: View {
             }
             return dates
         }.sorted()
+    }
+
+    /// A cue (with or without a drawing) covers the looping row at `date`.
+    static func cueShows(cue: PetVisualAcknowledgment?, resuming: PetVisualAcknowledgment?, at date: Date) -> Bool {
+        (cue?.state(at: date) != nil) || (resuming?.state(at: date) != nil)
     }
 
     static func visibleCue(

@@ -43,6 +43,8 @@ public final class CollectorService: @unchecked Sendable {
     private var watchMode: WatchMode = .starting
     private var started = false
     private var scanCompletions: [@Sendable (ScanCompletion) -> Void] = []
+    /// The app's native observer choice, applied to every collector.
+    private var nativeFeedEnabled = true
 
     public convenience init(
         settings: MonitorSettings,
@@ -83,6 +85,7 @@ public final class CollectorService: @unchecked Sendable {
             guard !started else { return }
             started = true
             collector = collectorFactory(settings, storeLocation)
+            collector?.setNativeFeedEnabled(nativeFeedEnabled)
             scheduleTimer()
             enqueuePass()
         }
@@ -118,6 +121,18 @@ public final class CollectorService: @unchecked Sendable {
             settings = newSettings
             collector?.update(settings: newSettings)
             if intervalChanged { scheduleTimer() }
+            enqueuePass()
+        }
+    }
+
+    /// Uses (or ignores) the optional native observer feed from the next
+    /// pass on; a pass follows at once. Never installs, starts or contacts
+    /// the observer.
+    public func setNativeFeedEnabled(_ enabled: Bool) {
+        queue.async { [self] in
+            guard enabled != nativeFeedEnabled else { return }
+            nativeFeedEnabled = enabled
+            collector?.setNativeFeedEnabled(enabled)
             enqueuePass()
         }
     }
