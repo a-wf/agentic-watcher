@@ -8,15 +8,16 @@ import SwiftUI
 
 /// Footnote shared by the canonical Agents-tab usage views.
 enum AccountingCopy {
-    static let basis = "Usage records (session.usage_record), the same accounting as the header and the Tokens tab."
-    static let tokens = "Tokens = input + output; cache and reasoning are part of those counts, never added again. * = only some calls reported the field; — = not reported."
-    static let unavailable = "Usage records unavailable: stored aggregates could not be read."
-    static let loading = "Loading usage records…"
+    static var basis: String { L("Usage records (session.usage_record), the same accounting as the header and the Tokens tab.") }
+    static var tokens: String { L("Tokens = input + output; cache and reasoning are part of those counts, never added again. * = only some calls reported the field; — = not reported.") }
+    static var unavailable: String { L("Usage records unavailable: stored aggregates could not be read.") }
+    static var loading: String { L("Loading usage records…") }
 }
 
 /// Today (usage-record basis): exactly the header's Today and the Tokens
 /// tab's Day projection of the same frame.
 struct TodayUsageCard: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let frame: AccountingFrame?
     let unavailable: Bool
     /// Keys of the sessions listed on the Agents tab. Usage of other
@@ -26,7 +27,7 @@ struct TodayUsageCard: View {
     var body: some View {
         Card {
             VStack(alignment: .leading, spacing: 10) {
-                SectionTitle(text: "Today", trailing: "usage records")
+                SectionTitle(text: L("Today"), trailing: L("usage records"))
                 if let frame {
                     content(frame.today, frame: frame)
                 } else {
@@ -44,7 +45,7 @@ struct TodayUsageCard: View {
     private func content(_ usage: TokenUsageSnapshot, frame: AccountingFrame) -> some View {
         AccountingLaneNote(lane: usage.lane)
         if usage.totals.calls == 0 {
-            Text(verbatim: usage.hasAnyData ? "No usage records today." : "No usage records retained yet.")
+            Text(verbatim: usage.hasAnyData ? L("No usage records today.") : L("No usage records retained yet."))
                 .font(.system(size: 11, design: .rounded))
                 .foregroundStyle(Theme.textSecondary)
         } else {
@@ -63,7 +64,7 @@ struct TodayUsageCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        Text(verbatim: "Updated \(Format.dateTime(frame.generatedAt))")
+        Text(verbatim: L("Updated {0}", Format.dateTime(frame.generatedAt)))
             .font(.system(size: 9.5, design: .rounded))
             .foregroundStyle(Theme.textTertiary)
     }
@@ -79,12 +80,13 @@ struct TodayUsageCard: View {
             sessions += 1
         }
         guard sessions > 0, counts.calls > 0 else { return nil }
-        return "\(TokenFormat.calls(counts.calls)) (\(TokenFormat.compact(counts.displayedTokens)) tokens) today came from \(Format.counted(sessions, "session")) not listed above; they are included in Today's totals and not assigned to a listed session."
+        return L("{0} ({1} tokens) today came from {2} not listed above; they are included in Today's totals and not assigned to a listed session.", TokenFormat.calls(counts.calls), TokenFormat.compact(counts.displayedTokens), Format.counted(sessions, "session"))
     }
 }
 
 /// Loading / unavailable state for a missing frame.
 struct AccountingPlaceholder: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let unavailable: Bool
 
     var body: some View {
@@ -106,6 +108,7 @@ struct AccountingPlaceholder: View {
 
 /// Lane progress/health, worded exactly as on the Tokens tab.
 struct AccountingLaneNote: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let lane: TokenLaneStatus
 
     var body: some View {
@@ -125,6 +128,7 @@ struct AccountingLaneNote: View {
 /// Tokens (input + output), input, output, calls and cost with the Tokens
 /// tab's formatters and qualifiers.
 struct AccountingTotals: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let counts: TokenCounts
     let cost: CostEstimate
     let updatingBilling: Bool
@@ -133,12 +137,12 @@ struct AccountingTotals: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 14) {
-                figure("tokens", TokenFormat.grouped(counts.displayedTokens), tint: Theme.measured)
-                figure("in", Format.stat(counts.input, facts: counts.calls), tint: Theme.textPrimary)
-                figure("out", Format.stat(counts.output, facts: counts.calls), tint: Theme.textPrimary)
+                figure(L("tokens"), TokenFormat.grouped(counts.displayedTokens), tint: Theme.measured)
+                figure(L("in"), Format.stat(counts.input, facts: counts.calls), tint: Theme.textPrimary)
+                figure(L("out"), Format.stat(counts.output, facts: counts.calls), tint: Theme.textPrimary)
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(TokenFormat.grouped(counts.displayedTokens)) tokens, input \(Format.statAccessibility(counts.input, facts: counts.calls)), output \(Format.statAccessibility(counts.output, facts: counts.calls))")
+            .accessibilityLabel(L("{0} tokens, input {1}, output {2}", TokenFormat.grouped(counts.displayedTokens), Format.statAccessibility(counts.input, facts: counts.calls), Format.statAccessibility(counts.output, facts: counts.calls)))
             HStack(spacing: 6) {
                 Text(verbatim: TokenFormat.calls(counts.calls))
                 Text(verbatim: "·").foregroundStyle(Theme.textTertiary)
@@ -150,12 +154,12 @@ struct AccountingTotals: View {
                         .foregroundStyle(Theme.textTertiary)
                 }
                 if updatingBilling && !cost.isExact {
-                    Chip(text: "Updating billing…", symbol: "arrow.triangle.2.circlepath", tint: Theme.open)
-                        .help("Older usage records are being re-read for Copilot billed amounts; until then they are estimated.")
+                    Chip(text: L("Updating billing…"), symbol: "arrow.triangle.2.circlepath", tint: Theme.open)
+                        .help(L("Older usage records are being re-read for Copilot billed amounts; until then they are estimated."))
                 }
                 if counts.calls > 0 && !counts.isComplete {
-                    Chip(text: "Partial", symbol: "circle.lefthalf.filled", tint: Theme.warning)
-                        .help("Some usage records did not report input or output tokens; those calls add only what they reported.")
+                    Chip(text: L("Partial"), symbol: "circle.lefthalf.filled", tint: Theme.warning)
+                        .help(L("Some usage records did not report input or output tokens; those calls add only what they reported."))
                 }
             }
             .font(.system(size: compact ? 10.5 : 11, design: .rounded))
@@ -181,6 +185,7 @@ struct AccountingTotals: View {
 
 /// One (provider, model) usage-record row: tokens and cost.
 struct AccountingModelRow: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let row: TokenModelRow
 
     var body: some View {
@@ -189,7 +194,7 @@ struct AccountingModelRow: View {
                 .imageScale(.small)
                 .foregroundStyle(Theme.measured)
                 .accessibilityHidden(true)
-            Text(verbatim: row.model.isEmpty ? "model not reported" : TokenFormat.modelName(row.model))
+            Text(verbatim: row.model.isEmpty ? L("model not reported") : TokenFormat.modelName(row.model))
                 .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                 .foregroundStyle(row.model.isEmpty ? Theme.textTertiary : Theme.textPrimary)
                 .lineLimit(1)
@@ -201,7 +206,7 @@ struct AccountingModelRow: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 4)
-            Text(verbatim: "\(TokenFormat.compact(row.counts.displayedTokens)) tok · \(TokenFormat.calls(row.counts.calls)) · \(TokenFormat.costShort(row.cost))")
+            Text(verbatim: L("{0} tok · {1} · {2}", TokenFormat.compact(row.counts.displayedTokens), TokenFormat.calls(row.counts.calls), TokenFormat.costShort(row.cost)))
                 .font(.system(size: 10.5, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(Theme.textSecondary)
@@ -214,6 +219,7 @@ struct AccountingModelRow: View {
 /// Usage-record tokens for the last 14 local days (oldest first); the last
 /// day is exactly Today. Selecting a day shows its counts, cost and models.
 struct AccountingHistoryStrip: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let frame: AccountingFrame?
     let unavailable: Bool
     @State private var selectedDay: Date?
@@ -221,7 +227,7 @@ struct AccountingHistoryStrip: View {
     var body: some View {
         Card {
             VStack(alignment: .leading, spacing: 8) {
-                SectionTitle(text: "Usage records · last \(AccountingFrame.historyDays) days", trailing: "tokens, local days")
+                SectionTitle(text: L("Usage records · last {0} days", AccountingFrame.historyDays), trailing: L("tokens, local days"))
                 if let frame {
                     content(frame)
                 } else {
@@ -236,8 +242,8 @@ struct AccountingHistoryStrip: View {
         let days = frame.history
         if !days.contains(where: { $0.counts.calls > 0 }) {
             Text(verbatim: frame.today.hasAnyData
-                 ? "No usage records in the last \(AccountingFrame.historyDays) days."
-                 : "No usage records retained yet.")
+                 ? L("No usage records in the last {0} days.", AccountingFrame.historyDays)
+                 : L("No usage records retained yet."))
                 .font(.system(size: 11, design: .rounded))
                 .foregroundStyle(Theme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -275,22 +281,22 @@ struct AccountingHistoryStrip: View {
                     .overlay(RoundedRectangle(cornerRadius: 4).stroke(selectedDay == day.day ? Theme.measured : Color.clear))
                     .help(summary(day))
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("\(day.day.formatted(date: .abbreviated, time: .omitted)): \(summary(day))")
-                    .accessibilityHint("Show day details")
+                    .accessibilityLabel("\(Format.date(day.day)): \(summary(day))")
+                    .accessibilityHint(L("Show day details"))
                     .accessibilityAddTraits(selectedDay == day.day ? .isSelected : [])
                 }
             }
-            Text("Select a day for details · — no usage records · * partial")
+            Text(L("Select a day for details · — no usage records · * partial"))
                 .font(.system(size: 9.5, design: .rounded))
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
             if let day = days.first(where: { $0.day == selectedDay }) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: day.day.formatted(date: .complete, time: .omitted))
+                    Text(verbatim: Format.date(day.day, style: .complete))
                         .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
                     if day.counts.calls == 0 {
-                        Text("No usage records")
+                        Text(L("No usage records"))
                             .font(.system(size: 10.5, design: .rounded))
                             .foregroundStyle(Theme.textTertiary)
                     } else {
@@ -313,14 +319,15 @@ struct AccountingHistoryStrip: View {
     }
 
     private func summary(_ day: AccountingDay) -> String {
-        guard day.counts.calls > 0 else { return "No usage records" }
-        return "\(TokenFormat.grouped(day.counts.displayedTokens)) tokens (input \(Format.stat(day.counts.input, facts: day.counts.calls)), output \(Format.stat(day.counts.output, facts: day.counts.calls))) · \(TokenFormat.calls(day.counts.calls)) · \(TokenFormat.cost(day.cost))"
+        guard day.counts.calls > 0 else { return L("No usage records") }
+        return L("{0} tokens (input {1}, output {2}) · {3} · {4}", TokenFormat.grouped(day.counts.displayedTokens), Format.stat(day.counts.input, facts: day.counts.calls), Format.stat(day.counts.output, facts: day.counts.calls), TokenFormat.calls(day.counts.calls), TokenFormat.cost(day.cost))
     }
 }
 
 /// One listed session's Today usage records (exact session key lookup in
 /// the shared frame, uncapped), shown in the session's details.
 struct SessionTodayUsageView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     /// `nil`: no usage records today for this session (when `frameState`
     /// is `.available`).
     let usage: SessionTokenUsage?
@@ -329,7 +336,7 @@ struct SessionTodayUsageView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Today · usage records")
+            Text(L("Today · usage records"))
                 .font(.system(size: 10, weight: .semibold, design: .rounded))
                 .foregroundStyle(Theme.textTertiary)
             switch frameState {
@@ -349,7 +356,7 @@ struct SessionTodayUsageView: View {
                         AccountingModelRow(row: row)
                     }
                 } else {
-                    Text("No usage records today for this session.")
+                    Text(L("No usage records today for this session."))
                         .font(.system(size: 10.5, design: .rounded))
                         .foregroundStyle(Theme.textTertiary)
                 }
@@ -370,6 +377,7 @@ enum SessionAccountingState: Equatable {
 /// unmatched measured usage. Collapsed by default; never added to Today,
 /// the history, session usage, the header or the Tokens tab.
 struct UsageDiagnosticsCard: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let snapshot: MonitorSnapshot
     @State private var expanded = false
 
@@ -377,7 +385,7 @@ struct UsageDiagnosticsCard: View {
         Card {
             DisclosureGroup(isExpanded: $expanded) {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Diagnostics only. These sources are not usage records: they are shown for comparison, never added to Today, history, session usage, the header or the Tokens tab, and may not match them.")
+                    Text(L("Diagnostics only. These sources are not usage records: they are shown for comparison, never added to Today, history, session usage, the header or the Tokens tab, and may not match them."))
                         .font(.system(size: 9.5))
                         .foregroundStyle(Theme.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -389,7 +397,7 @@ struct UsageDiagnosticsCard: View {
                 }
                 .padding(.top, 6)
             } label: {
-                Text("Diagnostics · other usage sources (not in totals)")
+                Text(L("Diagnostics · other usage sources (not in totals)"))
                     .font(.system(size: 11, weight: .medium, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
             }

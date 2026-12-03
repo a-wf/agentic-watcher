@@ -68,6 +68,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model: model, pets: pets, floatingPet: floatingPet, expressions: expressions, activityLog: activityLog,
             idleLease: idleLease
         )
+        // Packaged app only: places the bundled Copilot CLI observer files
+        // once (off the main thread; never runs them or changes CLI settings).
+        CopilotObserverDeploymentController.shared.start()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

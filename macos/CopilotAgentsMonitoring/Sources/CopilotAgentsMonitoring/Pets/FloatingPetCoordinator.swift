@@ -20,7 +20,9 @@ struct FloatingPetActivitySource {
     /// Selected minimum spacing between decorative starts (15/8/6 s; never
     /// applied to Copilot activity or reactions); 0 by default.
     var decorativeSpacing: @MainActor () -> TimeInterval = { 0 }
-    /// The user shows the "Copilot" source label on the pet (on by default).
+    /// The user shows the pet's origin badges (on by default). One setting
+    /// for every source (Copilot · Live/Log, Pet, Mouse, You, Model); the
+    /// historic name is kept for the existing injection seams.
     var showsCopilotBadge: @MainActor () -> Bool = { true }
 
     @MainActor
@@ -41,7 +43,7 @@ struct FloatingPetActivitySource {
             ambientInterval: { [weak model] in model?.petReactionFrequency.ambientInterval },
             wandersOften: { [weak model] in model?.petReactionFrequency.wandersOften ?? false },
             decorativeSpacing: { [weak model] in model?.petReactionFrequency.decorativeSpacing ?? 15 },
-            showsCopilotBadge: { [weak model] in model?.petShowsCopilotBadge ?? true }
+            showsCopilotBadge: { [weak model] in model?.petShowsOriginBadges ?? true }
         )
     }
 }
@@ -226,8 +228,9 @@ final class FloatingPetContent: ObservableObject {
     /// What the pet animates now, for its small visible and accessible
     /// source badge (Copilot · Live/Log, Pet, Mouse, You, Model; none at rest).
     @Published fileprivate(set) var provenance: PetShownProvenance = .none
-    /// The user shows the "Copilot" label in that badge (other sources are
-    /// always labelled; the Pets page always lists the source).
+    /// The user shows origin badges at all (one setting for every source;
+    /// historic name). The Pets page, help and accessibility text always
+    /// name the source.
     @Published fileprivate(set) var showsCopilotBadge = true
     /// Drawing for the looping row `state` itself (the ongoing Copilot
     /// pose: Work laptop, Review magnifier, Wait bubble), shown only while
@@ -1937,11 +1940,11 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             current = nil
         } else if let manual = manualAction, manual.isPlaying(at: date) {
             current = .init(
-                row: manual.row, source: .actions, title: "Action: \(manual.row.displayName)", kind: .finite,
+                row: manual.row, source: .actions, title: L("Action: {0}", LD(manual.row.displayName)), kind: .finite,
                 startedAt: manual.startedAt, endsAt: manual.endsAt
             )
         } else if let oops = interactionCue, oops.state(at: date) != nil {
-            current = finite(oops, .mouse, "Oops (your clicks)")
+            current = finite(oops, .mouse, L("Oops (your clicks)"))
         } else if let pointer = pointerCue, Self.pointerCueIsPlaying(pointer, at: date) {
             current = finite(pointer, .mouse, Self.pointerCueTitle(pointer.row))
         } else if let playing = queue.playing {
@@ -1951,17 +1954,17 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
                 startedAt: playing.startedAt, endsAt: playing.endsAt
             )
         } else if let model = modelCue, model.cue.state(at: date) != nil {
-            current = finite(model.cue, .localModel, "Local-model pose: \(model.animation.rawValue)")
+            current = finite(model.cue, .localModel, L("Local-model pose: {0}", model.animation.rawValue))
         } else if let run = follow.locomotion {
             current = .init(
-                row: run.animationState, source: .mouse, title: "Running after your pointer", kind: .locomotion,
-                endNote: "until it is near the pointer or something pauses it"
+                row: run.animationState, source: .mouse, title: L("Running after your pointer"), kind: .locomotion,
+                endNote: L("until it is near the pointer or something pauses it")
             )
         } else if let walk = roam.locomotion {
             current = .init(
-                row: walk.animationState, source: .pet, title: "Walk (spontaneous)", kind: .locomotion,
+                row: walk.animationState, source: .pet, title: L("Walk (spontaneous)"), kind: .locomotion,
                 startedAt: walkStartedAt,
-                endNote: "about \(Int(roam.walkDuration.rounded())) s of walking planned, until it reaches its spot"
+                endNote: L("about {0} s of walking planned, until it reaches its spot", Int(roam.walkDuration.rounded()))
             )
         } else if let ambient = rhythm.ambient, ambient.state(at: date) != nil {
             // Its effective end: a waiting reaction takes over at the cycle
@@ -1987,13 +1990,13 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
         func limit(_ since: Date?) -> Date? { since?.addingTimeInterval(PetVisualRhythm.maxQueueResidence) }
         if let waiting = pendingAction {
             pending.append(.init(
-                row: waiting.row, source: .actions, title: "Action: \(waiting.row.displayName)",
+                row: waiting.row, source: .actions, title: L("Action: {0}", LD(waiting.row.displayName)),
                 queuedAt: pendingActionSince, notBefore: waiting.startsAt, expiresAt: limit(pendingActionSince)
             ))
         }
         if let at = pendingOopsAt {
             pending.append(.init(
-                row: .failed, source: .mouse, title: "Oops (your clicks)", queuedAt: pendingOopsSince,
+                row: .failed, source: .mouse, title: L("Oops (your clicks)"), queuedAt: pendingOopsSince,
                 notBefore: at, expiresAt: limit(pendingOopsSince)
             ))
         }
@@ -2007,12 +2010,12 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             switch cue.kind {
             case .action(let action):
                 pending.append(.init(
-                    row: action, source: .actions, title: "Action: \(action.displayName)",
+                    row: action, source: .actions, title: L("Action: {0}", LD(action.displayName)),
                     queuedAt: cue.since, expiresAt: limit(cue.since)
                 ))
             case .oops:
                 pending.append(.init(
-                    row: .failed, source: .mouse, title: "Oops (your clicks)",
+                    row: .failed, source: .mouse, title: L("Oops (your clicks)"),
                     queuedAt: cue.since, expiresAt: limit(cue.since)
                 ))
             case .pointer(let pointer):
@@ -2026,7 +2029,7 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             // It starts at its held start or not at all; its request's
             // freshness limit is the latest it could ever start.
             pending.append(.init(
-                row: model.cue.row, source: .localModel, title: "Local-model pose: \(model.animation.rawValue)",
+                row: model.cue.row, source: .localModel, title: L("Local-model pose: {0}", model.animation.rawValue),
                 notBefore: model.cue.startedAt, expiresAt: model.freshUntil
             ))
         }
@@ -2035,35 +2038,38 @@ final class FloatingPetCoordinator: ObservableObject, FloatingPetInteraction, Pe
             let remaining = resuming.startedAt.addingTimeInterval(resuming.duration).timeIntervalSince(playing.endsAt)
             paused.append(.init(
                 row: resuming.row, source: .pet, title: PetHeaderRhythm.ambientTitle(resuming.row),
-                note: "continues for about \(Int(max(0, remaining).rounded())) s after the Copilot reaction"
+                note: L("continues for about {0} s after the Copilot reaction", Int(max(0, remaining).rounded()))
             ))
         }
         if isWalking, roamTick == nil {
             paused.append(.init(
-                row: roam.facing.animationState, source: .pet, title: "Walk (spontaneous)",
-                note: "paused; continues to the same spot when wandering may run again"
+                row: roam.facing.animationState, source: .pet, title: L("Walk (spontaneous)"),
+                note: L("paused; continues to the same spot when wandering may run again")
             ))
         }
         var next: String?
         if roamTick != nil, case .resting(let until?) = roam.phase, until > date {
             let wait = PetAnimationScheduleSection.seconds(until.timeIntervalSince(date))
             next = companionLife
-                ? "Next free-life chance in about \(wait) (a walk or a resting animation, drawn only then)."
-                : "Next walk attempt in about \(wait) (only if there is room then)."
+                ? L("Next free-life chance in about {0} (a walk or a resting animation, drawn only then).", wait)
+                : L("Next walk attempt in about {0} (only if there is room then).", wait)
         }
         let finiteNow = current.map { $0.kind != .continuous } ?? false
         return PetAnimationSchedule(
             current: current, underlying: finiteNow ? continuous : nil, pending: pending, paused: paused,
             next: health ? nil : next,
             note: health
-                ? "\(statusPresentation?.headline ?? "Status"): a status row shows; no animation plays\(pending.isEmpty ? "." : " (the waiting ones start after it, if still valid).")"
-                : (current == nil ? "At rest: \(statusPresentation?.headline ?? "no activity")." : nil)
+                ? (pending.isEmpty
+                   ? L("{0}: a status row shows; no animation plays.", statusPresentation.map { LD($0.headline) } ?? L("Status"))
+                   : L("{0}: a status row shows; no animation plays (the waiting ones start after it, if still valid).",
+                       statusPresentation.map { LD($0.headline) } ?? L("Status")))
+                : (current == nil ? L("At rest: {0}.", statusPresentation.map { LD($0.headline) } ?? L("no activity")) : nil)
         )
     }
 
     /// Plain name of the user's pointer cue.
     static func pointerCueTitle(_ row: PetAnimationState) -> String {
-        row == .waving ? "Wave (your pointer on the pet)" : "Jump (your double-click)"
+        row == .waving ? L("Wave (your pointer on the pet)") : L("Jump (your double-click)")
     }
 
     private func applyDisplayedState() {
@@ -2964,14 +2970,14 @@ extension FloatingPetCoordinator {
         if let reason = actionSuppressionReason() { return .unavailable(reason) }
         // Health rows (startup/stale/paused) keep precedence, as for every cue.
         if activity.presentation(current).isHealth {
-            return .unavailable("Unavailable while the watcher is starting, paused or out of date.")
+            return .unavailable(L("Unavailable while the watcher is starting, paused or out of date."))
         }
         // Nothing playing is ever interrupted: a press made while a Copilot
         // reaction, another Action or the Oops plays or waits is its own
         // waiting entry (`playAction`), as long as one of the 50 shared
         // waiting places is free.
         if !hasPendingRoom(replacing: false) {
-            return .unavailable("\(PetAnimationSchedule.pendingCapacity) animations are already waiting. Try again in a moment.")
+            return .unavailable(L("{0} animations are already waiting. Try again in a moment.", PetAnimationSchedule.pendingCapacity))
         }
         return .available
     }
@@ -3082,27 +3088,27 @@ extension FloatingPetCoordinator {
     /// drag past the threshold ends it; a click never does).
     private func actionSuppression(includingHover: Bool = true) -> (message: String, reason: PetActivityLogReason)? {
         guard !isShutDown, isEnabled else {
-            return (message: "Turn on “Show pet on the desktop” to use Actions.", reason: .hidden)
+            return (message: L("Turn on “Show pet on the desktop” to use Actions."), reason: .hidden)
         }
         guard surface != nil, content.sheet != nil, let placed = placedHomeFrame, let visible = homeVisibleFrame,
               FloatingPetManualAction.shiftRange(home: placed, visibleFrame: visible) != nil else {
             let message = pets.library.selected == nil
-                ? "Select a pet to use Actions."
-                : "Unavailable while the desktop pet is not on screen."
+                ? L("Select a pet to use Actions.")
+                : L("Unavailable while the desktop pet is not on screen.")
             return (message: message, reason: .hidden)
         }
-        if pets.isBusy { return (message: "Unavailable while a pet is loading.", reason: .busy) }
-        if motion.reduceMotion() { return (message: "Unavailable while Reduce Motion is on.", reason: .reduceMotion) }
+        if pets.isBusy { return (message: L("Unavailable while a pet is loading."), reason: .busy) }
+        if motion.reduceMotion() { return (message: L("Unavailable while Reduce Motion is on."), reason: .reduceMotion) }
         if content.isOccluded {
             return (
-                message: "Unavailable while the desktop pet is covered, its display sleeps or the screen is locked.",
+                message: L("Unavailable while the desktop pet is covered, its display sleeps or the screen is locked."),
                 reason: .hidden
             )
         }
         // New starts: any pointer on the pet (also a press). A preview
         // already playing ends only for an actual drag, never for a click.
         if includingHover ? pointerOnPet : drag?.moved == true {
-            return (message: "Unavailable while the pointer is on the desktop pet.", reason: .pointer)
+            return (message: L("Unavailable while the pointer is on the desktop pet."), reason: .pointer)
         }
         return nil
     }

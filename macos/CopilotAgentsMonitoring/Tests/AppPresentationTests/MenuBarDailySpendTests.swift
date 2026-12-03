@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import XCTest
 @testable import CAMCore
@@ -82,6 +83,118 @@ final class MenuBarDailySpendTests: XCTestCase {
             XCTAssertTrue(label.help.contains(detail), label.help)
             XCTAssertTrue(label.accessibility.contains(detail), label.accessibility)
         }
+    }
+
+    func testLanguageSubscriptionReformatsExistingStatusItemContentWithoutChangingUSDValue() {
+        let language = InterfaceLanguage.shared
+        let original = language.language
+        defer { language.apply(original) }
+        language.apply(.english)
+        let activity = [row("synthetic", billedNanoAiu: 456_000_000_000)]
+        let english = present(activity)
+        XCTAssertEqual(english.lines, ["1.2M", "$4.56"])
+        var updates: [TokenFormat.MenuBarUsage] = []
+        let subscription = language.$language.dropFirst().sink { _ in
+            // Read while the notification is delivered, as a surface may do.
+            updates.append(self.present(activity))
+        }
+        defer { subscription.cancel() }
+
+        language.apply(.simplifiedChinese)
+        language.apply(.simplifiedChinese)
+        XCTAssertEqual(updates.count, 1, "Selecting the current language must not republish")
+        XCTAssertEqual(updates.first?.lines, ["1.2M", "US$4.56"])
+        XCTAssertTrue(updates.first?.help.contains("每日用量（本地日）") == true)
+        XCTAssertTrue(updates.first?.help.contains("1,200,000 Token（输入 800,000，输出 400,000）") == true)
+        XCTAssertTrue(updates.first?.accessibility.contains("US$4.56") == true)
+        XCTAssertEqual(TokenFormat.dollars(0.001), "<US$0.01")
+        XCTAssertEqual(TokenFormat.dollars(1_234.56), "US$1,234.56")
+
+        language.apply(.english)
+        XCTAssertEqual(updates.count, 2)
+        XCTAssertEqual(updates.last, english, "Returning to English restores the whole status-item presentation")
+    }
+
+    func testRepresentativeAppOwnedCopyOnEachPageHasChineseAndEnglishPresentation() throws {
+        let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let sources = package.appendingPathComponent("Sources/CopilotAgentsMonitoring")
+        // Fixed controls, headings, accessibility copy and empty states
+        // actually used by these views. Do not inventory data, model/provider
+        // names, platform chrome or arbitrary strings used only by tests.
+        let inventory: [(file: String, copy: [(english: String, chinese: String)])] = [
+            ("Views/PanelView.swift", [("Pin popup", "固定弹窗")]),
+            ("Views/CoverageAndSettingsViews.swift", [("Settings", "设置"), ("General", "通用"), ("Language", "语言")]),
+            ("Views/VersionUpdatesSection.swift", [("Version & Updates", "版本与更新"), ("Check for Updates", "检查更新")]),
+            ("Views/SessionViews.swift", [("Mark as read", "标记为已读")]),
+            ("Views/UsageViews.swift", [("Today · diagnostic sources", "今日 · 诊断来源")]),
+            ("Views/AccountingViews.swift", [("No usage records retained yet.", "尚未保留任何用量记录。")]),
+            ("Views/TokensTabView.swift", [("Models", "模型"), ("Tokens views", "Token 视图")]),
+            ("Views/TokensDetailView.swift", [("Token breakdown", "Token 细分"), ("Coverage & source", "覆盖范围与来源")]),
+            ("Pets/PetViews.swift", [("Pets", "宠物"), ("Show origin badges on the pets", "在宠物上显示来源标记")]),
+            ("Pets/PetController.swift", [("Check", "检查")]),
+            ("Pets/PetActivityLogView.swift", [("Activity history", "活动历史"), ("Export Pet Activity History", "导出宠物活动历史")]),
+        ]
+        let original = Localization.language
+        defer { Localization.language = original }
+        for entry in inventory {
+            let source = try String(contentsOf: sources.appendingPathComponent(entry.file), encoding: .utf8)
+            for (english, chinese) in entry.copy {
+                let context = "\(entry.file): \(english)"
+                XCTAssertTrue(source.contains("L(\(String(reflecting: english)))"),
+                              "Expected a production localization call in \(context)")
+                Localization.language = .english
+                XCTAssertEqual(L(english), english, context)
+                Localization.language = .simplifiedChinese
+                XCTAssertEqual(L(english), chinese, context)
+            }
+        }
+    }
+
+    func testDisplayCalendarLocalizesMonthNamesWithoutChangingWeekOrDaySemantics() throws {
+        let original = Localization.language
+        defer { Localization.language = original }
+        var input = Calendar(identifier: .gregorian)
+        input.locale = Locale(identifier: "en-GB")
+        input.timeZone = TimeZone(secondsFromGMT: -8 * 3_600)!
+        let date = try XCTUnwrap(input.date(from: DateComponents(year: 2026, month: 6, day: 3, hour: 21)))
+
+        Localization.language = .english
+        XCTAssertEqual(Localization.displayCalendar(input), input)
+        XCTAssertEqual(TokenFormat.shortDate(date, calendar: input), "Jun 3, 2026")
+
+        Localization.language = .simplifiedChinese
+        let display = Localization.displayCalendar(input)
+        XCTAssertEqual(display.shortMonthSymbols[5], "6月")
+        XCTAssertEqual(display.timeZone, input.timeZone)
+        XCTAssertEqual(display.startOfDay(for: date), input.startOfDay(for: date))
+        XCTAssertEqual(display.firstWeekday, input.firstWeekday, "Display locale must not move the start of the week")
+        XCTAssertEqual(display.minimumDaysInFirstWeek, input.minimumDaysInFirstWeek,
+                       "Display locale must not change week numbering")
+        XCTAssertEqual(TokenFormat.shortDate(date, calendar: input), "2026年6月3日")
+    }
+
+    func testLocalizedUsageAndSessionTemplatesKeepRawModelAndUserTitleVerbatim() {
+        let original = Localization.language
+        defer { Localization.language = original }
+        let model = TokenFormat.modelName("synthetic-model:{1}")
+        let userTitle = "General · /synthetic/{1}/{=1}/{#1}/宠物"
+
+        Localization.language = .english
+        XCTAssertEqual(L("{0}: {1} tokens, {2}", model, "1,234", "25%"), "\(model): 1,234 tokens, 25%")
+        XCTAssertEqual(L("{0}, name from {1}", userTitle, "session ID"), "\(userTitle), name from session ID")
+
+        Localization.language = .simplifiedChinese
+        XCTAssertEqual(L("General"), "通用")
+        XCTAssertEqual(L("Unmapped synthetic UI copy"), "Unmapped synthetic UI copy")
+        XCTAssertEqual(L("{0}: {1} tokens, {2}", model, "1,234", "25%"), "\(model)：1,234 Token，25%")
+        XCTAssertEqual(L("{0}, name from {1}", userTitle, "会话 ID"), "\(userTitle)，名称来源 会话 ID")
+        let rawName = "General"
+        XCTAssertEqual(LD("Bundle \(rawName) (build 42)"), "捆绑包 \(rawName)（构建 42）",
+                       "Reverse-matched display copy must not translate a captured raw value that is also a UI key")
+        let placeholderName = "\(rawName){1}{=1}{#1}"
+        XCTAssertEqual(LD("Bundle \(placeholderName) (build 42)"), "捆绑包 \(placeholderName)（构建 42）",
+                       "Reverse-matched data must not be interpreted as more placeholders")
     }
 
     func testOnlyResolvedFrameStacksEvenWhenEmpty() {

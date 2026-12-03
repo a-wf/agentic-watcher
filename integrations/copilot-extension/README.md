@@ -3,9 +3,14 @@
 An optional, read-only observer that lets Agentic Watcher's pet follow the
 **normal interactive terminal Copilot CLI** more precisely than session logs
 allow (foreground idle, whole-session idle, an open `ask_user` question).
-It is **not** installed, activated or launched by the app, and nothing in
-this repository is placed where the CLI discovers extensions automatically.
-Without it the app keeps working from session logs, labelled as such.
+The packaged app carries these files and, on launch, **copies** them once
+into your Copilot CLI user extension folder (see *Automatic placement*
+below). It never runs, activates or contacts the extension, and it never
+changes Copilot CLI settings, experimental mode, folder trust,
+extension-launch approval or organization policies: whether the CLI loads
+it stays with you and the CLI. Installed files are never reported as
+"connected". Without a connected observer the app keeps working from
+session logs, labelled as such.
 
 Files (`agentic-watcher-observer/`):
 
@@ -100,12 +105,90 @@ observer does not attach to sessions started before it, cannot recover events
 it missed, and is reloaded by the CLI on `/clear` or a foreground session
 replacement.
 
-## Optional activation (manual; the app never does this)
+## Automatic placement (packaged app only)
+
+`scripts/install-app.sh` bundles `extension.mjs`, `observer-core.mjs`,
+`feed-writer.mjs`, the project `LICENSE` and a manifest (one package
+revision, `scripts/observer-payload.sh`, plus each file's SHA-256) in
+`Agentic Watcher.app/Contents/Resources/CopilotObserver/`;
+`scripts/package-release.sh` checks the exact file set and byte parity with
+this folder, in the bundle and in the extracted release ZIP. The scripts
+never place anything in a Copilot folder (`--no-install` only builds), and
+`swift run` has no payload, so it never places anything either.
+
+Because a ZIP user only copies the `.app`, placement happens at the app's
+launch, off the main thread, without network access or privilege escalation:
+
+- **Folder**: the Copilot folder chosen on the Pets page (a Watcher-only
+  setting), otherwise `COPILOT_HOME` if the app process can see it (an app
+  opened from Finder usually cannot see a variable set only in your shell;
+  shell startup files are never read), otherwise `~/.copilot`. A chosen or
+  `COPILOT_HOME` folder that is missing or unsafe is refused, never replaced
+  by the default; a missing `~/.copilot` is not created. Session monitoring
+  still reads only `~/.copilot/session-state/`, so a feed from another
+  Copilot folder shows as *Connected elsewhere*.
+- **Target**: `<folder>/extensions/agentic-watcher-observer/` (a missing
+  `extensions` folder is created `0700`; the files are `0600`). The folder,
+  `extensions` and the target must be real folders owned by you and not
+  writable by others; symlinks and other entries are refused, and existing
+  folders are never re-permissioned or repaired.
+- **Once, safely**: files are written to a private staging folder in Agentic
+  Watcher's data folder (`~/Library/Application Support/
+  CopilotAgentsMonitoring/CopilotObserver/`, never where the CLI looks) and
+  published with one atomic, non-overwriting rename. A private receipt there
+  records the destination, the folder identity, every file's SHA-256 and
+  the exact permissions of the folder and each file. If
+  anything already exists at the target without a matching receipt — your
+  own copy, even a byte-identical one — it is never touched. A copy the app
+  placed that later changed (files, owner or any permission bit) is never
+  touched either. A Copilot folder on a
+  different volume from the data folder is not supported (copy manually).
+- **Your decisions stick**: a placed copy you delete is not put back
+  automatically (**Install** restores it). **Remove** moves only the
+  unchanged copy the app placed out of the CLI's folder into the private
+  staging folder, where it is kept whole. A newer bundled revision is
+  offered as **Update** (an explicit, atomic swap of the unchanged copy; the
+  old copy is kept whole in the staging folder; the CLI may ask you to
+  approve the extension again). Nothing downgrades: once a newer revision was placed in a folder,
+  an older Agentic Watcher never puts older files back there, not even with
+  **Install**. Turning off
+  **Set up the observer extension automatically** stops further automatic
+  placement without removing anything.
+- **Interruptions**: one Agentic Watcher process at a time (a lock file); an
+  interrupted placement, update or removal is finished at the next launch
+  from its recorded intent, claiming files only when their identity and
+  every byte match. A copy that changed during an update or removal is put
+  back, or kept in the data folder, never deleted. The app never deletes or
+  moves an individual file and never uses the Trash or any path-based move:
+  removed or replaced copies are retired whole as `removed-…`, and every
+  other leftover — a changed copy, its own unfinished setup files, anything
+  of unknown origin, any empty folder (even one it created) — is
+  kept whole as `kept-…` in `CopilotObserver/staging/`, each with one
+  atomic, non-overwriting rename through that folder's descriptor. The app
+  deletes nothing there, not even an empty folder it created.
+  **Show Kept Copies** opens that folder and the Pets page counts everything
+  in it; review or delete these folders yourself. While 16 entries of any
+  kind (including removed or replaced copies) wait, new placements and
+  updates pause (nothing is deleted; Remove still works). If its own records cannot be
+  read or saved, an action that was running may have been carried out
+  partly or fully; nothing is deleted, and Install/Update/Remove stay
+  unavailable until the records can be saved (do not delete the data
+  folder: it holds your choices and kept copies).
+  Failures are retried at
+  the next launch or with **Try Again** (no polling, no prompts).
+
+The Pets page shows this placement state (installed, update available, your
+own copy, changed, deleted, removed, newer revision placed before, automatic
+setup off, folder problems) separately from the observer's connection
+status, and never links the two: a live feed may come from any loaded copy
+of the observer.
+
+## Activation (yours; the app never does this)
 
 In Agentic Watcher, **Pets → Use the Copilot CLI native observer when
 connected** is on by default. That only means the app reads the feed when an
-observer you set up writes it; it never copies these files, changes Copilot
-CLI settings, enables experimental mode or approves folder-trust or
+observer the CLI loaded writes it; it never runs the extension, changes
+Copilot CLI settings, enables experimental mode or approves folder-trust or
 extension-launch prompts. The Pets page shows the effective status from the
 latest pass: *Setup needed* (no `NativeFeed` folder yet), *Waiting for a
 connection* (folder exists, no observer writing now), *Connected* (live feeds
@@ -120,11 +203,12 @@ your CLI sessions):
 
 1. Agentic Watcher must have run at least once (it creates
    `~/Library/Application Support/CopilotAgentsMonitoring/`).
-2. Copy the `agentic-watcher-observer/` folder (the three non-test `.mjs`
-   files) into a Copilot CLI extension location, e.g. a project's
-   `.github/extensions/agentic-watcher-observer/`, or your user extension
-   directory (`~/.copilot/extensions/agentic-watcher-observer/` per the
-   Copilot CLI's own extension documentation at the time of writing).
+2. The packaged app places the files for you (above). Otherwise, or for a
+   single project, copy the `agentic-watcher-observer/` folder (the three
+   non-test `.mjs` files) into a Copilot CLI extension location, e.g. a
+   project's `.github/extensions/agentic-watcher-observer/`, or your user
+   extension directory (`~/.copilot/extensions/agentic-watcher-observer/`
+   per the Copilot CLI's own extension documentation at the time of writing).
 3. Enable extensions as your Copilot CLI version requires (the probe used an
    isolated `settings.json` with `"extensions": { "enabled": true }` and the
    `--experimental` flag with CLI 1.0.118; that flag may save the
@@ -133,7 +217,9 @@ your CLI sessions):
 4. Start a new session (or `/clear`): the observer does not attach to
    sessions that were already running.
 
-To stop: remove the copied folder (or disable extensions). Leftover feed
+To stop: **Remove** on the Pets page (moves it into Agentic Watcher's data folder; or remove the folder yourself, or
+disable extensions), and turn off automatic setup if you do not want it
+placed in a fresh Copilot folder again. Leftover feed
 files are ignored after 30 s and pruned by a later observer; you may also
 delete the `NativeFeed` folder. In Protected Mode or with other filesystem
 restrictions the observer may be unable to write; the app then simply uses
@@ -147,6 +233,10 @@ session logs.
   `timers: false`).
 - The app side: `PetNativeFeed.parse(_:now:)` / `PetNativeFeed.read(...)`
   in CAMCore with a test store directory (`StoreLocation.directory`).
+- Placement: `CopilotObserverDeployer(payloadDirectory:appDataDirectory:
+  accountHome:environmentHome:)` in CAMCore with disposable folders standing
+  in for the payload, Agentic Watcher's data folder and the account home
+  (never your real `~/.copilot`).
 - The Pets page shows "Native observer: …", the observer's effective
   status (Setup needed / Waiting / Connected / Disconnected) and the status
   source ("Live (native feed)" or "Session log").

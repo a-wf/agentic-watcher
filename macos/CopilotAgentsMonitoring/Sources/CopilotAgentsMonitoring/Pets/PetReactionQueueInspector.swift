@@ -49,15 +49,16 @@ struct PetAnimationScheduleSection: View {
     let header: PetAnimationSchedule?
     let now: Date
     @State private var isExpanded = false
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
 
     static let listHeight: CGFloat = 160
 
     var body: some View {
         DisclosureGroup(isExpanded: $isExpanded) {
             VStack(alignment: .leading, spacing: 10) {
-                surface("Desktop pet", desktop)
-                surface("Header pet", header)
-                Text("Only what each pet really holds is listed; nothing is predicted. Up to \(PetAnimationSchedule.pendingCapacity) animations of any origin wait besides the one playing, each at most \(Int(PetVisualRhythm.maxQueueResidence)) s. Copilot reactions go first: each Actions press, Oops or pointer request you make meanwhile keeps its own place and plays after them, in the order you made them. Copilot reactions keep all 50 places: if a newer one needs a place, your most recently requested waiting animation gives it up. A full list cannot all play within 60 s; overflowing, displaced or expired ones are recorded with their reason in the history below. Ongoing Copilot activity (Work, Review, Plan/Test, Input requested) is not a waiting slot: it loops while new evidence arrives within the evidence window. Each pet has its own list (the same reaction may wait on both).")
+                surface(L("Desktop pet"), desktop)
+                surface(L("Header pet"), header)
+                Text(L("Only what each pet really holds is listed; nothing is predicted. Up to {0} animations of any origin wait besides the one playing, each at most {1} s. Copilot reactions go first: each Actions press, Oops or pointer request you make meanwhile keeps its own place and plays after them, in the order you made them. Copilot reactions keep all 50 places: if a newer one needs a place, your most recently requested waiting animation gives it up. A full list cannot all play within 60 s; overflowing, displaced or expired ones are recorded with their reason in the history below. Ongoing Copilot activity (Work, Review, Plan/Test, Input requested) is not a waiting slot: it loops while new evidence arrives within the evidence window. Each pet has its own list (the same reaction may wait on both).", PetAnimationSchedule.pendingCapacity, Int(PetVisualRhythm.maxQueueResidence)))
                     .font(.system(size: 10.5))
                     .foregroundStyle(Theme.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -65,26 +66,26 @@ struct PetAnimationScheduleSection: View {
             .padding(.top, 4)
         } label: {
             VStack(alignment: .leading, spacing: 1) {
-                Text("Animation schedule")
+                Text(L("Animation schedule"))
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
-                Text(verbatim: "Desktop: \(Self.summary(desktop)) · Header: \(Self.summary(header))")
+                Text(verbatim: L("Desktop: {0} · Header: {1}", Self.summary(desktop), Self.summary(header)))
                     .font(.system(size: 10, design: .rounded))
                     .foregroundStyle(Theme.textTertiary)
                     .monospacedDigit()
                     .fixedSize(horizontal: false, vertical: true)
             }
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("Animation schedule. Desktop pet: \(Self.summary(desktop)). Header pet: \(Self.summary(header)).")
+            .accessibilityLabel(L("Animation schedule. Desktop pet: {0}. Header pet: {1}.", Self.summary(desktop), Self.summary(header)))
         }
         .accessibilityElement(children: .contain)
     }
 
     /// "Work (Copilot sessions · Session log) · waiting 0/50", or "not shown".
     static func summary(_ schedule: PetAnimationSchedule?) -> String {
-        guard let schedule else { return "not shown" }
-        let now = schedule.current.map { "\($0.title) (\($0.source.label))" } ?? "resting"
-        return "\(now) · waiting \(schedule.pending.count)/\(PetAnimationSchedule.pendingCapacity)"
+        guard let schedule else { return L("not shown") }
+        let now = schedule.current.map { "\(LD($0.title)) (\(LD($0.source.label)))" } ?? L("resting")
+        return L("{0} · waiting {1}/{2}", now, schedule.pending.count, PetAnimationSchedule.pendingCapacity)
     }
 
     @ViewBuilder
@@ -94,15 +95,15 @@ struct PetAnimationScheduleSection: View {
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(Theme.textSecondary)
             if let schedule {
-                line("Now: \(Self.describe(schedule.current, now: now) ?? "resting (no animation)")",
+                line(L("Now: {0}", Self.describe(schedule.current, now: now) ?? L("resting (no animation)")),
                      style: schedule.current == nil ? Theme.textTertiary : Theme.textPrimary)
                 if let underlying = schedule.underlying {
-                    line("Then (if still valid): \(Self.describe(underlying, now: now) ?? "")", style: Theme.textSecondary)
+                    line(L("Then (if still valid): {0}", Self.describe(underlying, now: now) ?? ""), style: Theme.textSecondary)
                 }
                 if let note = schedule.note {
-                    line(note, style: Theme.textTertiary)
+                    line(LD(note), style: Theme.textTertiary)
                 }
-                line("Playing \(schedule.playingCount)/\(PetAnimationSchedule.playingCapacity) · waiting \(schedule.pending.count)/\(PetAnimationSchedule.pendingCapacity) (Copilot \(schedule.pendingCopilot))",
+                line(L("Playing {0}/{1} · waiting {2}/{3} (Copilot {4})", schedule.playingCount, PetAnimationSchedule.playingCapacity, schedule.pending.count, PetAnimationSchedule.pendingCapacity, schedule.pendingCopilot),
                      style: Theme.textSecondary)
                 if !schedule.pending.isEmpty {
                     ScrollView {
@@ -120,16 +121,16 @@ struct PetAnimationScheduleSection: View {
                     .frame(maxHeight: Self.listHeight)
                     .background(RoundedRectangle(cornerRadius: 6).fill(Theme.background.opacity(0.6)))
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.stroke, lineWidth: 1))
-                    .accessibilityLabel("\(name) waiting animations, in order")
+                    .accessibilityLabel(L("{0} waiting animations, in order", name))
                 }
                 ForEach(Array(schedule.paused.enumerated()), id: \.offset) { _, item in
-                    line("Paused: \(item.title) (\(item.source.label)) — \(item.note)", style: Theme.textSecondary)
+                    line(L("Paused: {0} ({1}) — {2}", LD(item.title), LD(item.source.label), LD(item.note)), style: Theme.textSecondary)
                 }
                 if let next = schedule.next {
-                    line(next, style: Theme.textTertiary)
+                    line(LD(next), style: Theme.textTertiary)
                 }
             } else {
-                line("Not shown.", style: Theme.textTertiary)
+                line(L("Not shown."), style: Theme.textTertiary)
             }
         }
         .accessibilityElement(children: .contain)
@@ -146,20 +147,20 @@ struct PetAnimationScheduleSection: View {
     /// Title, source, elapsed time and planned end of the animation set now.
     static func describe(_ entry: PetAnimationSchedule.Entry?, now: Date) -> String? {
         guard let entry else { return nil }
-        var parts = ["\(entry.title) — \(entry.source.label)"]
-        if let start = entry.startedAt { parts.append("\(seconds(now.timeIntervalSince(start))) elapsed") }
+        var parts = ["\(LD(entry.title)) — \(LD(entry.source.label))"]
+        if let start = entry.startedAt { parts.append(L("{0} elapsed", seconds(now.timeIntervalSince(start)))) }
         switch entry.kind {
         case .continuous:
             if let end = entry.endsAt {
-                parts.append("this pose ends in \(seconds(end.timeIntervalSince(now))) unless new activity for it (another current pose or rest follows; not idle)")
+                parts.append(L("this pose ends in {0} unless new activity for it (another current pose or rest follows; not idle)", seconds(end.timeIntervalSince(now))))
             } else if let note = entry.endNote {
-                parts.append(note)
+                parts.append(LD(note))
             }
         case .finite, .locomotion:
             if let end = entry.endsAt {
-                parts.append("ends in \(seconds(end.timeIntervalSince(now))) (planned \(entry.startedAt.map { seconds(end.timeIntervalSince($0)) } ?? "–"))")
+                parts.append(L("ends in {0} (planned {1})", seconds(end.timeIntervalSince(now)), entry.startedAt.map { seconds(end.timeIntervalSince($0)) } ?? "–"))
             } else if let note = entry.endNote {
-                parts.append(note)
+                parts.append(LD(note))
             }
         }
         return parts.joined(separator: " · ")
@@ -167,18 +168,18 @@ struct PetAnimationScheduleSection: View {
 
     /// One waiting animation: title, source, time waited, start and limit.
     static func describe(_ item: PetAnimationSchedule.Pending, now: Date) -> String {
-        var parts = ["\(item.title) — \(item.source.label)"]
-        if let queued = item.queuedAt { parts.append("waiting \(seconds(now.timeIntervalSince(queued)))") }
+        var parts = ["\(LD(item.title)) — \(LD(item.source.label))"]
+        if let queued = item.queuedAt { parts.append(L("waiting {0}", seconds(now.timeIntervalSince(queued)))) }
         if let notBefore = item.notBefore, notBefore > now {
-            parts.append("starts in \(seconds(notBefore.timeIntervalSince(now))) at the earliest")
+            parts.append(L("starts in {0} at the earliest", seconds(notBefore.timeIntervalSince(now))))
         }
-        if let expires = item.expiresAt { parts.append("expires in \(seconds(expires.timeIntervalSince(now)))") }
+        if let expires = item.expiresAt { parts.append(L("expires in {0}", seconds(expires.timeIntervalSince(now)))) }
         return parts.joined(separator: " · ")
     }
 
     static func seconds(_ interval: TimeInterval) -> String {
         guard interval.isFinite else { return "–" }
         let value = Int(max(0, interval).rounded())
-        return value < 120 ? "\(value) s" : "\(value / 60) min \(value % 60) s"
+        return value < 120 ? "\(value) s" : L("{0} min {1} s", value / 60, value % 60)
     }
 }

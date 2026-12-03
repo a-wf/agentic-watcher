@@ -5,6 +5,7 @@ import SwiftUI
 // MARK: - Home
 
 struct TokensHomeView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let usage: TokenUsageSnapshot
 
     var body: some View {
@@ -21,6 +22,7 @@ struct TokensHomeView: View {
 /// Copilot quota snapshot (from `model.model_call_success`), if any was
 /// found in local logs; otherwise "Unavailable".
 struct LimitsCard: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let quotas: [QuotaCategorySnapshot]
     let now: Date
     /// When set, the period's Copilot-billed AI credits are shown under the
@@ -31,19 +33,19 @@ struct LimitsCard: View {
         Card {
             VStack(alignment: .leading, spacing: 8) {
                 VStack(alignment: .leading, spacing: 8) {
-                    SectionTitle(text: "Limits")
+                    SectionTitle(text: L("Limits"))
                     HStack {
-                        Text("GitHub Copilot").font(.system(size: 12, weight: .semibold, design: .rounded))
+                        Text(L("GitHub Copilot")).font(.system(size: 12, weight: .semibold, design: .rounded))
                         Spacer()
                         if let reset = TokenFormat.resetDate(visible) {
-                            Text(verbatim: "Reset \(TokenFormat.resetCountdown(to: reset, now: now))")
+                            Text(verbatim: L("Reset {0}", TokenFormat.resetCountdown(to: reset, now: now)))
                                 .font(.system(size: 10.5, weight: .medium, design: .rounded))
                                 .foregroundStyle(Theme.textSecondary)
-                                .help("Resets \(Format.dateTime(reset))")
+                                .help(L("Resets {0}", Format.dateTime(reset)))
                         }
                     }
                     if visible.isEmpty {
-                        Text("Unavailable — no quota snapshot found in local session logs.")
+                        Text(L("Unavailable — no quota snapshot found in local session logs."))
                             .font(.system(size: 10.5))
                             .foregroundStyle(Theme.textTertiary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -52,7 +54,7 @@ struct LimitsCard: View {
                             quotaRow(quota)
                         }
                         if let observed = visible.map(\.observedAt).max() {
-                            Text(verbatim: "Last observed \(Format.relative(observed, now: now)) · from local logs, not live")
+                            Text(verbatim: L("Last observed {0} · from local logs, not live", Format.relative(observed, now: now)))
                                 .font(.system(size: 9.5))
                                 .foregroundStyle(Theme.textTertiary)
                         }
@@ -74,7 +76,7 @@ struct LimitsCard: View {
         let cost = usage.cost
         let period = TokenFormat.periodTitle(usage.period)
         return HStack {
-            Text(verbatim: "AI credits billed · \(period)").font(.system(size: 11, design: .rounded))
+            Text(verbatim: L("AI credits billed · {0}", period)).font(.system(size: 11, design: .rounded))
             Spacer()
             Text(verbatim: TokenFormat.dollars(cost.billedUSD))
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -84,8 +86,8 @@ struct LimitsCard: View {
         }
         .help(TokenFormat.costDetails(cost, updatingBilling: usage.lane.isUpdatingBilling).joined(separator: "\n"))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("AI credits billed by Copilot, \(period): \(TokenFormat.dollars(cost.billedUSD)), \(TokenFormat.aiCredits(cost))"
-                            + (cost.isExact ? "" : ", other calls estimated"))
+        .accessibilityLabel(L("AI credits billed by Copilot, {0}: {1}, {2}", period, TokenFormat.dollars(cost.billedUSD), TokenFormat.aiCredits(cost))
+                            + (cost.isExact ? "" : L(", other calls estimated")))
     }
 
     /// Premium and chat are shown; completions only when it is the sole data.
@@ -113,18 +115,19 @@ struct LimitsCard: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(label): \(remaining)" + (quota.entitlementRequests.map { ", entitlement \($0) requests" } ?? ""))
+        .accessibilityLabel("\(label): \(remaining)" + (quota.entitlementRequests.map { L(", entitlement {0} requests", $0) } ?? ""))
     }
 }
 
 private struct ModelsSummaryCard: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let usage: TokenUsageSnapshot
     static let limit = 6
 
     var body: some View {
         Card {
             VStack(alignment: .leading, spacing: 8) {
-                SectionTitle(text: "Models", trailing: usage.models.isEmpty ? nil : "\(usage.models.count)")
+                SectionTitle(text: L("Models"), trailing: usage.models.isEmpty ? nil : "\(usage.models.count)")
                     .tokenDrillDown(.models)
                 if usage.models.isEmpty {
                     EmptyPeriodText()
@@ -146,11 +149,11 @@ private struct ModelsSummaryCard: View {
                             .frame(width: 38, alignment: .trailing)
                     }
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("\(TokenFormat.modelName(row.model)): \(TokenFormat.grouped(row.counts.displayedTokens)) tokens, \(TokenFormat.share(row.counts.displayedTokens, of: usage.totals.displayedTokens))")
+                    .accessibilityLabel(L("{0}: {1} tokens, {2}", TokenFormat.modelName(row.model), TokenFormat.grouped(row.counts.displayedTokens), TokenFormat.share(row.counts.displayedTokens, of: usage.totals.displayedTokens)))
                     .tokenDrillDown(.model(row.id))
                 }
                 if usage.models.count > Self.limit {
-                    Text(verbatim: "+\(usage.models.count - Self.limit) more in Models view")
+                    Text(verbatim: L("+{0} more in Models view", usage.models.count - Self.limit))
                         .font(.system(size: 10, design: .rounded))
                         .foregroundStyle(Theme.textTertiary)
                         .tokenDrillDown(.models)
@@ -163,6 +166,7 @@ private struct ModelsSummaryCard: View {
 /// GitHub-style activity grid: week columns × weekday rows, fixed ~26-week
 /// window ending today (independent of the selected period).
 private struct ActivityHeatmapCard: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let usage: TokenUsageSnapshot
     @State private var selectedDay: Date?
     private static let cell: CGFloat = 11.5
@@ -178,7 +182,7 @@ private struct ActivityHeatmapCard: View {
         let labels = TokenFormat.monthLabels(columns, calendar: calendar)
         Card {
             VStack(alignment: .leading, spacing: 8) {
-                SectionTitle(text: "Activity", trailing: "\(usage.activeDays) active \(usage.activeDays == 1 ? "day" : "days")")
+                SectionTitle(text: L("Activity"), trailing: usage.activeDays == 1 ? L("{0} active day", usage.activeDays) : L("{0} active days", usage.activeDays))
                     .tokenDrillDown(.activity)
                 VStack(alignment: .leading, spacing: 4) {
                     ZStack(alignment: .topLeading) {
@@ -207,7 +211,7 @@ private struct ActivityHeatmapCard: View {
                     }
                 }
                 .accessibilityElement(children: .contain)
-                .accessibilityLabel("Daily token activity, last \(columns.count) weeks")
+                .accessibilityLabel(L("Daily token activity, last {0} weeks", columns.count))
                 legend
             }
         }
@@ -226,7 +230,7 @@ private struct ActivityHeatmapCard: View {
             .buttonStyle(.plain)
             .help(TokenFormat.heatCellAccessibility(cell, calendar: calendar))
             .accessibilityLabel(TokenFormat.heatCellAccessibility(cell, calendar: calendar))
-            .accessibilityHint("Shows day details")
+            .accessibilityHint(L("Shows day details"))
             .popover(isPresented: Binding(
                 get: { selectedDay == cell.day },
                 set: { if !$0 && selectedDay == cell.day { selectedDay = nil } }
@@ -237,7 +241,7 @@ private struct ActivityHeatmapCard: View {
                         tokens: point.tokens, calls: point.calls
                     )
                 } else {
-                    Text("Day no longer available").padding()
+                    Text(L("Day no longer available")).padding()
                 }
             }
         } else {
@@ -248,13 +252,13 @@ private struct ActivityHeatmapCard: View {
     private var legend: some View {
         HStack(spacing: 3) {
             Spacer()
-            Text("Less").font(.system(size: 9)).foregroundStyle(Theme.textTertiary)
+            Text(L("Less")).font(.system(size: 9)).foregroundStyle(Theme.textTertiary)
             ForEach(0..<5, id: \.self) { level in
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
                     .fill(Self.color(level: level))
                     .frame(width: 9, height: 9)
             }
-            Text("More").font(.system(size: 9)).foregroundStyle(Theme.textTertiary)
+            Text(L("More")).font(.system(size: 9)).foregroundStyle(Theme.textTertiary)
         }
         .accessibilityHidden(true)
     }
@@ -271,13 +275,14 @@ private struct ActivityHeatmapCard: View {
 }
 
 private struct TrendCard: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let usage: TokenUsageSnapshot
     @State private var selectedStart: Date?
 
     var body: some View {
         Card {
             VStack(alignment: .leading, spacing: 8) {
-                SectionTitle(text: "Trend", trailing: usage.peakTrendPoint.flatMap { $0.tokens > 0 ? "Peak \(TokenFormat.compact($0.tokens))" : nil })
+                SectionTitle(text: L("Trend"), trailing: usage.peakTrendPoint.flatMap { $0.tokens > 0 ? L("Peak {0}", TokenFormat.compact($0.tokens)) : nil })
                     .tokenDrillDown(.trend)
                 Group {
                     if usage.trend.isEmpty {
@@ -287,11 +292,11 @@ private struct TrendCard: View {
                             .frame(height: 120)
                             .accessibilityLabel(accessibilitySummary)
                         HStack {
-                            Button("Previous interval") {
+                            Button(L("Previous interval")) {
                                 selectAdjacentInterval(-1)
                             }
                             .disabled(selectedStart == usage.trend.first?.start)
-                            Button("Next interval") {
+                            Button(L("Next interval")) {
                                 selectAdjacentInterval(1)
                             }
                             .disabled(selectedStart == usage.trend.last?.start)
@@ -337,8 +342,8 @@ private struct TrendCard: View {
     private var chart: some View {
         Chart(usage.trend) { point in
             AreaMark(
-                x: .value("Time", point.start, unit: unit),
-                y: .value("Tokens", point.tokens)
+                x: .value(L("Time"), point.start, unit: unit),
+                y: .value(L("Tokens"), point.tokens)
             )
             .interpolationMethod(.monotone)
             .foregroundStyle(LinearGradient(
@@ -346,10 +351,10 @@ private struct TrendCard: View {
                 startPoint: .top, endPoint: .bottom
             ))
             .accessibilityLabel(pointLabel(point))
-            .accessibilityValue("\(TokenFormat.grouped(point.tokens)) tokens")
+            .accessibilityValue(L("{0} tokens", TokenFormat.grouped(point.tokens)))
             LineMark(
-                x: .value("Time", point.start, unit: unit),
-                y: .value("Tokens", point.tokens)
+                x: .value(L("Time"), point.start, unit: unit),
+                y: .value(L("Tokens"), point.tokens)
             )
             .interpolationMethod(.monotone)
             .foregroundStyle(Theme.measured)
@@ -358,6 +363,7 @@ private struct TrendCard: View {
         }
         .environment(\.calendar, chartCalendar)
         .environment(\.timeZone, chartCalendar.timeZone)
+        .environment(\.locale, Localization.formatLocale)
         .chartYAxis {
             AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { value in
                 AxisGridLine().foregroundStyle(Theme.stroke)
@@ -421,20 +427,25 @@ private struct TrendCard: View {
 
     private func pointLabel(_ point: TokenTrendPoint) -> String {
         usage.trendGranularity == .hour
-            ? point.start.formatted(date: .omitted, time: .shortened)
-            : point.start.formatted(date: .abbreviated, time: .omitted)
+            ? (Localization.isEnglish
+               ? point.start.formatted(date: .omitted, time: .shortened)
+               : point.start.formatted(Date.FormatStyle(date: .omitted, time: .shortened).locale(Localization.formatLocale)))
+            : Format.date(point.start)
     }
 
     private var accessibilitySummary: String {
-        var text = "Token trend, \(usage.trend.count) \(usage.trendGranularity == .hour ? "hours" : "days")"
+        var text = usage.trendGranularity == .hour
+            ? L("Token trend, {0} hours", usage.trend.count)
+            : L("Token trend, {0} days", usage.trend.count)
         if let peak = usage.peakTrendPoint, peak.tokens > 0 {
-            text += ", peak \(TokenFormat.grouped(peak.tokens)) tokens on \(pointLabel(peak))"
+            text += L(", peak {0} tokens on {1}", TokenFormat.grouped(peak.tokens), pointLabel(peak))
         }
         return text
     }
 }
 
 private struct TokenBucketPopover: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let label: String
     let tokens: Int64
     var calls: Int64? = nil
@@ -443,15 +454,15 @@ private struct TokenBucketPopover: View {
         VStack(alignment: .leading, spacing: 5) {
             Text(verbatim: label)
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
-            Text("\(TokenFormat.grouped(tokens)) tokens")
+            Text(L("{0} tokens", TokenFormat.grouped(tokens)))
                 .font(.system(size: 11, design: .monospaced))
             if let calls {
-                Text("\(TokenFormat.grouped(calls)) model calls")
+                Text(L("{0} model calls", TokenFormat.grouped(calls)))
                     .font(.system(size: 10.5, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
             }
             if tokens == 0 && (calls == nil || calls == 0) {
-                Text(calls == nil ? "No reported tokens" : "No reported activity")
+                Text(calls == nil ? L("No reported tokens") : L("No reported activity"))
                     .font(.system(size: 10, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
             }
@@ -462,19 +473,20 @@ private struct TokenBucketPopover: View {
 
 /// Provenance and coverage footnote.
 struct TokensDataNote: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let usage: TokenUsageSnapshot
 
     var body: some View {
         let c = usage.lane.counters
-        var parts = ["Source: session.usage_record events only; tokens = reported input (incl. cache read/write) + output, i.e. Copilot's billed tokens (cache and reasoning are not added again)."]
-        var coverage = ["\(TokenFormat.grouped(Int64(c.accepted))) records counted"]
-        if c.duplicates > 0 { coverage.append("\(TokenFormat.grouped(Int64(c.duplicates))) duplicates skipped") }
-        if c.undated > 0 { coverage.append("\(c.undated) undated skipped") }
-        if c.incomplete > 0 { coverage.append("\(c.incomplete) without token fields") }
-        if c.malformed + c.oversize > 0 { coverage.append("\(c.malformed + c.oversize) unreadable") }
+        var parts = [L("Source: session.usage_record events only; tokens = reported input (incl. cache read/write) + output, i.e. Copilot's billed tokens (cache and reasoning are not added again).")]
+        var coverage = [L("{0} records counted", TokenFormat.grouped(Int64(c.accepted)))]
+        if c.duplicates > 0 { coverage.append(L("{0} duplicates skipped", TokenFormat.grouped(Int64(c.duplicates)))) }
+        if c.undated > 0 { coverage.append(L("{0} undated skipped", c.undated)) }
+        if c.incomplete > 0 { coverage.append(L("{0} without token fields", c.incomplete)) }
+        if c.malformed + c.oversize > 0 { coverage.append(L("{0} unreadable", c.malformed + c.oversize)) }
         parts.append(coverage.joined(separator: " · ") + ".")
-        parts.append("History: \(usage.retentionDays)-day retention, local time zone \(usage.timeZoneIdentifier).")
-        parts.append(TokenFormat.costNote(usage.cost, billingNote: usage.billingNote, pricingNote: usage.pricingNote))
+        parts.append(L("History: {0}-day retention, local time zone {1}.", usage.retentionDays, usage.timeZoneIdentifier))
+        parts.append(TokenFormat.costNote(usage.cost, billingNote: LD(usage.billingNote), pricingNote: LD(usage.pricingNote)))
         return Text(verbatim: parts.joined(separator: " "))
             .font(.system(size: 9.5))
             .foregroundStyle(Theme.textTertiary)
@@ -486,6 +498,7 @@ struct TokensDataNote: View {
 // MARK: - Models
 
 struct TokensModelsView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let usage: TokenUsageSnapshot
 
     var body: some View {
@@ -511,7 +524,7 @@ struct TokensModelsView: View {
                         ShareBar(fraction: TokenFormat.fraction(provider.counts.displayedTokens, of: usage.totals.displayedTokens), height: 5)
                     }
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("\(TokenFormat.providerName(provider.provider)): \(TokenFormat.grouped(provider.counts.displayedTokens)) tokens, \(TokenFormat.costAccessibility(provider.cost))")
+                    .accessibilityLabel(L("{0}: {1} tokens, {2}", TokenFormat.providerName(provider.provider), TokenFormat.grouped(provider.counts.displayedTokens), TokenFormat.costAccessibility(provider.cost)))
                     .tokenDrillDown(.provider(provider.id))
                     ForEach(provider.models) { row in
                         modelRow(row, providerTotal: provider.counts.displayedTokens)
@@ -519,8 +532,8 @@ struct TokensModelsView: View {
                 }
             }
         }
-        Text(verbatim: "$ = Copilot billed · ~ estimate · * partial estimate. "
-             + TokenFormat.costNote(usage.cost, billingNote: usage.billingNote, pricingNote: usage.pricingNote))
+        Text(verbatim: L("$ = Copilot billed · ~ estimate · * partial estimate. ")
+             + TokenFormat.costNote(usage.cost, billingNote: LD(usage.billingNote), pricingNote: LD(usage.pricingNote)))
             .font(.system(size: 9.5))
             .foregroundStyle(Theme.textTertiary)
             .fixedSize(horizontal: false, vertical: true)
@@ -551,7 +564,7 @@ struct TokensModelsView: View {
         }
         .padding(.leading, 12)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(TokenFormat.modelName(row.model)): \(TokenFormat.grouped(row.counts.displayedTokens)) tokens, \(share), \(TokenFormat.calls(row.counts.calls)), \(TokenFormat.costAccessibility(row.cost))")
+        .accessibilityLabel(L("{0}: {1} tokens, {2}, {3}, {4}", TokenFormat.modelName(row.model), TokenFormat.grouped(row.counts.displayedTokens), share, TokenFormat.calls(row.counts.calls), TokenFormat.costAccessibility(row.cost)))
         .tokenDrillDown(.model(row.id))
     }
 }
@@ -559,6 +572,7 @@ struct TokensModelsView: View {
 // MARK: - Sessions
 
 struct TokensSessionsView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let usage: TokenUsageSnapshot
 
     var body: some View {
@@ -567,7 +581,7 @@ struct TokensSessionsView: View {
         TokenTotalHeader(usage: usage)
         Card {
             VStack(alignment: .leading, spacing: 0) {
-                SectionTitle(text: "Sessions", trailing: "\(usage.sessionCount)")
+                SectionTitle(text: L("Sessions"), trailing: "\(usage.sessionCount)")
                     .padding(.bottom, 6)
                     .tokenDrillDown(.sessions)
                 if usage.sessions.isEmpty { EmptyPeriodText().tokenDrillDown(.sessions) }
@@ -576,7 +590,7 @@ struct TokensSessionsView: View {
                     sessionRow(row, maxTokens: maxTokens, calendar: calendar)
                 }
                 if usage.sessionCount > usage.sessions.count {
-                    Text(verbatim: "Showing the newest \(usage.sessions.count) of \(usage.sessionCount) sessions")
+                    Text(verbatim: L("Showing the newest {0} of {1} sessions", usage.sessions.count, usage.sessionCount))
                         .font(.system(size: 10, design: .rounded))
                         .foregroundStyle(Theme.textTertiary)
                         .padding(.top, 8)
@@ -584,7 +598,7 @@ struct TokensSessionsView: View {
                 }
             }
         }
-        Text(verbatim: "% = cache hit (cache-read share of input). tok/s = output tokens per second of reported call duration. $ = Copilot billed · ~ estimate · * partial estimate.")
+        Text(verbatim: L("% = cache hit (cache-read share of input). tok/s = output tokens per second of reported call duration. $ = Copilot billed · ~ estimate · * partial estimate."))
             .font(.system(size: 9.5))
             .foregroundStyle(Theme.textTertiary)
             .fixedSize(horizontal: false, vertical: true)
@@ -624,7 +638,7 @@ struct TokensSessionsView: View {
                 .padding(.top, 3)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(name). \(headline). \(TokenFormat.grouped(row.counts.displayedTokens)) tokens. \(stats). \(TokenFormat.costAccessibility(row.cost))")
+        .accessibilityLabel(L("{0}. {1}. {2} tokens. {3}. {4}", name, headline, TokenFormat.grouped(row.counts.displayedTokens), stats, TokenFormat.costAccessibility(row.cost)))
         .tokenDrillDown(.session(row.id))
     }
 }
@@ -632,29 +646,32 @@ struct TokensSessionsView: View {
 // MARK: - Tools
 
 struct TokensToolsView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let usage: TokenUsageSnapshot
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            SectionTitle(text: "Tool calls", trailing: TokenFormat.periodCaption(
+            SectionTitle(text: L("Tool calls"), trailing: TokenFormat.periodCaption(
                 usage.period, earliest: usage.earliestObservation, now: usage.generatedAt, calendar: .autoupdatingCurrent
             ))
             Text(verbatim: TokenFormat.grouped(usage.toolCalls))
                 .font(.system(size: 34, weight: .semibold, design: .monospaced))
                 .minimumScaleFactor(0.5)
                 .lineLimit(1)
-                .accessibilityLabel("\(TokenFormat.grouped(usage.toolCalls)) tool calls")
-            Text(verbatim: "\(usage.tools.count) \(usage.tools.count == 1 ? "tool" : "tools") · from usage-record tool counts")
+                .accessibilityLabel(L("{0} tool calls", TokenFormat.grouped(usage.toolCalls)))
+            Text(verbatim: usage.tools.count == 1
+                 ? L("{0} tool · from usage-record tool counts", usage.tools.count)
+                 : L("{0} tools · from usage-record tool counts", usage.tools.count))
                 .font(.system(size: 11, design: .rounded))
                 .foregroundStyle(Theme.textSecondary)
         }
         .tokenDrillDown(.tools)
         Card {
             VStack(alignment: .leading, spacing: 8) {
-                SectionTitle(text: "Tools")
+                SectionTitle(text: L("Tools"))
                     .tokenDrillDown(.tools)
                 if usage.tools.isEmpty {
-                    EmptyPeriodText(text: "No tool calls reported in this period").tokenDrillDown(.tools)
+                    EmptyPeriodText(text: L("No tool calls reported in this period")).tokenDrillDown(.tools)
                 }
                 ForEach(usage.tools) { tool in
                     let share = TokenFormat.share(tool.calls, of: usage.toolCalls)
@@ -679,7 +696,7 @@ struct TokensToolsView: View {
                     .tokenDrillDown(.tool(tool.id))
                 }
                 if usage.tools.contains(where: { $0.tool == "other" }) {
-                    Text(verbatim: "\"other\" collects tool names beyond the stored-name bound.")
+                    Text(verbatim: L("\"other\" collects tool names beyond the stored-name bound."))
                         .font(.system(size: 9.5))
                         .foregroundStyle(Theme.textTertiary)
                 }

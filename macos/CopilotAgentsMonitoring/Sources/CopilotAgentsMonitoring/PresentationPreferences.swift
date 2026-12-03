@@ -130,6 +130,26 @@ enum PetReactionFrequency: String, CaseIterable, Equatable, Sendable {
     }
 }
 
+/// The app's interface language (Settings → General). Foundation-only so
+/// preference harnesses do not need CAMCore; the raw values match CAMCore's
+/// `UILanguage`. Each choice is named in its own language, so it can be
+/// found whatever is currently shown.
+enum AppLanguage: String, CaseIterable, Equatable, Sendable {
+    case english = "en"
+    case simplifiedChinese = "zh-Hans"
+
+    /// Existing and new installations start in English.
+    static let defaultValue: AppLanguage = .english
+
+    /// Endonym (never translated).
+    var nativeName: String {
+        switch self {
+        case .english: return "English"
+        case .simplifiedChinese: return "简体中文"
+        }
+    }
+}
+
 /// What the menu-bar status item shows beside its icon (Settings).
 /// Foundation-only so preference harnesses do not need CAMCore. Only the raw
 /// value is stored; absent, wrongly typed or unknown values load as the
@@ -233,6 +253,31 @@ enum PresentationPreferences {
 
     static func savePetShowsCopilotBadge(_ value: Bool, defaults: UserDefaults = .standard) {
         defaults.set(value, forKey: petShowsCopilotBadgeKey)
+    }
+
+    /// One setting for every visible origin badge on both pet surfaces
+    /// (desktop text badge, header letter): Copilot · Live/Log, Pet, Mouse,
+    /// You and Model. On by default. Supersedes the Copilot-only
+    /// `petShowsCopilotBadge.v1`, which is read (never written or removed)
+    /// only while no new choice is stored, so an existing "hide the Copilot
+    /// label" choice now hides all badges.
+    static let petShowsOriginBadgesKey = "petShowsOriginBadges.v1"
+
+    /// A stored boolean under the new key wins; otherwise a stored boolean
+    /// under the legacy Copilot-only key; otherwise `true`. Non-boolean
+    /// values (numbers, strings, …) are ignored like absent ones under each
+    /// key. Loading never persists anything.
+    static func loadPetShowsOriginBadges(defaults: UserDefaults = .standard) -> Bool {
+        if let number = defaults.object(forKey: petShowsOriginBadgesKey) as? NSNumber,
+           CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return number.boolValue
+        }
+        return loadPetShowsCopilotBadge(defaults: defaults)
+    }
+
+    /// Saves only the new key (the legacy key is left as it is).
+    static func savePetShowsOriginBadges(_ value: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(value, forKey: petShowsOriginBadgesKey)
     }
 
     /// Evidence window for Copilot animations, seconds (60/180/300). Missing
@@ -349,6 +394,19 @@ enum PresentationPreferences {
 
     static func saveMenuBarDisplay(_ value: MenuBarDisplay, defaults: UserDefaults = .standard) {
         saveChoice(value, key: menuBarDisplayKey, defaults: defaults)
+    }
+
+    /// Interface language (`AppLanguage` raw string only). Absent, non-string
+    /// or unknown values load as English; loading never persists anything,
+    /// so existing installations stay in English until the user picks.
+    static let appLanguageKey = "appLanguage.v1"
+
+    static func loadAppLanguage(defaults: UserDefaults = .standard) -> AppLanguage {
+        loadChoice(appLanguageKey, fallback: AppLanguage.defaultValue, defaults: defaults)
+    }
+
+    static func saveAppLanguage(_ value: AppLanguage, defaults: UserDefaults = .standard) {
+        saveChoice(value, key: appLanguageKey, defaults: defaults)
     }
 
     /// Stored choice, or `fallback` when absent, not a string, or not a

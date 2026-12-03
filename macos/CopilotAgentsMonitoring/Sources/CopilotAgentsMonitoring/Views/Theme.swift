@@ -144,3 +144,21 @@ struct SectionTitle: View {
         .accessibilityAddTraits(.isHeader)
     }
 }
+
+/// Live interface-language switching for SwiftUI. Views that show
+/// translated copy but do not otherwise observe `AppModel` hold
+/// `@ObservedObject private var interfaceLanguage = InterfaceLanguage.shared`,
+/// so a language change re-renders them in place: no view identity, scroll
+/// position, expansion, pet animation or monitoring state is reset.
+/// `AppModel.appLanguage` is the persisted source of truth and calls `apply`.
+final class InterfaceLanguage: ObservableObject {
+    static let shared = InterfaceLanguage()
+
+    @Published private(set) var language: UILanguage = Localization.language
+
+    /// Main thread only. Sets the lookup language first, then publishes.
+    func apply(_ language: UILanguage) {
+        Localization.language = language
+        if self.language != language { self.language = language }
+    }
+}

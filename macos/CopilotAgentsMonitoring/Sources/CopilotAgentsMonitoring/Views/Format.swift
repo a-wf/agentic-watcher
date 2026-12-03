@@ -2,27 +2,37 @@ import CAMCore
 import Foundation
 
 enum Format {
+    /// "1 file" / "3 files". In another interface language the noun comes
+    /// from the table key "#" + singular (Chinese has no plural forms and
+    /// carries its own measure word, e.g. "3 个文件"); without one, English.
     static func counted<N: BinaryInteger>(_ count: N, _ singular: String, plural: String? = nil) -> String {
-        "\(count) \(count == 1 ? singular : (plural ?? singular + "s"))"
+        if !Localization.isEnglish {
+            let key = "#" + singular
+            let noun = L(key)
+            if noun != key { return "\(count) \(noun)" }
+        }
+        return "\(count) \(count == 1 ? singular : (plural ?? singular + "s"))"
     }
 
     static func basisName(_ basis: UsageBasis) -> String {
-        basis == .otelChatSpan ? "Measured" : basis.shortName
+        basis == .otelChatSpan ? L("Measured") : LD(basis.shortName)
     }
 
     static func freshness(
         generatedAt: Date?, refreshing: Bool, status: String?,
         completedAt: Date?, backfilling: Bool, now: Date
     ) -> String {
-        if refreshing { return "Refreshing…" }
-        if let status, status != "Refreshed" { return status }
+        if refreshing { return L("Refreshing…") }
+        // `status` is the model's fixed English text (compared as such);
+        // only its display is translated.
+        if let status, status != "Refreshed" { return LD(status) }
         let justCompleted = status == "Refreshed" && completedAt.map {
             let age = now.timeIntervalSince($0)
             return age >= 0 && age < 5
         } == true
-        if backfilling { return justCompleted ? "Refreshed · Updating history…" : "Updating history…" }
-        if justCompleted { return "Refreshed" }
-        return generatedAt.map { "Updated \(relative($0, now: now))" } ?? "Starting…"
+        if backfilling { return justCompleted ? L("Refreshed · Updating history…") : L("Updating history…") }
+        if justCompleted { return L("Refreshed") }
+        return generatedAt.map { L("Updated {0}", relative($0, now: now)) } ?? L("Starting…")
     }
 
     /// Compact token count: 950, 12.3K, 4.56M, 1.2B.
@@ -48,28 +58,28 @@ enum Format {
     }
 
     static func statAccessibility(_ stat: TokenStat, facts: Int64) -> String {
-        guard !stat.isUnknown else { return "unknown" }
-        if stat.known < facts { return "\(stat.sum), reported by \(stat.known) of \(facts)" }
+        guard !stat.isUnknown else { return L("unknown") }
+        if stat.known < facts { return L("{0}, reported by {1} of {2}", stat.sum, stat.known, facts) }
         return "\(stat.sum)"
     }
 
     static func relative(_ date: Date?, now: Date) -> String {
-        guard let date else { return "time unknown" }
+        guard let date else { return L("time unknown") }
         let seconds = max(0, now.timeIntervalSince(date))
         switch seconds {
-        case ..<5: return "just now"
-        case ..<60: return "\(Int(seconds))s ago"
-        case ..<3_600: return "\(Int(seconds / 60))m ago"
-        case ..<86_400: return "\(Int(seconds / 3_600))h ago"
-        default: return "\(Int(seconds / 86_400))d ago"
+        case ..<5: return L("just now")
+        case ..<60: return L("{0}s ago", Int(seconds))
+        case ..<3_600: return L("{0}m ago", Int(seconds / 60))
+        case ..<86_400: return L("{0}h ago", Int(seconds / 3_600))
+        default: return L("{0}d ago", Int(seconds / 86_400))
         }
     }
 
     static func duration(milliseconds: Int64) -> String {
         let total = Int(milliseconds / 1_000)
-        if total < 60 { return "\(total)s" }
-        if total < 3_600 { return "\(total / 60)m \(total % 60)s" }
-        return "\(total / 3_600)h \((total % 3_600) / 60)m"
+        if total < 60 { return L("{0}s", total) }
+        if total < 3_600 { return L("{0}m {1}s", total / 60, total % 60) }
+        return L("{0}h {1}m", total / 3_600, (total % 3_600) / 60)
     }
 
     static func bytes(_ value: Int64) -> String {
@@ -82,13 +92,21 @@ enum Format {
 
     static func dayLabel(_ date: Date) -> String {
         let formatter = DateFormatter()
+        if !Localization.isEnglish { formatter.locale = Localization.formatLocale }
         formatter.setLocalizedDateFormatFromTemplate("EEEEE")
         return formatter.string(from: date)
     }
 
+    /// A date without time ("Dec 3, 2026"; the interface language's format).
+    static func date(_ date: Date, style: Date.FormatStyle.DateStyle = .abbreviated) -> String {
+        guard !Localization.isEnglish else { return date.formatted(date: style, time: .omitted) }
+        return date.formatted(Date.FormatStyle(date: style, time: .omitted).locale(Localization.formatLocale))
+    }
+
     static func dateTime(_ date: Date?) -> String {
-        guard let date else { return "unknown" }
-        return date.formatted(date: .abbreviated, time: .shortened)
+        guard let date else { return L("unknown") }
+        guard !Localization.isEnglish else { return date.formatted(date: .abbreviated, time: .shortened) }
+        return date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(Localization.formatLocale))
     }
 }
 
@@ -100,7 +118,7 @@ struct CoveragePresentation {
     init(source: SourceCoverage) {
         let excluded = source.filesExcludedByWindow
         neutralHistory = excluded > 0
-            ? "\(Format.counted(excluded, "file")) not read by design. Adjust Settings → Backfill window to include older history."
+            ? L("{0} not read by design. Adjust Settings → Backfill window to include older history.", Format.counted(excluded, "file"))
             : nil
         // Match only the exact reason emitted by SourceCoverage.finalize,
         // and only when its structured counter and root state establish it.
@@ -110,19 +128,20 @@ struct CoveragePresentation {
         // Exact generated-copy wrappers only; unknown diagnostic reasons pass
         // through unchanged. These do not alter the core reasons contract.
         let displayReasons: [(String, String)] = [
-            ("\(refused) entr(y/ies) refused", "\(Format.counted(refused, "entry", plural: "entries")) refused"),
-            ("\(source.filesWithPendingTail) file(s) end in an unterminated record", "\(Format.counted(source.filesWithPendingTail, "file")) with an unterminated record"),
-            ("\(c.oversize) record(s) over the size bound skipped", "\(Format.counted(c.oversize, "record")) over the size bound skipped"),
+            ("\(refused) entr(y/ies) refused", L("{0} refused", Format.counted(refused, "entry", plural: "entries"))),
+            ("\(source.filesWithPendingTail) file(s) end in an unterminated record", L("{0} with an unterminated record", Format.counted(source.filesWithPendingTail, "file"))),
+            ("\(c.oversize) record(s) over the size bound skipped", L("{0} over the size bound skipped", Format.counted(c.oversize, "record"))),
             ("\(c.malformed + c.nonObject) malformed record(s)", Format.counted(c.malformed + c.nonObject, "malformed record")),
-            ("\(c.unrecognized) record(s) with unrecognized shape", "\(Format.counted(c.unrecognized, "record")) with unrecognized shape"),
-            ("\(c.missingIdentifier) record(s) missing an identifier", "\(Format.counted(c.missingIdentifier, "record")) missing an identifier"),
-            ("\(c.cappedRecords) per-record bound occurrence(s) (spans, attributes, or models); excess skipped", "\(Format.counted(c.cappedRecords, "per-record bound occurrence")) (spans, attributes, or models); excess skipped"),
-            ("\(source.generationResets) file replacement/truncation(s) re-read; totals may overlap", "\(Format.counted(source.generationResets, "file replacement/truncation")) re-read; totals may overlap")
+            ("\(c.unrecognized) record(s) with unrecognized shape", L("{0} with unrecognized shape", Format.counted(c.unrecognized, "record"))),
+            ("\(c.missingIdentifier) record(s) missing an identifier", L("{0} missing an identifier", Format.counted(c.missingIdentifier, "record"))),
+            ("\(c.cappedRecords) per-record bound occurrence(s) (spans, attributes, or models); excess skipped", L("{0} (spans, attributes, or models); excess skipped", Format.counted(c.cappedRecords, "per-record bound occurrence"))),
+            ("\(source.generationResets) file replacement/truncation(s) re-read; totals may overlap", L("{0} re-read; totals may overlap", Format.counted(source.generationResets, "file replacement/truncation")))
         ]
         warningReasons = source.reasons.filter {
             !(source.rootStatus == .available && excluded > 0 && $0 == scopeReason)
         }.map { reason in
-            displayReasons.first { $0.0 == reason }?.1 ?? reason
+            // Other core reasons: fixed English text, translated for display.
+            displayReasons.first { $0.0 == reason }?.1 ?? LD(reason)
         }
     }
 }
@@ -145,15 +164,17 @@ struct HistoryDayPresentation {
         return partial ? "*" : ""
     }
     var summary: String {
-        guard hasFacts else { return "No usage recorded" }
-        return "\(Format.stat(totals.input, facts: totals.facts)) input / \(Format.stat(totals.output, facts: totals.facts)) output · \(Format.counted(totals.facts, "call"))"
+        guard hasFacts else { return L("No usage recorded") }
+        return L("{0} input / {1} output · {2}", Format.stat(totals.input, facts: totals.facts),
+                 Format.stat(totals.output, facts: totals.facts), Format.counted(totals.facts, "call"))
     }
     var caveat: String? {
-        partial ? "Input/output partially reported or unknown; — means unknown, not zero. * marks a field reported by only some calls." : nil
+        partial ? L("Input/output partially reported or unknown; — means unknown, not zero. * marks a field reported by only some calls.") : nil
     }
     var accessibility: String {
-        guard hasFacts else { return "No usage recorded" }
-        return "input \(Format.statAccessibility(totals.input, facts: totals.facts)), output \(Format.statAccessibility(totals.output, facts: totals.facts)), \(Format.counted(totals.facts, "call"))"
-            + (partial ? ", input/output partially reported or unknown" : "")
+        guard hasFacts else { return L("No usage recorded") }
+        return L("input {0}, output {1}, {2}", Format.statAccessibility(totals.input, facts: totals.facts),
+                 Format.statAccessibility(totals.output, facts: totals.facts), Format.counted(totals.facts, "call"))
+            + (partial ? L(", input/output partially reported or unknown") : "")
     }
 }

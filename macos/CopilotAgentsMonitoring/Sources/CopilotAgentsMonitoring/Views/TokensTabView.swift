@@ -36,11 +36,11 @@ struct TokensTabView: View {
                             Button {
                                 details.removeLast()
                             } label: {
-                                Label("Back", systemImage: "chevron.left")
+                                Label(L("Back"), systemImage: "chevron.left")
                             }
                             .buttonStyle(.plain)
                             .keyboardShortcut("[", modifiers: .command)
-                            .accessibilityLabel("Back to previous Tokens view")
+                            .accessibilityLabel(L("Back to previous Tokens view"))
                             Spacer()
                             Text(verbatim: destination.title)
                                 .font(.system(size: 11, weight: .semibold, design: .rounded))
@@ -76,7 +76,7 @@ struct TokensTabView: View {
                         // zero, never endless loading) and show no other
                         // period's numbers as if they were this one.
                         Card {
-                            Label("\(TokenFormat.periodTitle(model.tokenPeriod)) unavailable: stored usage records could not be read. Retrying with the next update.",
+                            Label(L("{0} unavailable: stored usage records could not be read. Retrying with the next update.", TokenFormat.periodTitle(model.tokenPeriod)),
                                   systemImage: "exclamationmark.triangle")
                                 .font(.system(size: 11, design: .rounded))
                                 .foregroundStyle(Theme.textSecondary)
@@ -86,7 +86,7 @@ struct TokensTabView: View {
                         if stale {
                             HStack(spacing: 6) {
                                 ProgressView().controlSize(.small)
-                                Text(verbatim: "Loading \(TokenFormat.periodTitle(model.tokenPeriod))…")
+                                Text(verbatim: L("Loading {0}…", TokenFormat.periodTitle(model.tokenPeriod)))
                                     .font(.system(size: 10.5, design: .rounded))
                                     .foregroundStyle(Theme.textSecondary)
                             }
@@ -106,7 +106,7 @@ struct TokensTabView: View {
                     }
                 } else if model.accountingUnavailable {
                     Card {
-                        Label("Token usage unavailable: stored usage records could not be read.",
+                        Label(L("Token usage unavailable: stored usage records could not be read."),
                               systemImage: "exclamationmark.triangle")
                             .font(.system(size: 11, design: .rounded))
                             .foregroundStyle(Theme.textSecondary)
@@ -116,7 +116,7 @@ struct TokensTabView: View {
                     Card {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
-                            Text("Loading token usage…").foregroundStyle(Theme.textSecondary)
+                            Text(L("Loading token usage…")).foregroundStyle(Theme.textSecondary)
                         }
                     }
                 }
@@ -136,7 +136,7 @@ struct TokensTabView: View {
                 .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .foregroundStyle(Theme.textSecondary)
             Spacer()
-            Picker("Period", selection: $model.tokenPeriod) {
+            Picker(L("Period"), selection: $model.tokenPeriod) {
                 ForEach(TokenPeriod.allCases, id: \.self) { period in
                     Text(TokenFormat.periodTitle(period)).tag(period)
                 }
@@ -144,7 +144,7 @@ struct TokensTabView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .frame(width: 190)
-            .accessibilityLabel("Period")
+            .accessibilityLabel(L("Period"))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -171,10 +171,10 @@ struct TokensTabView: View {
 enum TokensViewInfo {
     static func title(_ view: TokensView) -> String {
         switch view {
-        case .home: return "Home"
-        case .models: return "Models"
-        case .sessions: return "Sessions"
-        case .tools: return "Tools"
+        case .home: return L("Home")
+        case .models: return L("Models")
+        case .sessions: return L("Sessions")
+        case .tools: return L("Tools")
         }
     }
 
@@ -193,6 +193,7 @@ enum TokensViewInfo {
 /// Always-visible view switcher (replaces the former bottom-bar menu).
 /// Each tab is a button exposing the selected trait; ⌘1–⌘4 select.
 private struct TokensSubTabs: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @Binding var selection: TokensView
 
     var body: some View {
@@ -219,13 +220,13 @@ private struct TokensSubTabs: View {
                 .help("\(TokensViewInfo.title(view)) (⌘\(index + 1))")
                 .accessibilityLabel(TokensViewInfo.title(view))
                 .accessibilityAddTraits(selected ? [.isSelected] : [])
-                .accessibilityHint("Tokens view \(index + 1) of \(TokensView.allCases.count)")
+                .accessibilityHint(L("Tokens view {0} of {1}", index + 1, TokensView.allCases.count))
             }
         }
         .padding(.horizontal, 10)
         .padding(.bottom, 6)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Tokens views")
+        .accessibilityLabel(L("Tokens views"))
     }
 }
 
@@ -239,7 +240,7 @@ private struct TokensBottomBar: View {
         HStack {
             Spacer()
             // Keeps the panel-wide ⌘Q shortcut available in this tab.
-            Button("Quit", action: model.quit)
+            Button(L("Quit"), action: model.quit)
                 .keyboardShortcut("q")
                 .frame(width: 0, height: 0)
                 .opacity(0)
@@ -248,8 +249,8 @@ private struct TokensBottomBar: View {
                 Image(systemName: "gearshape")
             }
             .buttonStyle(.borderless)
-            .help("Settings (opens the Agents tab settings)")
-            .accessibilityLabel("Settings")
+            .help(L("Settings (opens the Agents tab settings)"))
+            .accessibilityLabel(L("Settings"))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -260,20 +261,21 @@ private struct TokensBottomBar: View {
 
 /// "TOTAL TOKENS" headline used by every view.
 struct TokenTotalHeader: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let usage: TokenUsageSnapshot
     var caption = "Total tokens"
 
     var body: some View {
         let calendar = Calendar.autoupdatingCurrent
         VStack(alignment: .leading, spacing: 3) {
-            SectionTitle(text: caption, trailing: TokenFormat.periodCaption(
+            SectionTitle(text: L(caption), trailing: TokenFormat.periodCaption(
                 usage.period, earliest: usage.earliestObservation, now: usage.generatedAt, calendar: calendar
             ))
             Text(verbatim: TokenFormat.grouped(usage.totals.displayedTokens))
                 .font(.system(size: 34, weight: .semibold, design: .monospaced))
                 .minimumScaleFactor(0.5)
                 .lineLimit(1)
-                .accessibilityLabel("\(TokenFormat.grouped(usage.totals.displayedTokens)) tokens")
+                .accessibilityLabel(L("{0} tokens", TokenFormat.grouped(usage.totals.displayedTokens)))
                 .tokenDrillDown(.tokens)
             HStack(spacing: 6) {
                 Text(verbatim: TokenFormat.cost(usage.cost))
@@ -289,12 +291,12 @@ struct TokenTotalHeader: View {
                         .help(costHelp)
                 }
                 if usage.lane.isUpdatingBilling && !usage.cost.isExact {
-                    Chip(text: "Updating billing…", symbol: "arrow.triangle.2.circlepath", tint: Theme.open)
-                        .help("Older usage records are being re-read for Copilot billed amounts; until then they are estimated.")
+                    Chip(text: L("Updating billing…"), symbol: "arrow.triangle.2.circlepath", tint: Theme.open)
+                        .help(L("Older usage records are being re-read for Copilot billed amounts; until then they are estimated."))
                 }
                 if usage.totals.calls > 0 && !usage.totals.isComplete {
-                    Chip(text: "Partial", symbol: "circle.lefthalf.filled", tint: Theme.warning)
-                        .help("Some usage records did not report input or output tokens; those calls add only what they reported.")
+                    Chip(text: L("Partial"), symbol: "circle.lefthalf.filled", tint: Theme.warning)
+                        .help(L("Some usage records did not report input or output tokens; those calls add only what they reported."))
                 }
             }
             .accessibilityElement(children: .combine)
@@ -302,7 +304,7 @@ struct TokenTotalHeader: View {
             HStack(spacing: 12) {
                 Label(TokenFormat.calls(usage.totals.calls), systemImage: "arrow.triangle.2.circlepath")
                     .tokenDrillDown(.calls)
-                Label("Cache details", systemImage: "tray.2")
+                Label(L("Cache details"), systemImage: "tray.2")
                     .tokenDrillDown(.cache)
             }
             .font(.system(size: 10.5, design: .rounded))
@@ -312,7 +314,7 @@ struct TokenTotalHeader: View {
 
     private var costHelp: String {
         (TokenFormat.costDetails(usage.cost, updatingBilling: usage.lane.isUpdatingBilling)
-            + [TokenFormat.costNote(usage.cost, billingNote: usage.billingNote, pricingNote: usage.pricingNote)])
+            + [TokenFormat.costNote(usage.cost, billingNote: LD(usage.billingNote), pricingNote: LD(usage.pricingNote))])
             .joined(separator: "\n")
     }
 }
@@ -377,6 +379,7 @@ struct ModelGlyph: View {
 /// wording is used on the Agents tab (`TokensLaneBanner.message(for:)`), so
 /// both pages describe the shared accounting state identically.
 struct TokensLaneBanner: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let usage: TokenUsageSnapshot
 
     var body: some View {
@@ -395,25 +398,27 @@ struct TokensLaneBanner: View {
 
     static func message(for lane: TokenLaneStatus) -> (text: String, symbol: String, tint: Color)? {
         let billing = lane.isUpdatingBilling
-            ? "Updating billing: re-reading \(lane.billingBackfillFiles) session log\(lane.billingBackfillFiles == 1 ? "" : "s") for Copilot billed amounts (\(Format.bytes(lane.billingBackfillPendingBytes)) left); older calls are estimated until then."
+            ? (lane.billingBackfillFiles == 1
+               ? L("Updating billing: re-reading {0} session log for Copilot billed amounts ({1} left); older calls are estimated until then.", lane.billingBackfillFiles, Format.bytes(lane.billingBackfillPendingBytes))
+               : L("Updating billing: re-reading {0} session logs for Copilot billed amounts ({1} left); older calls are estimated until then.", lane.billingBackfillFiles, Format.bytes(lane.billingBackfillPendingBytes)))
             : nil
         switch lane.state {
         case .replaying:
-            return ("Reading usage records from retained session logs… \(Format.bytes(lane.pendingBytes)) left. Totals grow as history is replayed." + (billing.map { " " + $0 } ?? ""),
+            return (L("Reading usage records from retained session logs… {0} left. Totals grow as history is replayed.", Format.bytes(lane.pendingBytes)) + (billing.map { " " + $0 } ?? ""),
                     "arrow.triangle.2.circlepath", Theme.open)
         case .pausedAtDedupeBound:
-            return ("Usage-record ingestion paused: the de-duplication bound (\(TokenFormat.grouped(Int64(lane.receiptCapacity))) records) is full. Shown totals may be incomplete; ingestion resumes when retention frees space.",
+            return (L("Usage-record ingestion paused: the de-duplication bound ({0} records) is full. Shown totals may be incomplete; ingestion resumes when retention frees space.", TokenFormat.grouped(Int64(lane.receiptCapacity))),
                     "pause.circle", Theme.warning)
         case .writeFailed:
-            return ("Usage-record history could not be written; retrying.", "exclamationmark.triangle", Theme.warning)
+            return (L("Usage-record history could not be written; retrying."), "exclamationmark.triangle", Theme.warning)
         case .rootUnavailable:
-            return ("Session logs unavailable; showing stored usage only.", "slash.circle", Theme.textTertiary)
+            return (L("Session logs unavailable; showing stored usage only."), "slash.circle", Theme.textTertiary)
         case .notStarted:
-            return ("Waiting for the first collection pass…", "hourglass", Theme.textTertiary)
+            return (L("Waiting for the first collection pass…"), "hourglass", Theme.textTertiary)
         case .caughtUp:
             if let billing { return (billing, "arrow.triangle.2.circlepath", Theme.open) }
             if lane.listingIncomplete {
-                return ("Session listing incomplete this pass; some logs were not read.", "circle.lefthalf.filled", Theme.warning)
+                return (L("Session listing incomplete this pass; some logs were not read."), "circle.lefthalf.filled", Theme.warning)
             }
             return nil
         }
@@ -421,12 +426,13 @@ struct TokensLaneBanner: View {
 }
 
 private struct TokensEmptyCard: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let usage: TokenUsageSnapshot
 
     var body: some View {
         Card {
             VStack(alignment: .leading, spacing: 6) {
-                Label("No usage-record data", systemImage: "tray")
+                Label(L("No usage-record data"), systemImage: "tray")
                     .font(.system(size: 13, weight: .semibold, design: .rounded))
                 Text(verbatim: detail)
                     .font(.system(size: 10.5))
@@ -440,19 +446,20 @@ private struct TokensEmptyCard: View {
     private var detail: String {
         switch usage.lane.state {
         case .replaying, .notStarted:
-            return "Retained session logs are still being read for session.usage_record events."
+            return L("Retained session logs are still being read for session.usage_record events.")
         default:
-            return "No session.usage_record events were found in session logs modified within the last \(usage.retentionDays) days. This tab, the header and the Agents tab's Today, history and session usage all use only that source; other usage sources appear only as Agents-tab diagnostics."
+            return L("No session.usage_record events were found in session logs modified within the last {0} days. This tab, the header and the Agents tab's Today, history and session usage all use only that source; other usage sources appear only as Agents-tab diagnostics.", usage.retentionDays)
         }
     }
 }
 
 /// Empty-period placeholder inside a card.
 struct EmptyPeriodText: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     var text = "No usage in this period"
 
     var body: some View {
-        Text(verbatim: text)
+        Text(verbatim: L(text))
             .font(.system(size: 11, design: .rounded))
             .foregroundStyle(Theme.textTertiary)
     }

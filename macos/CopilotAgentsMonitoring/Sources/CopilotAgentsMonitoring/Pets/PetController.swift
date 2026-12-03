@@ -138,8 +138,12 @@ final class PetController: ObservableObject {
         panel.allowsMultipleSelection = true
         panel.resolvesAliases = false
         panel.allowedContentTypes = [.zip]
-        panel.message = "Choose up to \(Self.maxLocalSelection) pet ZIPs containing pet.json and a PNG or WebP spritesheet. Each is checked before it is added."
-        panel.prompt = "Check"
+        // Shown at once by AppKit: built in the interface language. Every
+        // import status, summary and error below is kept in English and
+        // translated for display (`LD` on the Pets page), so a finished
+        // report follows later language switches in both directions.
+        panel.message = L("Choose up to {0} pet ZIPs containing pet.json and a PNG or WebP spritesheet. Each is checked before it is added.", Self.maxLocalSelection)
+        panel.prompt = L("Check")
         NSApp.activate(ignoringOtherApps: true)
         let response = panel.runModal()
         guard response == .OK, canStartImport else { return }
@@ -177,6 +181,10 @@ final class PetController: ObservableObject {
 
     func confirmLocalBatch() {
         guard case .reviewLocalBatch(let urls) = phase, acknowledgesUnknownLicense, canStartImport else { return }
+        // Each file registers at most two display lines (status, failure);
+        // the registry keeps the newest `presentationCapacity`, so the whole
+        // current report stays localizable.
+        assert(2 * Self.maxLocalSelection <= Localization.presentationCapacity)
         localBatch = LocalBatch(urls: urls, confirmedAt: Date())
         addNextLocalZip()
     }
@@ -189,28 +197,32 @@ final class PetController: ObservableObject {
         }
         if library.isFull {
             for index in batch.nextIndex..<batch.urls.count {
-                localBatch?.failures.append("\(index + 1). \(Self.localFileLabel(batch.urls[index])): \(PetLibraryError.limitReached.message)")
+                localBatch?.failures.append(Self.failureLine(
+                    ordinal: index + 1, url: batch.urls[index], reason: PetLibraryError.limitReached.message
+                ))
             }
             localBatch?.nextIndex = batch.urls.count
             finishLocalBatch()
             return
         }
         let url = batch.urls[batch.nextIndex]
-        let label = Self.localFileLabel(url)
-        let failureLabel = "\(batch.nextIndex + 1). \(label)"
+        let ordinal = batch.nextIndex + 1
         run(
-            status: "Checking ZIP \(batch.nextIndex + 1) of \(batch.urls.count): \(label)…",
+            status: Self.checkingStatus(ordinal: ordinal, of: batch.urls.count, url: url),
             timeout: Self.validationTimeout,
             work: { try Self.validateLocalArchive(url) },
             failure: { [weak self] error in
                 guard let self, self.localBatch != nil else { return }
-                self.localBatch?.failures.append("\(failureLabel): \(Self.message(for: error))")
+                self.localBatch?.failures.append(Self.failureLine(ordinal: ordinal, url: url, reason: Self.message(for: error)))
                 self.localBatch?.nextIndex += 1
                 self.addNextLocalZip()
             },
             timedOut: { [weak self] in
                 guard let self, self.localBatch != nil else { return }
-                self.localBatch?.failures.append("\(failureLabel): Checking timed out after \(Int(Self.validationTimeout)) seconds.")
+                self.localBatch?.failures.append(Self.failureLine(
+                    ordinal: ordinal, url: url,
+                    reason: "Checking timed out after \(Int(Self.validationTimeout)) seconds."
+                ))
                 self.localBatch?.nextIndex += 1
                 self.finishLocalBatch(stopped: "Import stopped after a timeout.")
             },
@@ -224,7 +236,9 @@ final class PetController: ObservableObject {
                         switch result {
                         case .success: self.localBatch?.added += 1
                         case .failure(let error):
-                            self.localBatch?.failures.append("\(failureLabel): \(Self.message(for: error))")
+                            self.localBatch?.failures.append(
+                                Self.failureLine(ordinal: ordinal, url: url, reason: Self.message(for: error))
+                            )
                         }
                         self.localBatch?.nextIndex += 1
                         self.addNextLocalZip()
@@ -239,6 +253,8 @@ final class PetController: ObservableObject {
         localBatch = nil
         acknowledgesUnknownLicense = false
         let remaining = batch.urls.count - batch.nextIndex
+        // Kept in English like every import message; the Pets page shows it
+        // through `LD`, so it follows later language switches.
         var summary = "Added \(batch.added) of \(batch.urls.count) pets."
         summary += batch.added > 0 ? " The first added pet was selected; saved additions are kept." : " No pets were added; your previous selection is unchanged."
         if let stopped { summary += " \(stopped)" }
@@ -246,9 +262,52 @@ final class PetController: ObservableObject {
         phase = .batchFinished(summary, failures: batch.failures)
     }
 
+    /// One batch failure as stored in the report: English
+    /// "N. <file label>: <reason>" (unchanged format). Its presentation is
+    /// registered with the parts kept separately, so in another interface
+    /// language the file name is shown verbatim (never parsed back out of
+    /// the line or translated), only the generated "ZIP file" fallback and
+    /// the fixed reason are translated, and an already finished report
+    /// follows later language switches.
+    static func failureLine(ordinal: Int, url: URL, reason: String) -> String {
+        let name = localFileName(url)
+        let fallback = generatedFileLabel
+        let line = "\(ordinal). \(name ?? fallback): \(reason)"
+        Localization.registerPresentation(of: line) {
+            "\(ordinal). \(name ?? L(fallback)): \(LD(reason))"
+        }
+        return line
+    }
+
+    /// "Checking ZIP i of n: <file label>…" in English, registered like
+    /// `failureLine` (verbatim name, translated fallback and wording).
+    static func checkingStatus(ordinal: Int, of count: Int, url: URL) -> String {
+        let name = localFileName(url)
+        let fallback = generatedFileLabel
+        let status = "Checking ZIP \(ordinal) of \(count): \(name ?? fallback)…"
+        Localization.registerPresentation(of: status) {
+            L("Checking ZIP {0} of {1}: {2}…", ordinal, count, name ?? L(fallback))
+        }
+        return status
+    }
+
+    /// The label used when a file name has nothing visible.
+    static let generatedFileLabel = "ZIP file"
+
+    /// `localFileLabel` for display: the file name verbatim, or the
+    /// generated fallback in the interface language.
+    static func localFileDisplayLabel(_ url: URL) -> String {
+        localFileName(url) ?? L(generatedFileLabel)
+    }
+
     /// Filenames are transient, display-safe and byte-bounded; no paths
     /// enter the report or the library. The ordinal disambiguates duplicates.
     static func localFileLabel(_ url: URL) -> String {
+        localFileName(url) ?? generatedFileLabel
+    }
+
+    /// The display-safe file name, or nil when it has nothing visible.
+    static func localFileName(_ url: URL) -> String? {
         let cleaned = TextSanitizer.singleLine(url.lastPathComponent)
         let label = TextSanitizer.truncate(cleaned, maxBytes: 160).text
         let hasVisibleContent = label.unicodeScalars.contains { scalar in
@@ -266,7 +325,7 @@ final class PetController: ObservableObject {
                 return true
             }
         }
-        return hasVisibleContent ? label : "ZIP file"
+        return hasVisibleContent ? label : nil
     }
 
     nonisolated private static func validateLocalArchive(_ url: URL) throws -> ValidatedPetPackage {

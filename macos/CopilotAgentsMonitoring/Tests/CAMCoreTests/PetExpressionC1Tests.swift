@@ -163,6 +163,35 @@ final class PetExpressionC1Tests: XCTestCase {
                                              recent: [(.workStarted, String(repeating: "x", count: 1_025))]))
     }
 
+    func testPromptPrefersFocusOnlyForCurrentVerifiedWorkWithoutForcingIt() throws {
+        let recent: [(PetExpressionEvent, String)] = PetExpressionEvent.allCases.map { ($0, "4+") }
+        for event in PetExpressionEvent.allCases {
+            let roles = event == .subagentActive ? PetAgentRole.allCases.map(Optional.some) : [nil]
+            let prefersFocus = event == .workStarted || event == .subagentActive
+            for role in roles {
+                let query = PetExpressionQuery(event: event, agentRole: role)
+                // A working status and prior work must not bias a routine event.
+                let prompt = try XCTUnwrap(PetExpressionPrompt.make(
+                    query: query, status: .working,
+                    sequence: Array(repeating: .subagentCompleted, count: 6) + [.workStarted, event], recent: recent
+                ))
+                let context = "\(event.rawValue), \(String(describing: role))"
+                XCTAssertLessThanOrEqual(prompt.utf8.count, 1_024, context)
+                XCTAssertEqual(prompt.contains("prefer focus over none"), prefersFocus, context)
+                XCTAssertEqual(prompt.contains("Prefer none when routine."), !prefersFocus, context)
+                if let role { XCTAssertTrue(prompt.contains("\nAgent type: \(role.rawValue)\n"), context) }
+                let optOut = PetExpressionResponse.choice(
+                    fromModelText: #"{"expression":"none","animation":"none"}"#, query: query
+                )
+                XCTAssertEqual(optOut?.expression, PetExpression.none, context)
+                let focus = PetExpressionResponse.choice(
+                    fromModelText: #"{"expression":"focus","animation":"none"}"#, query: query
+                )
+                XCTAssertEqual(focus?.expression, prefersFocus ? .focus : nil, context)
+            }
+        }
+    }
+
     func testCompletedReplyRequiresOneAllowlistedExpressionAndRejectsInvalidOrEventMismatchedText() throws {
         for event in PetExpressionEvent.allCases {
             for expression in PetExpression.allCases {

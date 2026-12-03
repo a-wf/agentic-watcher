@@ -6,6 +6,7 @@ func tokenBucketLabel(_ date: Date, timeZoneIdentifier: String, includesTime: Bo
     var calendar = Calendar.current
     calendar.timeZone = TimeZone(identifier: timeZoneIdentifier) ?? calendar.timeZone
     let formatter = DateFormatter()
+    if !Localization.isEnglish { formatter.locale = Localization.formatLocale }
     formatter.calendar = calendar
     formatter.timeZone = calendar.timeZone
     formatter.dateStyle = .medium
@@ -22,23 +23,23 @@ enum TokenDetailDestination: Equatable {
 
     var title: String {
         switch self {
-        case .tokens: return "Token breakdown"
-        case .cost: return "Cost & AI credits"
-        case .calls: return "Model calls"
-        case .cache: return "Cache & reasoning"
-        case .limits: return "Copilot limits"
-        case .models: return "Model breakdown"
-        case .sessions: return "Session breakdown"
-        case .tools: return "Tool calls"
-        case .provider: return "Provider usage"
-        case .model: return "Model usage"
-        case .session: return "Session usage"
-        case .tool: return "Tool usage"
-        case .activity: return "Daily activity"
-        case .day: return "Day activity"
-        case .trend: return "Token trend"
-        case .trendPoint: return "Trend interval"
-        case .availability: return "Data availability"
+        case .tokens: return L("Token breakdown")
+        case .cost: return L("Cost & AI credits")
+        case .calls: return L("Model calls")
+        case .cache: return L("Cache & reasoning")
+        case .limits: return L("Copilot limits")
+        case .models: return L("Model breakdown")
+        case .sessions: return L("Session breakdown")
+        case .tools: return L("Tool calls")
+        case .provider: return L("Provider usage")
+        case .model: return L("Model usage")
+        case .session: return L("Session usage")
+        case .tool: return L("Tool usage")
+        case .activity: return L("Daily activity")
+        case .day: return L("Day activity")
+        case .trend: return L("Token trend")
+        case .trendPoint: return L("Trend interval")
+        case .availability: return L("Data availability")
         }
     }
 }
@@ -72,7 +73,7 @@ private struct TokenDrillDown: ViewModifier {
                 .fill(hovered ? Color.white.opacity(0.06) : Color.clear)
         )
         .onHover { hovered = $0 }
-        .accessibilityHint("Opens \(destination.title) in this panel")
+        .accessibilityHint(L("Opens {0} in this panel", destination.title))
     }
 }
 
@@ -83,13 +84,14 @@ extension View {
 }
 
 struct TokensDetailView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let usage: TokenUsageSnapshot
     let destination: TokenDetailDestination
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             SectionTitle(text: destination.title, trailing: TokenFormat.periodTitle(usage.period))
-            note("Snapshot \(Format.dateTime(usage.generatedAt)) · \(usage.timeZoneIdentifier). Values refresh with the Tokens snapshot.")
+            note(L("Snapshot {0} · {1}. Values refresh with the Tokens snapshot.", Format.dateTime(usage.generatedAt), usage.timeZoneIdentifier))
             content
         }
     }
@@ -100,7 +102,7 @@ struct TokensDetailView: View {
         case .tokens, .calls, .cache:
             countsCard(usage.totals)
             if destination == .calls {
-                note("A model call is one contributing session.usage_record event, not a user message or tool invocation. Tool counts are reported separately.")
+                note(L("A model call is one contributing session.usage_record event, not a user message or tool invocation. Tool counts are reported separately."))
             }
             modelList(usage.models)
             sessionList
@@ -122,10 +124,10 @@ struct TokensDetailView: View {
         case .model(let id):
             if let row = usage.models.first(where: { $0.id == id }) {
                 heading(TokenFormat.modelName(row.model))
-                note("Provider: \(TokenFormat.providerName(row.provider))\nModel ID: \(row.model.isEmpty ? "Not reported" : row.model)")
+                note(L("Provider: {0}\nModel ID: {1}", TokenFormat.providerName(row.provider), row.model.isEmpty ? L("Not reported") : row.model))
                 countsCard(row.counts)
                 costCard(row.cost)
-                note("This is the selected period's provider/model aggregate. Per-session attribution for this model is not included in the snapshot.")
+                note(L("This is the selected period's provider/model aggregate. Per-session attribution for this model is not included in the snapshot."))
             } else {
                 unavailable
             }
@@ -134,16 +136,16 @@ struct TokensDetailView: View {
         case .session(let id):
             if let row = usage.sessions.first(where: { $0.id == id }) {
                 heading(row.title ?? row.sessionKey)
-                note("Session: \(row.sessionKey)")
-                if let latest = row.latestAt { note("Latest usage: \(Format.dateTime(latest))") }
+                note(L("Session: {0}", row.sessionKey))
+                if let latest = row.latestAt { note(L("Latest usage: {0}", Format.dateTime(latest))) }
                 countsCard(row.counts)
                 costCard(row.cost)
                 Card {
                     VStack(alignment: .leading, spacing: 8) {
-                        SectionTitle(text: "Reported providers & models")
+                        SectionTitle(text: L("Reported providers & models"))
                         ForEach(row.providers, id: \.self) { heading(TokenFormat.providerName($0)) }
                         ForEach(row.models, id: \.self) { heading(TokenFormat.modelName($0)) }
-                        note("These are distinct labels seen in this session during the selected period. Per-model counts, costs, and provider/model pairings within a session are not available in this snapshot.")
+                        note(L("These are distinct labels seen in this session during the selected period. Per-model counts, costs, and provider/model pairings within a session are not available in this snapshot."))
                     }
                 }
             } else {
@@ -158,8 +160,8 @@ struct TokensDetailView: View {
                 heading(row.tool)
                 Card {
                     VStack(alignment: .leading, spacing: 8) {
-                        metric("Reported tool calls", TokenFormat.grouped(row.calls))
-                        metric("Share of reported tool calls", TokenFormat.share(row.calls, of: usage.toolCalls))
+                        metric(L("Reported tool calls"), TokenFormat.grouped(row.calls))
+                        metric(L("Share of reported tool calls"), TokenFormat.share(row.calls, of: usage.toolCalls))
                         toolNote
                     }
                 }
@@ -167,15 +169,15 @@ struct TokensDetailView: View {
                 unavailable
             }
         case .activity:
-            note("Fixed activity window, independent of the selected period. \(usage.activeDays) days have reported tokens or calls. This is retained usage, not a complete account history.")
+            note(L("Fixed activity window, independent of the selected period. {0} days have reported tokens or calls. This is retained usage, not a complete account history.", usage.activeDays))
             Card {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(usage.heatmap.reversed()) { point in
                         metric(bucketLabel(point.day),
-                               "\(TokenFormat.grouped(point.tokens)) tokens · \(TokenFormat.calls(point.calls))")
+                               L("{0} tokens · {1}", TokenFormat.grouped(point.tokens), TokenFormat.calls(point.calls)))
                             .tokenDrillDown(.day(point.day))
                     }
-                    if usage.heatmap.isEmpty { EmptyPeriodText(text: "No activity window available") }
+                    if usage.heatmap.isEmpty { EmptyPeriodText(text: L("No activity window available")) }
                 }
             }
         case .day(let day):
@@ -183,20 +185,22 @@ struct TokensDetailView: View {
                 heading(bucketLabel(point.day))
                 Card {
                     VStack(alignment: .leading, spacing: 8) {
-                        metric("Reported input + output", TokenFormat.grouped(point.tokens))
-                        metric("Model calls", TokenFormat.grouped(point.calls))
-                        note("Local calendar day in the fixed activity window, independent of the period selector. Zero means no reported usage in this bucket, not proof of no activity. Category, cost, and session breakdowns for this day are not included.")
+                        metric(L("Reported input + output"), TokenFormat.grouped(point.tokens))
+                        metric(L("Model calls"), TokenFormat.grouped(point.calls))
+                        note(L("Local calendar day in the fixed activity window, independent of the period selector. Zero means no reported usage in this bucket, not proof of no activity. Category, cost, and session breakdowns for this day are not included."))
                     }
                 }
             } else {
                 unavailable
             }
         case .trend:
-            note("Reported input + output by local \(usage.trendGranularity == .hour ? "hour" : "day") in the selected period. Missing token fields contribute only what was reported.")
+            note(usage.trendGranularity == .hour
+                 ? L("Reported input + output by local hour in the selected period. Missing token fields contribute only what was reported.")
+                 : L("Reported input + output by local day in the selected period. Missing token fields contribute only what was reported."))
             Card {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(usage.trend) { point in
-                        metric(bucketLabel(point.start, includesTime: usage.trendGranularity == .hour), "\(TokenFormat.grouped(point.tokens)) tokens")
+                        metric(bucketLabel(point.start, includesTime: usage.trendGranularity == .hour), L("{0} tokens", TokenFormat.grouped(point.tokens)))
                             .tokenDrillDown(.trendPoint(point.start))
                     }
                     if usage.trend.isEmpty { EmptyPeriodText() }
@@ -207,8 +211,10 @@ struct TokensDetailView: View {
                 heading(bucketLabel(point.start, includesTime: usage.trendGranularity == .hour))
                 Card {
                     VStack(alignment: .leading, spacing: 8) {
-                        metric("Reported input + output", TokenFormat.grouped(point.tokens))
-                        note("Interval begins at this local \(usage.trendGranularity == .hour ? "hour" : "day"). No category, cost, call-count, or session breakdown is available for this interval in the snapshot.")
+                        metric(L("Reported input + output"), TokenFormat.grouped(point.tokens))
+                        note(usage.trendGranularity == .hour
+                             ? L("Interval begins at this local hour. No category, cost, call-count, or session breakdown is available for this interval in the snapshot.")
+                             : L("Interval begins at this local day. No category, cost, call-count, or session breakdown is available for this interval in the snapshot."))
                     }
                 }
             } else {
@@ -228,47 +234,47 @@ struct TokensDetailView: View {
     private func countsCard(_ counts: TokenCounts) -> some View {
         Card {
             VStack(alignment: .leading, spacing: 8) {
-                SectionTitle(text: "Usage-record counts")
-                metric("Reported input + output", TokenFormat.grouped(counts.displayedTokens))
-                metric("Model calls", TokenFormat.grouped(counts.calls))
-                stat("Input (includes cache)", counts.input, calls: counts.calls)
-                stat("Output", counts.output, calls: counts.calls)
-                stat("Cache read · of input", counts.cacheRead, calls: counts.calls)
-                stat("Cache write · of input", counts.cacheWrite, calls: counts.calls)
-                stat("Reasoning · of output", counts.reasoning, calls: counts.calls)
-                metric("Cache hit ratio", counts.cacheHitRatio.map { String(format: "%.1f%%", $0 * 100) } ?? "Unavailable")
-                metric("Output tokens / second", counts.outputTokensPerSecond.map { String(format: "%.1f", $0) } ?? "Unavailable")
-                note("Total = reported input + output. Cache and reasoning are “of which” categories and are never added again. Unknown fields are not zero; partial sums include only reporting calls. Cache hit ratio requires input and cache-read counts for every call. Throughput uses only calls reporting both output and duration.")
+                SectionTitle(text: L("Usage-record counts"))
+                metric(L("Reported input + output"), TokenFormat.grouped(counts.displayedTokens))
+                metric(L("Model calls"), TokenFormat.grouped(counts.calls))
+                stat(L("Input (includes cache)"), counts.input, calls: counts.calls)
+                stat(L("Output"), counts.output, calls: counts.calls)
+                stat(L("Cache read · of input"), counts.cacheRead, calls: counts.calls)
+                stat(L("Cache write · of input"), counts.cacheWrite, calls: counts.calls)
+                stat(L("Reasoning · of output"), counts.reasoning, calls: counts.calls)
+                metric(L("Cache hit ratio"), counts.cacheHitRatio.map { String(format: "%.1f%%", $0 * 100) } ?? L("Unavailable"))
+                metric(L("Output tokens / second"), counts.outputTokensPerSecond.map { String(format: "%.1f", $0) } ?? L("Unavailable"))
+                note(L("Total = reported input + output. Cache and reasoning are “of which” categories and are never added again. Unknown fields are not zero; partial sums include only reporting calls. Cache hit ratio requires input and cache-read counts for every call. Throughput uses only calls reporting both output and duration."))
             }
         }
     }
 
     private func stat(_ label: String, _ stat: TokenStat, calls: Int64) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            metric(label, stat.isUnknown ? "Unavailable" : TokenFormat.grouped(stat.sum))
-            note("\(TokenFormat.grouped(stat.known)) of \(TokenFormat.grouped(calls)) calls reported this field")
+            metric(label, stat.isUnknown ? L("Unavailable") : TokenFormat.grouped(stat.sum))
+            note(L("{0} of {1} calls reported this field", TokenFormat.grouped(stat.known), TokenFormat.grouped(calls)))
         }
     }
 
     private func costCard(_ cost: CostEstimate) -> some View {
         Card {
             VStack(alignment: .leading, spacing: 8) {
-                SectionTitle(text: "Cost & AI credits")
-                metric("Shown cost", TokenFormat.cost(cost))
+                SectionTitle(text: L("Cost & AI credits"))
+                metric(L("Shown cost"), TokenFormat.cost(cost))
                     .accessibilityLabel(TokenFormat.costAccessibility(cost))
                 ForEach(Array(TokenFormat.costDetails(cost, updatingBilling: usage.lane.isUpdatingBilling).enumerated()), id: \.offset) { _, line in
                     note(line)
                 }
-                metric("Copilot-billed calls", TokenFormat.grouped(cost.billedCalls))
-                metric("Fallback-priced calls", TokenFormat.grouped(cost.pricedCalls))
-                metric("Unpriced calls", TokenFormat.grouped(cost.unpricedCalls))
+                metric(L("Copilot-billed calls"), TokenFormat.grouped(cost.billedCalls))
+                metric(L("Fallback-priced calls"), TokenFormat.grouped(cost.pricedCalls))
+                metric(L("Unpriced calls"), TokenFormat.grouped(cost.unpricedCalls))
                 if cost.billedCalls == 0 {
-                    note("Billed AI credits are unavailable for these calls; an API-price estimate is not a Copilot bill or an estimate of billed credits.")
+                    note(L("Billed AI credits are unavailable for these calls; an API-price estimate is not a Copilot bill or an estimate of billed credits."))
                 }
-                note("1 billed AI credit = $0.01. Credits describe only the Copilot-billed portion; dollar and credit displays are rounded.")
-                note("For aggregates mixing billed and unbilled calls, fallback pricing is scaled to the unbilled token share of each stored row (call share if no tokens were reported). It is approximate, not an exact per-call bill.")
-                note(TokenFormat.costNote(cost, billingNote: usage.billingNote, pricingNote: usage.pricingNote))
-                note(usage.pricingProvenance)
+                note(L("1 billed AI credit = $0.01. Credits describe only the Copilot-billed portion; dollar and credit displays are rounded."))
+                note(L("For aggregates mixing billed and unbilled calls, fallback pricing is scaled to the unbilled token share of each stored row (call share if no tokens were reported). It is approximate, not an exact per-call bill."))
+                note(TokenFormat.costNote(cost, billingNote: LD(usage.billingNote), pricingNote: LD(usage.pricingNote)))
+                note(LD(usage.pricingProvenance))
             }
         }
     }
@@ -276,7 +282,7 @@ struct TokensDetailView: View {
     private func modelList(_ rows: [TokenModelRow]) -> some View {
         Card {
             VStack(alignment: .leading, spacing: 8) {
-                SectionTitle(text: "Models", trailing: "\(rows.count)")
+                SectionTitle(text: L("Models"), trailing: "\(rows.count)")
                 if rows.isEmpty { EmptyPeriodText() }
                 ForEach(rows) { row in
                     VStack(alignment: .leading, spacing: 3) {
@@ -292,7 +298,7 @@ struct TokensDetailView: View {
     private var sessionList: some View {
         Card {
             VStack(alignment: .leading, spacing: 8) {
-                SectionTitle(text: "Sessions", trailing: "\(usage.sessionCount)")
+                SectionTitle(text: L("Sessions"), trailing: "\(usage.sessionCount)")
                 if usage.sessions.isEmpty { EmptyPeriodText() }
                 ForEach(usage.sessions) { row in
                     VStack(alignment: .leading, spacing: 3) {
@@ -301,7 +307,7 @@ struct TokensDetailView: View {
                     }
                     .tokenDrillDown(.session(row.id))
                 }
-                note("Showing \(usage.sessions.count) of \(usage.sessionCount) sessions, newest first. Totals can include sessions outside this bounded list.")
+                note(L("Showing {0} of {1} sessions, newest first. Totals can include sessions outside this bounded list.", usage.sessions.count, usage.sessionCount))
             }
         }
     }
@@ -309,21 +315,21 @@ struct TokensDetailView: View {
     private var limits: some View {
         Card {
             VStack(alignment: .leading, spacing: 8) {
-                SectionTitle(text: "Latest local quota observations")
-                note("Quotas come from model.model_call_success, not a live account API. They are latest observations per category, independent of the selected usage period; they are not computed by subtracting this period's token or cost totals.")
+                SectionTitle(text: L("Latest local quota observations"))
+                note(L("Quotas come from model.model_call_success, not a live account API. They are latest observations per category, independent of the selected usage period; they are not computed by subtracting this period's token or cost totals."))
                 if usage.quotas.isEmpty {
-                    EmptyPeriodText(text: "Unavailable — no local quota snapshot found")
+                    EmptyPeriodText(text: L("Unavailable — no local quota snapshot found"))
                 }
                 ForEach(usage.quotas) { quota in
                     heading(TokenFormat.quotaLabel(quota.category))
-                    metric("Remaining", TokenFormat.remaining(quota))
-                    metric("Entitlement (requests)", quota.entitlementRequests.map { TokenFormat.grouped($0) } ?? "Not reported")
-                    metric("Unlimited", quota.isUnlimited.map { $0 ? "Yes" : "No" } ?? "Not reported")
-                    metric("Reset", quota.resetDate.map { Format.dateTime($0) } ?? "Not reported")
-                    note("Observed \(Format.dateTime(quota.observedAt))")
+                    metric(L("Remaining"), TokenFormat.remaining(quota))
+                    metric(L("Entitlement (requests)"), quota.entitlementRequests.map { TokenFormat.grouped($0) } ?? L("Not reported"))
+                    metric(L("Unlimited"), quota.isUnlimited.map { $0 ? L("Yes") : L("No") } ?? L("Not reported"))
+                    metric(L("Reset"), quota.resetDate.map { Format.dateTime($0) } ?? L("Not reported"))
+                    note(L("Observed {0}", Format.dateTime(quota.observedAt)))
                 }
-                note("Missing quota fields do not mean zero remaining. Reset dates and percentages are reported observations; no entitlement or remaining-credit amount is inferred.")
-                metric("Period cost", TokenFormat.cost(usage.cost)).tokenDrillDown(.cost)
+                note(L("Missing quota fields do not mean zero remaining. Reset dates and percentages are reported observations; no entitlement or remaining-credit amount is inferred."))
+                metric(L("Period cost"), TokenFormat.cost(usage.cost)).tokenDrillDown(.cost)
             }
         }
     }
@@ -331,9 +337,9 @@ struct TokensDetailView: View {
     private var toolList: some View {
         Card {
             VStack(alignment: .leading, spacing: 8) {
-                metric("Reported tool calls", TokenFormat.grouped(usage.toolCalls))
+                metric(L("Reported tool calls"), TokenFormat.grouped(usage.toolCalls))
                 toolNote
-                if usage.tools.isEmpty { EmptyPeriodText(text: "No tool counts reported in this period") }
+                if usage.tools.isEmpty { EmptyPeriodText(text: L("No tool counts reported in this period")) }
                 ForEach(usage.tools) { row in
                     metric(row.tool, TokenFormat.grouped(row.calls))
                         .tokenDrillDown(.tool(row.id))
@@ -343,35 +349,35 @@ struct TokensDetailView: View {
     }
 
     private var toolNote: some View {
-        note("Tool counts are reported by usage records, not reconstructed tool executions. No per-tool tokens, costs, sessions, or success/failure results are included. “other” groups names beyond the stored-name bound. Missing counts do not prove a tool was never used.")
+        note(L("Tool counts are reported by usage records, not reconstructed tool executions. No per-tool tokens, costs, sessions, or success/failure results are included. “other” groups names beyond the stored-name bound. Missing counts do not prove a tool was never used."))
     }
 
     private var availability: some View {
         Card {
             VStack(alignment: .leading, spacing: 8) {
-                SectionTitle(text: "Coverage & source")
+                SectionTitle(text: L("Coverage & source"))
                 // This note is also clickable on the overview; leave it static
                 // here to avoid recursively opening the same destination.
-                note("Only session.usage_record events contribute token totals. Other accounting bases on the Agents tab are not added. No additional logs are opened by these details.")
-                note("Retention: \(usage.retentionDays) days. Total means retained history, not account lifetime.")
-                metric("Tracked files", "\(usage.lane.filesTracked)")
-                metric("Discovered files", "\(usage.lane.filesDiscovered)")
-                metric("Pending usage bytes", Format.bytes(usage.lane.pendingBytes))
-                metric("Accepted records · all periods", "\(usage.lane.counters.accepted)")
-                metric("Duplicates skipped", "\(usage.lane.counters.duplicates)")
-                metric("Undated skipped", "\(usage.lane.counters.undated)")
-                metric("Incomplete records", "\(usage.lane.counters.incomplete)")
-                metric("Malformed records", "\(usage.lane.counters.malformed)")
-                metric("Oversize records", "\(usage.lane.counters.oversize)")
+                note(L("Only session.usage_record events contribute token totals. Other accounting bases on the Agents tab are not added. No additional logs are opened by these details."))
+                note(L("Retention: {0} days. Total means retained history, not account lifetime.", usage.retentionDays))
+                metric(L("Tracked files"), "\(usage.lane.filesTracked)")
+                metric(L("Discovered files"), "\(usage.lane.filesDiscovered)")
+                metric(L("Pending usage bytes"), Format.bytes(usage.lane.pendingBytes))
+                metric(L("Accepted records · all periods"), "\(usage.lane.counters.accepted)")
+                metric(L("Duplicates skipped"), "\(usage.lane.counters.duplicates)")
+                metric(L("Undated skipped"), "\(usage.lane.counters.undated)")
+                metric(L("Incomplete records"), "\(usage.lane.counters.incomplete)")
+                metric(L("Malformed records"), "\(usage.lane.counters.malformed)")
+                metric(L("Oversize records"), "\(usage.lane.counters.oversize)")
                 note(laneExplanation)
-                if usage.lane.listingIncomplete { note("The latest session listing was incomplete; some logs were not read.") }
+                if usage.lane.listingIncomplete { note(L("The latest session listing was incomplete; some logs were not read.")) }
                 if usage.lane.isUpdatingBilling {
-                    note("Updating billing in \(usage.lane.billingBackfillFiles) files; \(Format.bytes(usage.lane.billingBackfillPendingBytes)) pending. Older estimated calls may become billed as existing collection catches up.")
+                    note(L("Updating billing in {0} files; {1} pending. Older estimated calls may become billed as existing collection catches up.", usage.lane.billingBackfillFiles, Format.bytes(usage.lane.billingBackfillPendingBytes)))
                 }
                 if !usage.hasAnyData {
-                    note("No retained usage-record data is available yet. Collection may still be reading history, or retained logs may not contain this event type. Details cannot recover missing fields.")
+                    note(L("No retained usage-record data is available yet. Collection may still be reading history, or retained logs may not contain this event type. Details cannot recover missing fields."))
                 } else if usage.totals.calls == 0 {
-                    note("No usage records fall in the selected period; retained data exists in other periods.")
+                    note(L("No usage records fall in the selected period; retained data exists in other periods."))
                 }
             }
         }
@@ -379,18 +385,18 @@ struct TokensDetailView: View {
 
     private var laneExplanation: String {
         switch usage.lane.state {
-        case .notStarted: return "Waiting for the first collection pass."
-        case .replaying: return "Reading retained history; totals can grow as existing collection catches up."
-        case .caughtUp: return "Usage ingestion is caught up with the latest collection pass, not necessarily a complete account history."
-        case .pausedAtDedupeBound: return "Ingestion is paused at the de-duplication bound; shown usage may be incomplete until retention frees space."
-        case .writeFailed: return "History could not be written; existing collection will retry."
-        case .rootUnavailable: return "Session logs are unavailable; only stored usage is shown."
+        case .notStarted: return L("Waiting for the first collection pass.")
+        case .replaying: return L("Reading retained history; totals can grow as existing collection catches up.")
+        case .caughtUp: return L("Usage ingestion is caught up with the latest collection pass, not necessarily a complete account history.")
+        case .pausedAtDedupeBound: return L("Ingestion is paused at the de-duplication bound; shown usage may be incomplete until retention frees space.")
+        case .writeFailed: return L("History could not be written; existing collection will retry.")
+        case .rootUnavailable: return L("Session logs are unavailable; only stored usage is shown.")
         }
     }
 
     private var unavailable: some View {
         Card {
-            note("This item is not available in the current snapshot. It may have no usage in the selected period, have expired from retention, or fall outside the newest-session limit. Go Back or choose another period.")
+            note(L("This item is not available in the current snapshot. It may have no usage in the selected period, have expired from retention, or fall outside the newest-session limit. Go Back or choose another period."))
         }
     }
 

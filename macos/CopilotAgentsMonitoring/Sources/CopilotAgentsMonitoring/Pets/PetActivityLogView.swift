@@ -14,6 +14,7 @@ import UniformTypeIdentifiers
 /// saved automatically.
 struct PetActivityLogSection: View {
     @ObservedObject var store: PetActivityLogStore
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @State private var isExpanded = false
     @State private var exportMessage: String?
 
@@ -26,54 +27,55 @@ struct PetActivityLogSection: View {
                 .padding(.top, 4)
         } label: {
             HStack(spacing: 8) {
-                Text("Activity history")
+                Text(L("Activity history"))
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
-                Text(verbatim: "\(entries.count) of \(PetActivityLog.capacity)")
+                Text(verbatim: L("{0} of {1}", entries.count, PetActivityLog.capacity))
                     .font(.system(size: 10, design: .rounded))
                     .foregroundStyle(Theme.textTertiary)
                     .monospacedDigit()
-                    .accessibilityLabel("\(entries.count) of at most \(PetActivityLog.capacity) entries")
+                    .accessibilityLabel(L("{0} of at most {1} entries", entries.count, PetActivityLog.capacity))
             }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Pet activity history")
+        .accessibilityLabel(L("Pet activity history"))
     }
 
     @ViewBuilder
     private func content(_ entries: [PetActivityLogEntry]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
-                Button("Export JSON…") { export(.json) }
+                Button(L("Export JSON…")) { export(.json) }
                     .buttonStyle(.borderless)
                     .font(.system(size: 11))
                     .disabled(entries.isEmpty)
-                    .help("Saves the current history as JSON to a file you choose.")
-                    .accessibilityHint("Saves the listed history entries, anonymous categories and times only, to a JSON file you choose. Nothing is saved automatically.")
-                Button("Export CSV…") { export(.csv) }
+                    .help(L("Saves the current history as JSON to a file you choose."))
+                    .accessibilityHint(L("Saves the listed history entries, anonymous categories and times only, to a JSON file you choose. Nothing is saved automatically."))
+                Button(L("Export CSV…")) { export(.csv) }
                     .buttonStyle(.borderless)
                     .font(.system(size: 11))
                     .disabled(entries.isEmpty)
-                    .help("Saves the current history as CSV to a file you choose.")
-                    .accessibilityHint("Saves the listed history entries, anonymous categories and times only, to a CSV file you choose. Nothing is saved automatically.")
+                    .help(L("Saves the current history as CSV to a file you choose."))
+                    .accessibilityHint(L("Saves the listed history entries, anonymous categories and times only, to a CSV file you choose. Nothing is saved automatically."))
                 Spacer(minLength: 4)
-                Button("Clear") { store.clearEntries() }
+                Button(L("Clear")) { store.clearEntries() }
                     .buttonStyle(.borderless)
                     .font(.system(size: 11))
                     .disabled(entries.isEmpty)
-                    .help("Clears this list only.")
-                    .accessibilityHint("Clears the activity log only. Pets, settings and watcher data are not changed, and cleared events are not added again.")
+                    .help(L("Clears this list only."))
+                    .accessibilityHint(L("Clears the activity log only. Pets, settings and watcher data are not changed, and cleared events are not added again."))
             }
             if let exportMessage {
-                Text(verbatim: exportMessage)
+                // Stored in English; shown in the interface language.
+                Text(verbatim: LD(exportMessage))
                     .font(.system(size: 10.5))
                     .foregroundStyle(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if entries.isEmpty {
-                Text("Nothing logged yet. Fresh Copilot activity seen while the app runs (with a sub-agent's anonymous type: review, plan/test or other/unknown), the pet's reactions to it, local-model choices, resting animations and spontaneous gestures, walks, Actions moves, and the pet's replies to your pointer and clicks on the desktop pet (wave, jump, Oops) appear here, each labelled by origin. Earlier history is never added.")
+                Text(L("Nothing logged yet. Fresh Copilot activity seen while the app runs (with a sub-agent's anonymous type: review, plan/test or other/unknown), the pet's reactions to it, local-model choices, resting animations and spontaneous gestures, walks, Actions moves, and the pet's replies to your pointer and clicks on the desktop pet (wave, jump, Oops) appear here, each labelled by origin. Earlier history is never added."))
                     .font(.system(size: 10.5))
                     .foregroundStyle(Theme.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -92,7 +94,7 @@ struct PetActivityLogSection: View {
                 .background(RoundedRectangle(cornerRadius: 6).fill(Theme.background.opacity(0.6)))
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.stroke, lineWidth: 1))
             }
-            Text("Newest first, memory only (at most \(PetActivityLog.capacity) entries, gone when the app quits; never sent, and saved only when you export it). “Applied” means set on that pet's state, not proof it was drawn. Links (#) point only to observations still listed; events the watcher dropped before the app read them are counted, not listed.")
+            Text(L("Newest first, memory only (at most {0} entries, gone when the app quits; never sent, and saved only when you export it). “Applied” means set on that pet's state, not proof it was drawn. Links (#) point only to observations still listed; events the watcher dropped before the app read them are counted, not listed.", PetActivityLog.capacity))
                 .font(.system(size: 10.5))
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -119,8 +121,8 @@ struct PetActivityLogSection: View {
             return
         }
         let panel = NSSavePanel()
-        panel.title = "Export Pet Activity History"
-        panel.prompt = "Export"
+        panel.title = L("Export Pet Activity History")
+        panel.prompt = L("Export")
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
         panel.allowedContentTypes = [format == .json ? .json : .commaSeparatedText]
@@ -145,17 +147,19 @@ struct PetActivityLogSection: View {
                     .monospacedDigit()
                 Text(verbatim: "#\(entry.sequence)")
                     .monospacedDigit()
-                Text(verbatim: "· \(entry.surface.label) · \(entry.origin.label) · \(entry.stage.label)")
+                Text(verbatim: "· \(LD(entry.surface.label)) · \(LD(entry.origin.label)) · \(LD(entry.stage.label))")
                     .lineLimit(1)
             }
             .font(.system(size: 9.5))
             .foregroundStyle(Theme.textTertiary)
-            Text(verbatim: entry.event.title)
+            // The entry keeps its fixed English text (exports use it);
+            // only the display is translated.
+            Text(verbatim: LD(entry.event.title))
                 .font(.system(size: 11))
                 .foregroundStyle(entry.stage == .suppressed || entry.stage == .notSampled
                                  ? Theme.textSecondary : Theme.textPrimary)
                 .fixedSize(horizontal: false, vertical: true)
-            Text(verbatim: entry.event.detail)
+            Text(verbatim: LD(entry.event.detail))
                 .font(.system(size: 10))
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -177,17 +181,19 @@ struct PetActivityLogSection: View {
         switch (entry.links.isEmpty, entry.unlinkedSources) {
         case (true, 0): return nil
         case (true, let missing):
-            return missing == 1 ? "Its observed event is no longer listed." : "Its \(missing) observed events are no longer listed."
-        case (false, 0): return "From \(listed)."
-        case (false, let missing): return "From \(listed) (and \(missing) no longer listed)."
+            return missing == 1 ? L("Its observed event is no longer listed.") : L("Its {0} observed events are no longer listed.", missing)
+        case (false, 0): return L("From {0}.", listed)
+        case (false, let missing): return L("From {0} (and {1} no longer listed).", listed, missing)
         }
     }
 
     static func accessibilityText(_ entry: PetActivityLogEntry) -> String {
-        let time = entry.at.formatted(date: .omitted, time: .standard)
+        let time = Localization.isEnglish
+            ? entry.at.formatted(date: .omitted, time: .standard)
+            : entry.at.formatted(Date.FormatStyle(date: .omitted, time: .standard).locale(Localization.formatLocale))
         var parts = [
-            "Entry \(entry.sequence), \(time)", entry.surface.label, entry.origin.label, entry.stage.label,
-            entry.event.title, entry.event.detail
+            L("Entry {0}, {1}", entry.sequence, time), LD(entry.surface.label), LD(entry.origin.label), LD(entry.stage.label),
+            LD(entry.event.title), LD(entry.event.detail)
         ]
         if let links = linkText(entry) { parts.append(links) }
         return parts.joined(separator: ". ")

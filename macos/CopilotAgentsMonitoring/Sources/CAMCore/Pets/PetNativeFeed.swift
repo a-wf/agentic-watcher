@@ -116,8 +116,10 @@ public struct PetNativeFeedStatus: Sendable, Equatable {
 
 /// The native observer's *effective* status for the Pets page, from the
 /// user's choice in the app and the evidence of the latest pass only. The
-/// app never installs, enables, approves or starts the observer, so "on" in
-/// the app means only "use it when it is connected". "Connected" needs a
+/// app never enables, approves or starts the observer (a packaged app may
+/// only place its files; see `CopilotObserverDeploymentStatus`, which is
+/// never a connection), so "on" in the app means only "use it when it is
+/// connected". "Connected" needs a
 /// fresh, exactly matched feed this pass; other recent sessions without one
 /// are counted as using session logs (never assumed connected).
 public enum PetObserverStatus: Sendable, Equatable {

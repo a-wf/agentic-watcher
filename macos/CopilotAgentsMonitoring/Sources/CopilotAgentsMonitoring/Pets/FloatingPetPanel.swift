@@ -175,6 +175,9 @@ final class FloatingPetInteractionView: NSView {
 /// the pet is carried (an actual drag), not during a click.
 struct FloatingPetView: View {
     @ObservedObject var content: FloatingPetContent
+    /// Re-renders the origin badge text when the interface language
+    /// changes (no pet state or animation is touched).
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -219,15 +222,23 @@ struct FloatingPetView: View {
             }
             .accessibilityHidden(true)
             .overlay(alignment: .bottom) {
-                // The "Copilot" label may be hidden by the user (the Pets
-                // page still names the source); other labels always show.
-                let badge = content.provenance.badge(showingCopilot: content.showsCopilotBadge)
+                // One user setting hides every origin badge (Copilot ·
+                // Live/Log, Pet, Mouse, You, Model); the Pets page, its
+                // activity history and VoiceOver still name the source.
+                let badge = content.provenance.badge(showingOrigins: content.showsCopilotBadge)
                 if content.sheet != nil, !content.isCarried, !badge.isEmpty {
                     PetProvenanceBadge(
-                        text: badge,
-                        accessibilityText: "Desktop pet animation: \(content.provenance.label)",
+                        text: L(badge),
+                        accessibilityText: L("Desktop pet animation: {0}", LD(content.provenance.label)),
                         fontSize: max(7, min(11, geometry.size.width * 0.085))
                     )
+                } else if content.sheet != nil, !content.isCarried, content.provenance != .none {
+                    // Badges hidden: no visible text, but the source stays
+                    // available to VoiceOver as before.
+                    Color.clear
+                        .frame(width: 1, height: 1)
+                        .accessibilityElement()
+                        .accessibilityLabel(L("Desktop pet animation: {0}", LD(content.provenance.label)))
                 }
             }
         }

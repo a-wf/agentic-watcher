@@ -5,6 +5,7 @@ import SwiftUI
 struct CoverageCard: View {
     let snapshot: MonitorSnapshot
     @Binding var expanded: Bool
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
 
     var body: some View {
         Card {
@@ -12,7 +13,7 @@ struct CoverageCard: View {
                 Button { expanded.toggle() } label: {
                     HStack {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right").imageScale(.small)
-                        SectionTitle(text: "Sources & coverage")
+                        SectionTitle(text: L("Sources & coverage"))
                         CoverageBadge(level: snapshot.overallCoverage)
                     }
                     .contentShape(Rectangle())
@@ -25,11 +26,13 @@ struct CoverageCard: View {
                 SavedNamesRow(status: snapshot.savedNames)
 
                 if expanded {
-                    Text("Source schemas are candidate mappings from public SDK/OpenTelemetry documentation and are not verified against local files. Unrecognized shapes are counted, never guessed. No hierarchy or status is inferred from timing, names, or order.")
+                    Text(L("Source schemas are candidate mappings from public SDK/OpenTelemetry documentation and are not verified against local files. Unrecognized shapes are counted, never guessed. No hierarchy or status is inferred from timing, names, or order."))
                         .font(.system(size: 9.5))
                         .foregroundStyle(Theme.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(verbatim: "Last pass took \(String(format: "%.0f", snapshot.passDuration * 1000)) ms · record bound \(Format.bytes(Int64(snapshot.settings.maxRecordBytes))) · backfill window \(snapshot.settings.backfillWindowDays) d")
+                    Text(verbatim: L("Last pass took {0} ms · record bound {1} · backfill window {2} d",
+                                     String(format: "%.0f", snapshot.passDuration * 1000),
+                                     Format.bytes(Int64(snapshot.settings.maxRecordBytes)), snapshot.settings.backfillWindowDays))
                         .font(.system(size: 9.5, design: .rounded))
                         .foregroundStyle(Theme.textTertiary)
                 }
@@ -41,6 +44,7 @@ struct CoverageCard: View {
 private struct SourceRow: View {
     let source: SourceCoverage
     let expanded: Bool
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
 
     var body: some View {
         let presentation = CoveragePresentation(source: source)
@@ -49,11 +53,11 @@ private struct SourceRow: View {
                 Image(systemName: Theme.symbol(for: source.level))
                     .foregroundStyle(Theme.color(for: source.level))
                     .accessibilityHidden(true)
-                Text(source.kind == .otel ? "Telemetry" : source.kind.displayName)
+                Text(source.kind == .otel ? L("Telemetry") : LD(source.kind.displayName))
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .help(source.kind == .otel ? "OpenTelemetry chat span source" : source.kind.displayName)
+                    .help(source.kind == .otel ? L("OpenTelemetry chat span source") : LD(source.kind.displayName))
                 Spacer()
-                Text(source.level.rawValue)
+                Text(LD(source.level.rawValue))
                     .font(.system(size: 10, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
             }
@@ -67,7 +71,7 @@ private struct SourceRow: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let history = presentation.neutralHistory {
-                Label("Outside history window", systemImage: "clock")
+                Label(L("Outside history window"), systemImage: "clock")
                     .font(.system(size: 9.5, weight: .medium, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
                 Text(verbatim: history)
@@ -76,7 +80,7 @@ private struct SourceRow: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if !presentation.warningReasons.isEmpty {
-                Text("Skipped or incomplete data")
+                Text(L("Skipped or incomplete data"))
                     .font(.system(size: 9.5, weight: .medium, design: .rounded))
                     .foregroundStyle(Theme.warning)
                 ForEach(presentation.warningReasons, id: \.self) { reason in
@@ -98,8 +102,8 @@ private struct SourceRow: View {
                     .foregroundStyle(Theme.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
                 if !source.rejected.isEmpty {
-                    Text(verbatim: "Refused: " + source.rejected.sorted { $0.key.rawValue < $1.key.rawValue }
-                        .map { "\($0.key.displayText) ×\($0.value)" }.joined(separator: ", "))
+                    Text(verbatim: L("Refused: ") + source.rejected.sorted { $0.key.rawValue < $1.key.rawValue }
+                        .map { "\(LD($0.key.displayText)) ×\($0.value)" }.joined(separator: ", "))
                         .font(.system(size: 9.5, design: .rounded))
                         .foregroundStyle(Theme.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -109,26 +113,26 @@ private struct SourceRow: View {
     }
 
     private var summary: String {
-        var parts = ["\(source.filesTracked) of \(Format.counted(source.filesDiscovered, "file")) read"]
-        parts.append("\(Format.bytes(source.committedBytes)) of \(Format.bytes(source.totalBytes))")
-        if source.pendingBackfillBytes > 0 { parts.append("\(Format.bytes(source.pendingBackfillBytes)) pending") }
+        var parts = [L("{0} of {1} read", source.filesTracked, Format.counted(source.filesDiscovered, "file"))]
+        parts.append(L("{0} of {1}", Format.bytes(source.committedBytes), Format.bytes(source.totalBytes)))
+        if source.pendingBackfillBytes > 0 { parts.append(L("{0} pending", Format.bytes(source.pendingBackfillBytes))) }
         return parts.joined(separator: " · ")
     }
 
     private var details: String {
         let c = source.counters
         var lines = [
-            "records \(c.records) · recognized \(c.recognized) · blank \(c.blank)",
-            "malformed \(c.malformed) · non-object \(c.nonObject) · oversize \(c.oversize) · unrecognized \(c.unrecognized)",
-            "missing id \(c.missingIdentifier) · usage facts \(c.usageFacts)"
+            L("records {0} · recognized {1} · blank {2}", c.records, c.recognized, c.blank),
+            L("malformed {0} · non-object {1} · oversize {2} · unrecognized {3}", c.malformed, c.nonObject, c.oversize, c.unrecognized),
+            L("missing id {0} · usage facts {1}", c.missingIdentifier, c.usageFacts)
         ]
         switch source.kind {
         case .sessionEvents:
-            lines.append("sub-agent lifecycle records \(c.lifecycle) · dirs without events.jsonl \(source.directoriesWithoutEventsFile)")
+            lines.append(L("sub-agent lifecycle records {0} · dirs without events.jsonl {1}", c.lifecycle, source.directoriesWithoutEventsFile))
         case .otel:
-            lines.append("non-chat usage ignored \(c.nonChatUsageIgnored) · duplicate spans \(c.duplicates) · metrics/logs ignored \(c.ignoredTelemetry)")
+            lines.append(L("non-chat usage ignored {0} · duplicate spans {1} · metrics/logs ignored {2}", c.nonChatUsageIgnored, c.duplicates, c.ignoredTelemetry))
         }
-        if source.ignoredEntries > 0 { lines.append("other entries ignored \(source.ignoredEntries)") }
+        if source.ignoredEntries > 0 { lines.append(L("other entries ignored {0}", source.ignoredEntries)) }
         return lines.joined(separator: "\n")
     }
 }
@@ -138,6 +142,7 @@ private struct SourceRow: View {
 /// affect the ingestion coverage badge.
 private struct SavedNamesRow: View {
     let status: SavedNamesStatus
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -145,13 +150,13 @@ private struct SavedNamesRow: View {
                 Image(systemName: status.isDegraded ? "exclamationmark.circle" : "tag")
                     .foregroundStyle(status.isDegraded ? Theme.warning : Theme.textTertiary)
                     .accessibilityHidden(true)
-                Text("Saved session names").font(.system(size: 11, weight: .semibold, design: .rounded))
+                Text(L("Saved session names")).font(.system(size: 11, weight: .semibold, design: .rounded))
                 Text(verbatim: SavedNamesStatus.displayPath)
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(Theme.textTertiary)
                 Spacer()
             }
-            Text(verbatim: status.displayText)
+            Text(verbatim: LD(status.displayText))
                 .font(.system(size: 10, design: .rounded))
                 .foregroundStyle(Theme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -181,60 +186,80 @@ struct SettingsCard: View {
                 Button { expanded.toggle() } label: {
                     HStack {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right").imageScale(.small)
-                        SectionTitle(text: "Settings")
+                        SectionTitle(text: L("Settings"))
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
                 if expanded {
+                    // General: interface language. Each choice is shown in
+                    // its own language; switching applies at once.
+                    Text(L("General"))
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.textTertiary)
                     HStack {
-                        Text("Menu bar shows").font(.system(size: 11, design: .rounded))
+                        Text(verbatim: L("Language") + (model.appLanguage == .english ? "" : " · Language"))
+                            .font(.system(size: 11, design: .rounded))
                         Spacer()
-                        Picker("Menu bar shows", selection: $model.menuBarDisplay) {
-                            ForEach(MenuBarDisplay.allCases, id: \.self) { choice in
-                                Text(choice.label).tag(choice)
+                        Picker(L("Language"), selection: $model.appLanguage) {
+                            ForEach(AppLanguage.allCases, id: \.self) { choice in
+                                Text(verbatim: choice.nativeName).tag(choice)
                             }
                         }
                         .labelsHidden()
                         .pickerStyle(.menu)
                         .frame(width: 180)
                     }
-                    .help("Main session count (default), or today's tokens and cost for the local calendar day, shown exactly as in the popup header's Today summary (even when the header shows Month). Applies right away and is remembered.")
-                    Toggle("Menu bar icon only", isOn: $model.iconOnly)
+                    .help(L("Interface language for the whole app (popup, pets, menu bar). Applies right away and is remembered; monitoring is not affected. Session titles, model names, paths and exports are never translated."))
+                    Divider()
+                    HStack {
+                        Text(L("Menu bar shows")).font(.system(size: 11, design: .rounded))
+                        Spacer()
+                        Picker(L("Menu bar shows"), selection: $model.menuBarDisplay) {
+                            ForEach(MenuBarDisplay.allCases, id: \.self) { choice in
+                                Text(L(choice.label)).tag(choice)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 180)
+                    }
+                    .help(L("Main session count (default), or today's tokens and cost for the local calendar day, shown exactly as in the popup header's Today summary (even when the header shows Month). Applies right away and is remembered."))
+                    Toggle(L("Menu bar icon only"), isOn: $model.iconOnly)
                         .font(.system(size: 11, design: .rounded))
-                        .help("Hide the menu bar text (the session count and coverage dot, or today's tokens and cost); details remain in the menu bar help and accessibility label.")
-                    picker("Polling fallback", value: model.settings.pollIntervalSeconds, options: Self.polls, label: { "\($0) s" }) { v in
+                        .help(L("Hide the menu bar text (the session count and coverage dot, or today's tokens and cost); details remain in the menu bar help and accessibility label."))
+                    picker(L("Polling fallback"), value: model.settings.pollIntervalSeconds, options: Self.polls, label: { L("{0} s", $0) }) { v in
                         model.updateSettings { $0.pollIntervalSeconds = v }
                     }
-                    picker("Backfill window", value: model.settings.backfillWindowDays, options: Self.windows, label: { "\($0) d" }) { v in
+                    picker(L("Backfill window"), value: model.settings.backfillWindowDays, options: Self.windows, label: { L("{0} d", $0) }) { v in
                         model.updateSettings { $0.backfillWindowDays = v }
                     }
-                    picker("Record size bound", value: model.settings.maxRecordBytes, options: Self.recordBounds, label: { Format.bytes(Int64($0)) }) { v in
+                    picker(L("Record size bound"), value: model.settings.maxRecordBytes, options: Self.recordBounds, label: { Format.bytes(Int64($0)) }) { v in
                         model.updateSettings { $0.maxRecordBytes = v }
                     }
-                    picker("Read budget per pass", value: model.settings.maxBytesPerPass, options: Self.passBudgets, label: { Format.bytes(Int64($0)) }) { v in
+                    picker(L("Read budget per pass"), value: model.settings.maxBytesPerPass, options: Self.passBudgets, label: { Format.bytes(Int64($0)) }) { v in
                         model.updateSettings { $0.maxBytesPerPass = v }
                     }
-                    picker("History retention", value: model.settings.retentionDays, options: Self.retentions, label: { "\($0) d" }) { v in
+                    picker(L("History retention"), value: model.settings.retentionDays, options: Self.retentions, label: { L("{0} d", $0) }) { v in
                         model.updateSettings { $0.retentionDays = v }
                     }
-                    Text("Retention is never shorter than the backfill window. Records over the size bound are skipped and counted. Stored: aggregates and read cursors only, in ~/Library/Application Support/CopilotAgentsMonitoring (owner-only). Source files are never modified.")
+                    Text(L("Retention is never shorter than the backfill window. Records over the size bound are skipped and counted. Stored: aggregates and read cursors only, in ~/Library/Application Support/CopilotAgentsMonitoring (owner-only). Source files are never modified."))
                         .font(.system(size: 9.5))
                         .foregroundStyle(Theme.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack {
                         if confirmingReset {
-                            Text("Delete stored history and cursors?")
+                            Text(L("Delete stored history and cursors?"))
                                 .font(.system(size: 10.5, design: .rounded))
                             Spacer()
-                            Button("Cancel") { confirmingReset = false }
-                            Button("Delete") {
+                            Button(L("Cancel")) { confirmingReset = false }
+                            Button(L("Delete")) {
                                 confirmingReset = false
                                 model.resetHistory()
                             }
                         } else {
-                            Button("Reset stored history…") { confirmingReset = true }
+                            Button(L("Reset stored history…")) { confirmingReset = true }
                         }
                     }
                     .buttonStyle(.borderless)

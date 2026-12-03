@@ -332,15 +332,15 @@ extension PetAnimationState {
     /// Short, friendly button title for the Actions section.
     var actionTitle: String {
         switch self {
-        case .idle: return "Rest"
-        case .runningRight: return "Run right"
-        case .runningLeft: return "Run left"
-        case .waving: return "Wave"
-        case .jumping: return "Jump"
-        case .failed: return "Oops"
-        case .waiting: return "Wait"
-        case .running: return "Work"
-        case .review: return "Review"
+        case .idle: return L("Rest")
+        case .runningRight: return L("Run right")
+        case .runningLeft: return L("Run left")
+        case .waving: return L("Wave")
+        case .jumping: return L("Jump")
+        case .failed: return L("Oops")
+        case .waiting: return L("Wait")
+        case .running: return L("Work")
+        case .review: return L("Review")
         }
     }
 
@@ -361,15 +361,15 @@ extension PetAnimationState {
     /// VoiceOver label naming the move (and its Petdex row when the title differs).
     var actionAccessibilityLabel: String {
         switch self {
-        case .idle: return "Rest, idle animation"
-        case .runningRight: return "Run right"
-        case .runningLeft: return "Run left"
-        case .waving: return "Wave"
-        case .jumping: return "Jump"
-        case .failed: return "Oops, failed animation"
-        case .waiting: return "Wait, waiting animation"
-        case .running: return "Work, running animation"
-        case .review: return "Review"
+        case .idle: return L("Rest, idle animation")
+        case .runningRight: return L("Run right")
+        case .runningLeft: return L("Run left")
+        case .waving: return L("Wave")
+        case .jumping: return L("Jump")
+        case .failed: return L("Oops, failed animation")
+        case .waiting: return L("Wait, waiting animation")
+        case .running: return L("Work, running animation")
+        case .review: return L("Review")
         }
     }
 }
@@ -380,13 +380,14 @@ extension PetAnimationState {
 /// the reason underneath.
 struct PetActionsSection: View {
     @ObservedObject var floatingPet: FloatingPetCoordinator
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 3)
 
     var body: some View {
         let availability = floatingPet.actionAvailability()
         VStack(alignment: .leading, spacing: 6) {
-            Text("Actions")
+            Text(L("Actions"))
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
                 .foregroundStyle(Theme.textSecondary)
                 .accessibilityAddTraits(.isHeader)
@@ -395,12 +396,12 @@ struct PetActionsSection: View {
                     button(row, availability: availability)
                 }
             }
-            Text(verbatim: floatingPet.playingAction.map { "Playing \($0.actionTitle)… Further presses wait their turn." }
+            Text(verbatim: floatingPet.playingAction.map { L("Playing {0}… Further presses wait their turn.", $0.actionTitle) }
                  ?? status(availability))
                 .font(.system(size: 10.5))
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("Plays a move on the desktop pet for at least 3 seconds, ending on a whole animation cycle. Run left and Run right walk it along the current screen (not saved); the others play in place, with the small drawing that move uses, if any (Wave shows greeting strokes: it is only a friendly gesture, never an alert). Only a preview: status, activity reactions and local-model touches are unchanged.")
+            Text(L("Plays a move on the desktop pet for at least 3 seconds, ending on a whole animation cycle. Run left and Run right walk it along the current screen (not saved); the others play in place, with the small drawing that move uses, if any (Wave shows greeting strokes: it is only a friendly gesture, never an alert). Only a preview: status, activity reactions and local-model touches are unchanged."))
                 .font(.system(size: 10.5))
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -425,23 +426,23 @@ struct PetActionsSection: View {
         .disabled(!enabled)
         .help(enabled ? helpText(row) : status(availability))
         .accessibilityLabel(row.actionAccessibilityLabel)
-        .accessibilityValue(playing ? "Playing" : "")
+        .accessibilityValue(playing ? L("Playing") : "")
         .accessibilityHint(enabled
-            ? "Plays this move on the desktop pet for at least 3 seconds (whole animation cycles). A preview only; it does not change status."
+            ? L("Plays this move on the desktop pet for at least 3 seconds (whole animation cycles). A preview only; it does not change status.")
             : status(availability))
     }
 
     private func helpText(_ row: PetAnimationState) -> String {
-        let base = "Play \(row.actionTitle) on the desktop pet for at least 3 seconds."
+        let base = L("Play {0} on the desktop pet for at least 3 seconds.", row.actionTitle)
         guard let mark = PetCueMark.forPreview(row) else { return base }
-        return base + " Shows \(mark.accessibilityDescription)."
+        return base + L(" Shows {0}.", mark.accessibilityDescription)
     }
 
     private func status(_ availability: FloatingPetActionAvailability) -> String {
         switch availability {
-        case .available: return "Ready."
-        case .playing(let row): return "Playing \(row.actionTitle)…"
-        case .unavailable(let reason): return reason
+        case .available: return L("Ready.")
+        case .playing(let row): return L("Playing {0}…", row.actionTitle)
+        case .unavailable(let reason): return LD(reason)
         }
     }
 }

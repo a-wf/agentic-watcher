@@ -901,4 +901,17 @@ public enum PetShownProvenance: Sendable, Equatable {
     public func compactBadge(showingCopilot: Bool) -> String {
         isCopilot && !showingCopilot ? "" : compactBadge
     }
+
+    /// `badge` under the single origin-badge setting: when the user hides
+    /// origin badges, every source (Copilot · Live/Log, Pet, Mouse, You,
+    /// Model) shows nothing; `.none` is always empty. The full `label`
+    /// stays available on the Pets page, in help and accessibility text.
+    public func badge(showingOrigins: Bool) -> String {
+        showingOrigins ? badge : ""
+    }
+
+    /// `compactBadge` under the same rule as `badge(showingOrigins:)`.
+    public func compactBadge(showingOrigins: Bool) -> String {
+        showingOrigins ? compactBadge : ""
+    }
 }

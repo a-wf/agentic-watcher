@@ -9,7 +9,7 @@ struct SessionsSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             SectionTitle(
-                text: "Sessions",
+                text: L("Sessions"),
                 trailing: sectionTrailing
             )
             if snapshot.sessions.isEmpty {
@@ -23,13 +23,13 @@ struct SessionsSection: View {
                 TimelineView(.periodic(from: .now, by: 5)) { context in
                     let groups = SessionSnapshot.grouped(snapshot.sessions, now: context.date)
                     LazyVStack(alignment: .leading, spacing: 8) {
-                        SectionTitle(text: "Open or recently updated", trailing: "\(groups.openOrRecent.count)")
-                        Text("Open or follow-up-active sub-agents, or activity within 15 min. Menu count: main sessions without shutdown, or none since a recorded resume; not running.")
+                        SectionTitle(text: L("Open or recently updated"), trailing: "\(groups.openOrRecent.count)")
+                        Text(L("Open or follow-up-active sub-agents, or activity within 15 min. Menu count: main sessions without shutdown, or none since a recorded resume; not running."))
                             .font(.system(size: 10, design: .rounded))
                             .foregroundStyle(Theme.textTertiary)
                             .fixedSize(horizontal: false, vertical: true)
                         if groups.openOrRecent.isEmpty {
-                            Text("No open or recently updated sessions.")
+                            Text(L("No open or recently updated sessions."))
                                 .font(.system(size: 11, design: .rounded))
                                 .foregroundStyle(Theme.textSecondary)
                         }
@@ -39,7 +39,7 @@ struct SessionsSection: View {
                                 sessionCards(groups.earlier, now: context.date)
                                     .padding(.top, 6)
                             } label: {
-                                Text(verbatim: "Earlier sessions (\(groups.earlier.count))")
+                                Text(verbatim: L("Earlier sessions ({0})", groups.earlier.count))
                                     .font(.system(size: 11, weight: .medium, design: .rounded))
                             }
                         }
@@ -73,9 +73,9 @@ struct SessionsSection: View {
     }
 
     private var sectionTrailing: String {
-        var text = "\(snapshot.sessions.count) observed · \(Format.counted(snapshot.openInvocations, "open sub-agent"))"
+        var text = L("{0} observed · {1}", snapshot.sessions.count, Format.counted(snapshot.openInvocations, "open sub-agent"))
         let followUp = snapshot.followUpActiveInvocations
-        if followUp > 0 { text += " · \(followUp) active (follow-up)" }
+        if followUp > 0 { text += L(" · {0} active (follow-up)", followUp) }
         return text
     }
 
@@ -84,19 +84,20 @@ struct SessionsSection: View {
         switch events?.rootStatus {
         case .available?:
             if (events?.filesExcludedByWindow ?? 0) > 0 {
-                return "No session event logs modified within the \(snapshot.settings.backfillWindowDays)-day backfill window."
+                return L("No session event logs modified within the {0}-day backfill window.", snapshot.settings.backfillWindowDays)
             }
-            return "No session event logs found in ~/.copilot/session-state/."
+            return L("No session event logs found in ~/.copilot/session-state/.")
         case let status?:
-            return "Session root \(status.displayText)."
+            return L("Session root {0}.", LD(status.displayText))
         case nil:
-            return "No session data."
+            return L("No session data.")
         }
     }
 }
 
 struct SessionCard: View {
     let session: SessionSnapshot
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let expanded: Bool
     let now: Date
     let toggle: () -> Void
@@ -118,13 +119,13 @@ struct SessionCard: View {
             Button(action: toggle) { header }
                 .buttonStyle(.plain)
                 .accessibilityLabel(accessibilitySummary)
-                .accessibilityHint(expanded ? "Collapse session" : "Expand session")
+                .accessibilityHint(expanded ? L("Collapse session") : L("Expand session"))
 
             if expanded {
                 VStack(alignment: .leading, spacing: 8) {
                     MainSessionRow(session: session, isLast: true, now: now)
                     if session.invocations.isEmpty {
-                        Text(session.records > 0 ? "No sub-agent lifecycle records observed in this session." : "No records read yet.")
+                        Text(session.records > 0 ? L("No sub-agent lifecycle records observed in this session.") : L("No records read yet."))
                             .font(.system(size: 10.5, design: .rounded))
                             .foregroundStyle(Theme.textTertiary)
                     } else {
@@ -138,18 +139,18 @@ struct SessionCard: View {
                                 invocationRows(read)
                                     .padding(.top, 6)
                             } label: {
-                                Text(verbatim: "Read failures (\(read.count))")
+                                Text(verbatim: L("Read failures ({0})", read.count))
                                     .font(.system(size: 11, weight: .medium, design: .rounded))
                             }
                             .foregroundStyle(Theme.textSecondary)
-                            .accessibilityHint(showReadFailures ? "Collapse read failures" : "Expand read failures")
+                            .accessibilityHint(showReadFailures ? L("Collapse read failures") : L("Expand read failures"))
                         }
                         let completed = session.completedAgents
                         if !completed.isEmpty {
                             completedSection(completed)
                         }
                     }
-                    DisclosureGroup("Details", isExpanded: $showDetails) {
+                    DisclosureGroup(L("Details"), isExpanded: $showDetails) {
                         sessionDetails.padding(.top, 6)
                     }
                     .font(.system(size: 11, weight: .medium, design: .rounded))
@@ -178,20 +179,20 @@ struct SessionCard: View {
                         Image(systemName: showCompleted ? "chevron.down" : "chevron.right")
                             .font(.system(size: 9, weight: .semibold))
                             .frame(width: 10)
-                        Text(verbatim: "Completed (\(completed.count))")
+                        Text(verbatim: L("Completed ({0})", completed.count))
                             .font(.system(size: 11, weight: .medium, design: .rounded))
                     }
                     .foregroundStyle(Theme.textSecondary)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Completed sub-agents, \(completed.count)")
-                .accessibilityHint(showCompleted ? "Collapse completed sub-agents" : "Expand completed sub-agents")
+                .accessibilityLabel(L("Completed sub-agents, {0}", completed.count))
+                .accessibilityHint(showCompleted ? L("Collapse completed sub-agents") : L("Expand completed sub-agents"))
                 Spacer(minLength: 4)
                 Menu {
-                    Picker("Sort completed sub-agents", selection: $completedSort) {
+                    Picker(L("Sort completed sub-agents"), selection: $completedSort) {
                         ForEach(CompletedSubagentSort.allCases, id: \.self) { option in
-                            Text(option.title).tag(option)
+                            Text(LD(option.title)).tag(option)
                         }
                     }
                     .pickerStyle(.inline)
@@ -204,9 +205,9 @@ struct SessionCard: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help("Sort completed sub-agents: \(completedSort.title)")
-                .accessibilityLabel("Sort completed sub-agents")
-                .accessibilityValue(completedSort.title)
+                .help(L("Sort completed sub-agents: {0}", LD(completedSort.title)))
+                .accessibilityLabel(L("Sort completed sub-agents"))
+                .accessibilityValue(LD(completedSort.title))
             }
             if showCompleted {
                 invocationRows(completedSort.sorted(completed))
@@ -251,7 +252,7 @@ struct SessionCard: View {
                         .lineLimit(2)
                         .truncationMode(.tail)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .help("\(session.key)\nName source: \(session.resolvedTitle?.source.displayName ?? "session ID")")
+                        .help(L("{0}\nName source: {1}", session.key, session.resolvedTitle.map { LD($0.source.displayName) } ?? L("session ID")))
                     Text(verbatim: Format.relative(session.lastEventAt, now: now))
                         .font(.system(size: 10.5, design: .rounded))
                         .foregroundStyle(Theme.textTertiary)
@@ -275,18 +276,18 @@ struct SessionCard: View {
         let open = session.openInvocations
         let followUp = session.followUpActiveInvocations
         if total == 0 {
-            Text("no sub-agents observed")
+            Text(L("no sub-agents observed"))
                 .font(.system(size: 10.5, design: .rounded))
                 .foregroundStyle(Theme.textTertiary)
         } else {
             HStack(spacing: 4) {
                 Image(systemName: "arrow.turn.down.right").imageScale(.small)
-                Text(verbatim: "\(total) sub-agent\(total == 1 ? "" : "s")")
+                Text(verbatim: Format.counted(total, "sub-agent"))
                 if open > 0 {
-                    Text(verbatim: "· \(open) open").foregroundStyle(Theme.open)
+                    Text(verbatim: L("· {0} open", open)).foregroundStyle(Theme.open)
                 }
                 if followUp > 0 {
-                    Text(verbatim: "· \(followUp) active (follow-up)").foregroundStyle(Theme.open)
+                    Text(verbatim: L("· {0} active (follow-up)", followUp)).foregroundStyle(Theme.open)
                 }
             }
             .font(.system(size: 10.5, design: .rounded))
@@ -299,12 +300,12 @@ struct SessionCard: View {
     @ViewBuilder
     private var todayUsageSummary: some View {
         if let usage = todayUsage, usage.counts.calls > 0 {
-            Text(verbatim: "Today \(TokenFormat.compact(usage.counts.displayedTokens)) tok · \(TokenFormat.costShort(usage.cost))")
+            Text(verbatim: L("Today {0} tok · {1}", TokenFormat.compact(usage.counts.displayedTokens), TokenFormat.costShort(usage.cost)))
                 .font(.system(size: 10.5, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(Theme.measured)
                 .lineLimit(1)
-                .help("Today's usage records for this session: \(TokenFormat.grouped(usage.counts.displayedTokens)) tokens, \(TokenFormat.calls(usage.counts.calls)), \(TokenFormat.cost(usage.cost))")
+                .help(L("Today's usage records for this session: {0} tokens, {1}, {2}", TokenFormat.grouped(usage.counts.displayedTokens), TokenFormat.calls(usage.counts.calls), TokenFormat.cost(usage.cost)))
         }
     }
 
@@ -314,26 +315,26 @@ struct SessionCard: View {
         case .caughtUp:
             EmptyView()
         case .pendingTail:
-            Chip(text: "partial last record", symbol: "ellipsis", tint: Theme.textTertiary)
-                .help("The file ends without a newline; that record is parsed once it is complete.")
+            Chip(text: L("partial last record"), symbol: "ellipsis", tint: Theme.textTertiary)
+                .help(L("The file ends without a newline; that record is parsed once it is complete."))
         case .backfilling(let remaining):
-            Chip(text: "backfilling \(Format.bytes(remaining))", symbol: "arrow.down.circle", tint: Theme.warning)
+            Chip(text: L("backfilling {0}", Format.bytes(remaining)), symbol: "arrow.down.circle", tint: Theme.warning)
         case .skippingOversizeRecord:
-            Chip(text: "skipping oversize record", symbol: "scissors", tint: Theme.warning)
+            Chip(text: L("skipping oversize record"), symbol: "scissors", tint: Theme.warning)
         case .unreadable(let reason):
-            Chip(text: reason.displayText, symbol: "exclamationmark.triangle", tint: Theme.failure)
+            Chip(text: LD(reason.displayText), symbol: "exclamationmark.triangle", tint: Theme.failure)
         case .sourceNotPresent:
-            Chip(text: "history only", symbol: "archivebox", tint: Theme.textTertiary)
-                .help("The session's event log was not found in this scan; stored aggregates are shown.")
+            Chip(text: L("history only"), symbol: "archivebox", tint: Theme.textTertiary)
+                .help(L("The session's event log was not found in this scan; stored aggregates are shown."))
         case .notListedThisPass:
-            Chip(text: "not scanned (listing limit)", symbol: "list.bullet.indent", tint: Theme.warning)
-                .help("The session directory listing was incomplete this scan; stored aggregates are shown and the read position is kept.")
+            Chip(text: L("not scanned (listing limit)"), symbol: "list.bullet.indent", tint: Theme.warning)
+                .help(L("The session directory listing was incomplete this scan; stored aggregates are shown and the read position is kept."))
         }
     }
 
     private var sessionDetails: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(verbatim: "Session ID: \(session.key)")
+            Text(verbatim: L("Session ID: {0}", session.key))
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(Theme.textTertiary)
                 .textSelection(.enabled)
@@ -341,34 +342,34 @@ struct SessionCard: View {
             SessionTodayUsageView(usage: todayUsage, frameState: accountingState, updatingBilling: updatingBilling)
                 .padding(.bottom, 2)
             if hasDiagnosticUsage {
-                Text("Diagnostics · other sources (not in totals)")
+                Text(L("Diagnostics · other sources (not in totals)"))
                     .font(.system(size: 10, weight: .semibold, design: .rounded))
                     .foregroundStyle(Theme.textTertiary)
-                    .help("Per-call assistant.usage or OpenTelemetry records, the latest shutdown summary and sub-agent self-reports. Shown for comparison only; never added to usage-record totals.")
+                    .help(L("Per-call assistant.usage or OpenTelemetry records, the latest shutdown summary and sub-agent self-reports. Shown for comparison only; never added to usage-record totals."))
             }
             ForEach(session.perCallUsage) { line in
                 ModelUsageRow(line: line)
             }
             ForEach(session.summaryUsage) { line in
                 ModelUsageRow(line: line)
-                    .help("Latest session.shutdown summary (\(Format.counted(session.shutdownRecords, "shutdown record"))); replaced, never summed.")
+                    .help(L("Latest session.shutdown summary ({0}); replaced, never summed.", Format.counted(session.shutdownRecords, "shutdown record")))
             }
             if !session.subagentSelfReportedTotal.isUnknown {
                 HStack(spacing: 6) {
                     Image(systemName: "person.2.wave.2").imageScale(.small).foregroundStyle(Theme.reported)
-                    Text(verbatim: "Sub-agent self-reports: \(Format.tokens(session.subagentSelfReportedTotal.sum)) tokens from \(session.subagentSelfReportedTotal.known) of \(Format.counted(session.invocations.count, "agent run"))")
+                    Text(verbatim: L("Sub-agent self-reports: {0} tokens from {1} of {2}", Format.tokens(session.subagentSelfReportedTotal.sum), session.subagentSelfReportedTotal.known, Format.counted(session.invocations.count, "agent run")))
                         .font(.system(size: 10.5, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(Theme.textSecondary)
                 }
             }
             if !hasDiagnosticUsage && session.records > 0 {
-                Text("No diagnostic usage from other sources in the records read.")
+                Text(L("No diagnostic usage from other sources in the records read."))
                     .font(.system(size: 10.5, design: .rounded))
                     .foregroundStyle(Theme.textTertiary)
             }
             if !session.models.isEmpty {
-                Text(verbatim: "Models observed: " + session.models.map { "\($0.model) (\($0.evidence.displayName))" }.joined(separator: ", "))
+                Text(verbatim: L("Models observed: ") + session.models.map { "\($0.model) (\(LD($0.evidence.displayName)))" }.joined(separator: ", "))
                     .font(.system(size: 10, design: .rounded))
                     .foregroundStyle(Theme.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -386,18 +387,18 @@ struct SessionCard: View {
     }
 
     private var metaLine: String {
-        var parts = ["\(Format.counted(session.records, "record")) read", "first \(Format.dateTime(session.firstEventAt))"]
+        var parts = [L("{0} read", Format.counted(session.records, "record")), L("first {0}", Format.dateTime(session.firstEventAt))]
         if session.shutdownRecords > 0 {
-            parts.append("shutdown recorded \(Format.relative(session.lastShutdownAt, now: now))")
+            parts.append(L("shutdown recorded {0}", Format.relative(session.lastShutdownAt, now: now)))
             if session.mainStatus == .reopenedNoShutdownSinceOpening {
-                parts.append("resume/start recorded \(Format.relative(session.mainLifecycle.latestOpeningAt, now: now))")
+                parts.append(L("resume/start recorded {0}", Format.relative(session.mainLifecycle.latestOpeningAt, now: now)))
             }
         }
         return parts.joined(separator: " · ")
     }
 
     private var accessibilitySummary: String {
-        "Session \(session.resolvedTitle?.text ?? session.key), name from \(session.resolvedTitle?.source.displayName ?? "session ID"), ID \(session.key), last event \(Format.relative(session.lastEventAt, now: now)), \(Format.counted(session.invocations.count, "sub-agent")), \(session.openInvocations) open, \(session.followUpActiveInvocations) active by follow-up evidence"
+        L("Session {0}, name from {1}, ID {2}, last event {3}, {4}, {5} open, {6} active by follow-up evidence", session.resolvedTitle?.text ?? session.key, session.resolvedTitle.map { LD($0.source.displayName) } ?? L("session ID"), session.key, Format.relative(session.lastEventAt, now: now), Format.counted(session.invocations.count, "sub-agent"), session.openInvocations, session.followUpActiveInvocations)
     }
 }
 
@@ -434,6 +435,7 @@ struct TreeConnector: View {
 /// No assignment or description text.
 struct MainSessionRow: View {
     let session: SessionSnapshot
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let isLast: Bool
     let now: Date
 
@@ -466,7 +468,7 @@ struct MainSessionRow: View {
     private var taskLine: some View {
         if let excerpt = session.distinctTaskExcerpt {
             HStack(alignment: .firstTextBaseline, spacing: 5) {
-                Text("Task")
+                Text(L("Task"))
                     .font(.system(size: 10, weight: .medium, design: .rounded))
                     .foregroundStyle(Theme.textTertiary)
                 Text(verbatim: excerpt.text)
@@ -475,14 +477,14 @@ struct MainSessionRow: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
-            .help("First line of the first user message read this run (at most 50 characters; memory only)")
+            .help(L("First line of the first user message read this run (at most 50 characters; memory only)"))
         } else if let unavailable = taskUnavailableText {
-            Text("Task excerpt unavailable")
+            Text(L("Task excerpt unavailable"))
                 .font(.system(size: 10, design: .rounded))
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
-                .help(unavailable + ". Excerpt text is memory only and is never stored.")
-                .accessibilityLabel("Task excerpt unavailable. \(unavailable). Excerpt text is memory only and is never stored.")
+                .help(unavailable + L(". Excerpt text is memory only and is never stored."))
+                .accessibilityLabel(L("Task excerpt unavailable. {0}. Excerpt text is memory only and is never stored.", unavailable))
         }
     }
 
@@ -493,14 +495,14 @@ struct MainSessionRow: View {
             return nil
         case .notCaptured:
             return session.records > 0
-                ? "First message: not present in the records read"
-                : "First message: no records read yet"
+                ? L("First message: not present in the records read")
+                : L("First message: no records read yet")
         case .notRetained:
-            return "First message: not retained (log start read before this app run; text is never stored)"
+            return L("First message: not retained (log start read before this app run; text is never stored)")
         case .droppedAtMemoryLimit:
-            return "First message: discarded at the in-memory limit"
+            return L("First message: discarded at the in-memory limit")
         case .notRetainedOrDropped:
-            return "First message: unavailable (read before this run, or discarded at the in-memory limit)"
+            return L("First message: unavailable (read before this run, or discarded at the in-memory limit)")
         }
     }
 
@@ -508,22 +510,22 @@ struct MainSessionRow: View {
         HStack(spacing: 6) {
             Image(systemName: Theme.symbol(for: status))
                 .foregroundStyle(Theme.color(for: status))
-            Text("Main session")
+            Text(L("Main session"))
                 .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                 .lineLimit(1)
             Spacer(minLength: 4)
-            Chip(text: status.shortName, tint: Theme.color(for: status))
+            Chip(text: LD(status.shortName), tint: Theme.color(for: status))
                 .help(statusHelp)
         }
     }
 
     private var modelText: String {
-        session.latestSelectedModel ?? "selected model not observed"
+        session.latestSelectedModel ?? L("selected model not observed")
     }
 
     private var firstEventText: String {
-        guard let first = session.firstEventAt else { return "first event time unknown" }
-        return "first event \(Format.relative(first, now: now))"
+        guard let first = session.firstEventAt else { return L("first event time unknown") }
+        return L("first event {0}", Format.relative(first, now: now))
     }
 
     private var metaText: String {
@@ -531,26 +533,26 @@ struct MainSessionRow: View {
     }
 
     private var activityText: String {
-        guard let last = session.lastEventAt else { return "Last recorded activity unknown" }
-        return "Last recorded activity \(Format.relative(last, now: now))"
+        guard let last = session.lastEventAt else { return L("Last recorded activity unknown") }
+        return L("Last recorded activity {0}", Format.relative(last, now: now))
     }
 
     private var activityHelp: String {
-        "Event activity can include sub-agent, tool, and session events; it does not establish that the main agent is currently working or responding."
+        L("Event activity can include sub-agent, tool, and session events; it does not establish that the main agent is currently working or responding.")
     }
 
     private var statusHelp: String {
         switch status {
         case .notObserved:
-            return "No records have been read for this session yet."
+            return L("No records have been read for this session yet.")
         case .openShutdownNotObserved:
-            return "Open · shutdown not observed: no session.shutdown record in the records read. This is not a running state; the session may have ended without a recorded shutdown."
+            return L("Open · shutdown not observed: no session.shutdown record in the records read. This is not a running state; the session may have ended without a recorded shutdown.")
         case .shutdownObserved:
-            return "A session.shutdown record was read (latest \(Format.relative(session.lastShutdownAt, now: now))). This does not prove the Copilot process has exited."
+            return L("A session.shutdown record was read (latest {0}). This does not prove the Copilot process has exited.", Format.relative(session.lastShutdownAt, now: now))
         case .shutdownObservedWithLaterEvents:
-            return "A session.shutdown record was read (latest \(Format.relative(session.lastShutdownAt, now: now))), and records with later timestamps were also read. Later records alone (sub-agent, tool or usage events) do not reopen a session. This does not prove the Copilot process is running or has exited."
+            return L("A session.shutdown record was read (latest {0}), and records with later timestamps were also read. Later records alone (sub-agent, tool or usage events) do not reopen a session. This does not prove the Copilot process is running or has exited.", Format.relative(session.lastShutdownAt, now: now))
         case .reopenedNoShutdownSinceOpening:
-            return "Reopened · no shutdown since recorded resume/start: a main-session resume or start record (\(Format.relative(session.mainLifecycle.latestOpeningAt, now: now))) is dated after every recorded shutdown (latest \(Format.relative(session.lastShutdownAt, now: now))). Counted in the menu bar. This is not a running state; the session may have ended without a recorded shutdown."
+            return L("Reopened · no shutdown since recorded resume/start: a main-session resume or start record ({0}) is dated after every recorded shutdown (latest {1}). Counted in the menu bar. This is not a running state; the session may have ended without a recorded shutdown.", Format.relative(session.mainLifecycle.latestOpeningAt, now: now), Format.relative(session.lastShutdownAt, now: now))
         }
     }
 
@@ -571,18 +573,18 @@ struct MainSessionRow: View {
     private var noteLines: [String] {
         var notes: [String] = []
         if status == .shutdownObservedWithLaterEvents {
-            notes.append("Records with later timestamps follow the latest shutdown record")
+            notes.append(L("Records with later timestamps follow the latest shutdown record"))
         }
         if status == .shutdownObserved || status == .shutdownObservedWithLaterEvents {
             switch session.mainLifecycle.reconstruction {
             case .complete:
                 if session.mainLifecycle.shutdownTimestampUncertain {
-                    notes.append("A shutdown record without a usable time (or an unreadable oversize record) prevents resume evidence from applying")
+                    notes.append(L("A shutdown record without a usable time (or an unreadable oversize record) prevents resume evidence from applying"))
                 }
             case .pending:
-                notes.append("Older records are still being re-read for resume evidence; status may change")
+                notes.append(L("Older records are still being re-read for resume evidence; status may change"))
             case .unavailable:
-                notes.append("Resume evidence for records read by an earlier version is unavailable; the recorded shutdown is kept")
+                notes.append(L("Resume evidence for records read by an earlier version is unavailable; the recorded shutdown is kept"))
             }
         }
         switch session.readState {
@@ -590,28 +592,28 @@ struct MainSessionRow: View {
             break
         case .pendingTail, .backfilling, .skippingOversizeRecord:
             if session.records > 0 {
-                notes.append("Event log not fully read; status reflects the records read so far")
+                notes.append(L("Event log not fully read; status reflects the records read so far"))
             }
         case .unreadable, .sourceNotPresent, .notListedThisPass:
             if session.records > 0 {
-                notes.append("Event log not read this pass; status reflects stored history")
+                notes.append(L("Event log not read this pass; status reflects stored history"))
             }
         }
         return notes
     }
 
     private var accessibilityText: String {
-        var parts = ["Main session"]
+        var parts = [L("Main session")]
         if let title = session.resolvedTitle {
-            parts.append("\(title.text), name from \(title.source.displayName)")
+            parts.append(L("{0}, name from {1}", title.text, LD(title.source.displayName)))
         } else {
             parts.append(session.key)
         }
-        parts.append(contentsOf: [status.displayName, modelText, firstEventText, activityText, activityHelp])
+        parts.append(contentsOf: [LD(status.displayName), modelText, firstEventText, activityText, activityHelp])
         if let excerpt = session.distinctTaskExcerpt {
-            parts.append("task: \(excerpt.text)")
+            parts.append(L("task: {0}", excerpt.text))
         } else if let unavailable = taskUnavailableText {
-            parts.append("Task excerpt unavailable. \(unavailable). Excerpt text is memory only and is never stored.")
+            parts.append(L("Task excerpt unavailable. {0}. Excerpt text is memory only and is never stored.", unavailable))
         }
         parts.append(contentsOf: noteLines)
         return parts.joined(separator: ", ")
@@ -622,6 +624,7 @@ struct MainSessionRow: View {
 /// connector. Detail text is shown only when observed this run (memory only).
 struct InvocationRow: View {
     let invocation: InvocationSnapshot
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let isLast: Bool
     let now: Date
     var markAsRead: (() -> Void)? = nil
@@ -641,26 +644,26 @@ struct InvocationRow: View {
                         .foregroundStyle(Theme.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
-                        .accessibilityLabel("Task title: \(title.text)")
+                        .accessibilityLabel(L("Task title: {0}", title.text))
                 }
                 detailDisclosure(
-                    label: "Assignment",
+                    label: L("Assignment"),
                     detail: invocation.assignment,
                     isOpen: $showAssignment
                 )
                 detailDisclosure(
-                    label: "Agent description",
+                    label: L("Agent description"),
                     detail: invocation.agentDescription,
                     isOpen: $showDescription
                 )
                 flags
                 if let markAsRead {
-                    Button("Mark as read", action: markAsRead)
+                    Button(L("Mark as read"), action: markAsRead)
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                        .accessibilityLabel("Mark as read")
-                        .accessibilityHint("Move this failed sub-agent to Read failures in this session")
+                        .accessibilityLabel(L("Mark as read"))
+                        .accessibilityHint(L("Move this failed sub-agent to Read failures in this session"))
                 }
             }
             .padding(.bottom, isLast ? 0 : 10)
@@ -672,7 +675,7 @@ struct InvocationRow: View {
             Image(systemName: invocation.isFollowUpActive ? Theme.followUpSymbol : Theme.symbol(for: invocation.state))
                 .foregroundStyle(invocation.isFollowUpActive ? Theme.open : Theme.color(for: invocation.state))
                 .accessibilityHidden(true)
-            Text(verbatim: invocation.agentDisplayName ?? invocation.agentName ?? "Agent \(invocation.ordinal) · name not reported")
+            Text(verbatim: invocation.agentDisplayName ?? invocation.agentName ?? L("Agent {0} · name not reported", invocation.ordinal))
                 .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                 .lineLimit(1)
             if let name = invocation.agentName, name != invocation.agentDisplayName, invocation.agentDisplayName != nil {
@@ -686,56 +689,56 @@ struct InvocationRow: View {
                 Chip(text: Self.followUpLabel, tint: Theme.open)
                     .help(followUpHelp)
             } else {
-                Chip(text: invocation.state.shortName, tint: Theme.color(for: invocation.state))
-                    .help(invocation.state.displayName)
+                Chip(text: LD(invocation.state.shortName), tint: Theme.color(for: invocation.state))
+                    .help(LD(invocation.state.displayName))
             }
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(titleAccessibility)
     }
 
-    static let followUpLabel = "Active (follow-up)"
+    static var followUpLabel: String { L("Active (follow-up)") }
 
     private var titleAccessibility: String {
-        let name = invocation.agentDisplayName ?? invocation.agentName ?? "Unnamed agent"
-        guard invocation.isFollowUpActive else { return "\(name), \(invocation.state.displayName)" }
+        let name = invocation.agentDisplayName ?? invocation.agentName ?? L("Unnamed agent")
+        guard invocation.isFollowUpActive else { return "\(name), \(LD(invocation.state.displayName))" }
         return "\(name), \(Self.followUpLabel). \(followUpHelp)"
     }
 
     /// Evidence and timeout explanation; never claims the agent is running.
     private var followUpHelp: String {
-        guard let followUp = invocation.followUp else { return invocation.state.displayName }
+        guard let followUp = invocation.followUp else { return LD(invocation.state.displayName) }
         let minutes = Int((followUp.timeout / 60).rounded())
         let evidence: String
         switch followUp.latestEvidence {
         case .resume:
-            evidence = "resumed with write_agent \(Format.relative(followUp.lastEvidenceAt, now: now))"
+            evidence = L("resumed with write_agent {0}", Format.relative(followUp.lastEvidenceAt, now: now))
         case .activity:
-            evidence = "recorded activity \(Format.relative(followUp.lastEvidenceAt, now: now))"
+            evidence = L("recorded activity {0}", Format.relative(followUp.lastEvidenceAt, now: now))
         }
-        return "Background sub-agent \(evidence), after its completion record, and no idle or completed notification has been read since. Shown for up to \(minutes) min after the latest evidence, until a notification closes it, or until a session shutdown is recorded; this is record evidence, not proof it is still running. Original lifecycle: \(invocation.state.displayName)."
+        return L("Background sub-agent {0}, after its completion record, and no idle or completed notification has been read since. Shown for up to {1} min after the latest evidence, until a notification closes it, or until a session shutdown is recorded; this is record evidence, not proof it is still running. Original lifecycle: {2}.", evidence, minutes, LD(invocation.state.displayName))
     }
 
     private var modelLabel: String {
         guard let model = invocation.model.map({ TextSanitizer.singleLine($0) }), !model.isEmpty else {
-            return "model not reported"
+            return L("model not reported")
         }
         return model
     }
 
     private var metaLine: some View {
         var parts: [String] = []
-        if let tokens = invocation.selfReportedTotalTokens { parts.append("\(Format.tokens(tokens)) tok (self-report)") }
-        if let duration = invocation.selfReportedDurationMs { parts.append("\(Format.duration(milliseconds: duration)) (self-report)") }
+        if let tokens = invocation.selfReportedTotalTokens { parts.append(L("{0} tok (self-report)", Format.tokens(tokens))) }
+        if let duration = invocation.selfReportedDurationMs { parts.append(L("{0} (self-report)", Format.duration(milliseconds: duration))) }
         if invocation.state == .open {
-            parts.append("started \(Format.relative(invocation.startedAt, now: now))")
+            parts.append(L("started {0}", Format.relative(invocation.startedAt, now: now)))
         } else if let followUp = invocation.followUp, invocation.isFollowUpActive {
-            let verb = followUp.latestEvidence == .resume ? "resumed" : "activity"
-            parts.append("\(verb) \(Format.relative(followUp.lastEvidenceAt, now: now))")
+            let when = Format.relative(followUp.lastEvidenceAt, now: now)
+            parts.append(followUp.latestEvidence == .resume ? L("resumed {0}", when) : L("activity {0}", when))
         } else if let ended = invocation.endedAt {
-            parts.append("ended \(Format.relative(ended, now: now))")
+            parts.append(L("ended {0}", Format.relative(ended, now: now)))
         }
-        return Text(verbatim: parts.isEmpty ? "No usage reported" : parts.joined(separator: " · "))
+        return Text(verbatim: parts.isEmpty ? L("No usage reported") : parts.joined(separator: " · "))
             .font(.system(size: 10.5, design: .rounded))
             .foregroundStyle(Theme.textSecondary)
             .lineLimit(2)
@@ -753,7 +756,7 @@ struct InvocationRow: View {
                         Image(systemName: isOpen.wrappedValue ? "chevron.down" : "chevron.right").imageScale(.small)
                         Text(label)
                         if text.truncated {
-                            Text(verbatim: "· truncated from \(Format.bytes(Int64(text.originalBytes)))")
+                            Text(verbatim: L("· truncated from {0}", Format.bytes(Int64(text.originalBytes))))
                                 .foregroundStyle(Theme.textTertiary)
                         }
                     }
@@ -761,7 +764,7 @@ struct InvocationRow: View {
                     .foregroundStyle(Theme.textSecondary)
                 }
                 .buttonStyle(.plain)
-                .accessibilityHint(isOpen.wrappedValue ? "Hide \(label.lowercased())" : "Show \(label.lowercased())")
+                .accessibilityHint(isOpen.wrappedValue ? L("Hide {0}", label.lowercased()) : L("Show {0}", label.lowercased()))
                 if isOpen.wrappedValue {
                     ScrollView {
                         Text(verbatim: text.text)
@@ -776,19 +779,19 @@ struct InvocationRow: View {
                 }
             }
         case .notCaptured:
-            Text(verbatim: "\(label): not present in the records read")
+            Text(verbatim: L("{0}: not present in the records read", label))
                 .font(.system(size: 10, design: .rounded))
                 .foregroundStyle(Theme.textTertiary)
         case .notRetained:
-            Text(verbatim: "\(label): not retained (read before this app run; text is never stored)")
+            Text(verbatim: L("{0}: not retained (read before this app run; text is never stored)", label))
                 .font(.system(size: 10, design: .rounded))
                 .foregroundStyle(Theme.textTertiary)
         case .droppedAtMemoryLimit:
-            Text(verbatim: "\(label): read this run but discarded at the in-memory limit")
+            Text(verbatim: L("{0}: read this run but discarded at the in-memory limit", label))
                 .font(.system(size: 10, design: .rounded))
                 .foregroundStyle(Theme.textTertiary)
         case .notRetainedOrDropped:
-            Text(verbatim: "\(label): unavailable (read before this run, or discarded at the in-memory limit)")
+            Text(verbatim: L("{0}: unavailable (read before this run, or discarded at the in-memory limit)", label))
                 .font(.system(size: 10, design: .rounded))
                 .foregroundStyle(Theme.textTertiary)
         }
@@ -811,10 +814,10 @@ struct InvocationRow: View {
     private var flagNotes: [String] {
         var notes: [String] = []
         if invocation.shutdownRecordedAfterStart {
-            notes.append("Session shutdown recorded after start; completion still not observed")
+            notes.append(L("Session shutdown recorded after start; completion still not observed"))
         }
-        if invocation.repeatedLifecycleRecords { notes.append("Repeated lifecycle records for this invocation") }
-        if invocation.state == .conflicting { notes.append("Both completed and failed records observed") }
+        if invocation.repeatedLifecycleRecords { notes.append(L("Repeated lifecycle records for this invocation")) }
+        if invocation.state == .conflicting { notes.append(L("Both completed and failed records observed")) }
         return notes
     }
 }

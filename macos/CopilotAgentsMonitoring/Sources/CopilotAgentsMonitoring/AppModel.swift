@@ -169,13 +169,28 @@ final class AppModel: ObservableObject {
 
     @Published private(set) var petMinimumReactionDuration = PetReactionPreference.load()
 
-    /// Shows the "Copilot" source label on the desktop and header pets
-    /// (`petShowsCopilotBadge.v1`, on by default). Hiding it never hides the
-    /// source on the Pets page, in help text or for VoiceOver.
-    @Published var petShowsCopilotBadge: Bool = PresentationPreferences.loadPetShowsCopilotBadge() {
+    /// Shows every origin badge (Copilot · Live/Log, Pet, Mouse, You, Model)
+    /// on the desktop and header pets (`petShowsOriginBadges.v1`, inheriting
+    /// the legacy Copilot-only choice; on by default). Hiding them never
+    /// hides the source on the Pets page, in help text, in the activity
+    /// history or for VoiceOver. Saved only when the user changes it.
+    @Published var petShowsOriginBadges: Bool = PresentationPreferences.loadPetShowsOriginBadges() {
         didSet {
-            guard petShowsCopilotBadge != oldValue else { return }
-            PresentationPreferences.savePetShowsCopilotBadge(petShowsCopilotBadge)
+            guard petShowsOriginBadges != oldValue else { return }
+            PresentationPreferences.savePetShowsOriginBadges(petShowsOriginBadges)
+        }
+    }
+
+    /// Interface language (Settings → General; `appLanguage.v1`, English
+    /// by default and for existing installations). Changing it applies at
+    /// once to the popover, open pet windows and the status item text, help
+    /// and VoiceOver label (they observe it); monitoring, history and pet
+    /// state are untouched. Saved only when the user changes it.
+    @Published var appLanguage: AppLanguage = PresentationPreferences.loadAppLanguage() {
+        didSet {
+            guard appLanguage != oldValue else { return }
+            InterfaceLanguage.shared.apply(UILanguage(rawValue: appLanguage.rawValue) ?? .english)
+            PresentationPreferences.saveAppLanguage(appLanguage)
         }
     }
 
@@ -242,6 +257,8 @@ final class AppModel: ObservableObject {
     private var service: CollectorService?
 
     init() {
+        // The stored interface language applies before any text is built.
+        InterfaceLanguage.shared.apply(UILanguage(rawValue: PresentationPreferences.loadAppLanguage().rawValue) ?? .english)
         settings = SettingsPersistence.load()
         iconOnly = PresentationPreferences.loadIconOnly()
         menuBarDisplay = PresentationPreferences.loadMenuBarDisplay()
@@ -556,9 +573,10 @@ final class AppModel: ObservableObject {
     }
 
     var menuBarAccessibilityLabel: String {
-        guard let snapshot else { return "Agentic Watcher, starting" }
+        guard let snapshot else { return L("Agentic Watcher, starting") }
         let count = snapshot.mainSessionsWithoutShutdownSinceLatestOpening
-        return "Agentic Watcher, \(Format.counted(count, "main session")) without a shutdown record, or with none since a later recorded resume (\(snapshot.reopenedMainSessions) reopened), not working/running; coverage \(snapshot.overallCoverage.rawValue)"
+        return L("Agentic Watcher, {0} without a shutdown record, or with none since a later recorded resume ({1} reopened), not working/running; coverage {2}",
+                 Format.counted(count, "main session"), snapshot.reopenedMainSessions, LD(snapshot.overallCoverage.rawValue))
     }
 
     // MARK: - Expansion

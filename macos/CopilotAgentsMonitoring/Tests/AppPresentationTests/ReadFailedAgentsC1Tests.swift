@@ -180,11 +180,11 @@ final class ReadFailedAgentsC1Tests: XCTestCase {
             "let read = session.problemAgents.filter { isReadFailure($0) }",
             "DisclosureGroup(isExpanded: $showReadFailures)",
             "invocationRows(read)",
-            #"Text(verbatim: "Read failures (\(read.count))")"#,
+            #"Text(verbatim: L("Read failures ({0})", read.count))"#,
             "return { _ = readFailures.insert(identity) }",
             "markAsRead: allowMarkAsRead ? markAsReadAction(invocation) : nil",
-            #"Button("Mark as read", action: markAsRead)"#,
-            "Chip(text: invocation.state.shortName, tint: Theme.color(for: invocation.state))"
+            #"Button(L("Mark as read"), action: markAsRead)"#,
+            "Chip(text: LD(invocation.state.shortName), tint: Theme.color(for: invocation.state))"
         ] {
             XCTAssertTrue(views.contains(expected), "Read-failure UI wiring missing: \(expected)")
         }

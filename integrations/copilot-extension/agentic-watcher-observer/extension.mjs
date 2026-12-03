@@ -13,8 +13,9 @@
 //
 // It writes only the bounded metadata document described in
 // `observer-core.mjs` / `feed-writer.mjs` into Agentic Watcher's data
-// directory, and removes it on exit. It is never installed or activated by
-// the app; see ../README.md for optional, manual activation.
+// directory, and removes it on exit. A packaged Agentic Watcher may copy
+// these files into the CLI's user extension folder, but never runs,
+// activates or approves them; see ../README.md.
 //
 // The CLI loads this file eagerly (no `extension.json`: request-driven
 // activation would keep a pure observer dormant). It does not attach to

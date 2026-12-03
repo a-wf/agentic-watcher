@@ -110,6 +110,33 @@ final class PetActivityLogExportC1Tests: XCTestCase {
         XCTAssertEqual(log.entries, entries, "Serializing does not clear or modify the memory-only history")
     }
 
+    func testLocalizedDisplayOfExistingHistoryLeavesCSVAndJSONByteIdentical() throws {
+        let original = Localization.language
+        defer { Localization.language = original }
+        Localization.language = .english
+
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        var log = PetActivityLog()
+        let row = log.record(.observationGap(omitted: 12), surface: .desktop, at: now)
+        let csv = PetActivityLogExport.csv(log.entries)
+        let json = try PetActivityLogExport.json(log.entries, exportedAt: now)
+        let provenance = PetShownProvenance.copilot(.sessionLog)
+        XCTAssertEqual(LD(row.event.title), "12 live events not seen")
+        XCTAssertEqual(LD(provenance.label), "Copilot sessions · Session log")
+
+        Localization.language = .simplifiedChinese
+        XCTAssertEqual(LD(row.event.title), "12 个实时事件未被看到")
+        XCTAssertEqual(LD(provenance.label), "Copilot 会话 · 会话日志")
+        XCTAssertEqual(L(provenance.badge(showingOrigins: true)), "Copilot · 日志")
+        XCTAssertEqual(PetActivityLogExport.csv(log.entries), csv)
+        XCTAssertEqual(try PetActivityLogExport.json(log.entries, exportedAt: now), json)
+        XCTAssertEqual(log.entries, [row], "A presentation change must not rewrite a recorded event")
+
+        Localization.language = .english
+        XCTAssertEqual(LD(row.event.title), "12 live events not seen", "Do not retain a stale dynamic translation")
+        XCTAssertEqual(LD(provenance.label), "Copilot sessions · Session log")
+    }
+
     func testPoseTransitionsShareTheBoundedManualExportHistory() throws {
         var log = PetActivityLog()
         let base = Date(timeIntervalSince1970: 1_700_000_000)

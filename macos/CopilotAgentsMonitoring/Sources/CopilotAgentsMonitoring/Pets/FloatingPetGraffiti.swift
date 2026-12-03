@@ -102,13 +102,13 @@ enum PetCueMark: String, Equatable, CaseIterable {
     /// Plain description (help text and VoiceOver).
     var accessibilityDescription: String {
         switch self {
-        case .work: return "a small drawn laptop (work)"
-        case .review: return "a small magnifier (review)"
-        case .wait: return "a speech bubble with three dots (a calm waiting posture, not a request)"
-        case .celebrate: return "small stars on both sides (a jump)"
-        case .greeting: return "three short yellow strokes beside the pet (a friendly wave, not an alert)"
-        case .oops: return "water splashes and fire emoji on opposite sides of the pet (oops)"
-        case .attention: return "an exclamation mark (attention)"
+        case .work: return L("a small drawn laptop (work)")
+        case .review: return L("a small magnifier (review)")
+        case .wait: return L("a speech bubble with three dots (a calm waiting posture, not a request)")
+        case .celebrate: return L("small stars on both sides (a jump)")
+        case .greeting: return L("three short yellow strokes beside the pet (a friendly wave, not an alert)")
+        case .oops: return L("water splashes and fire emoji on opposite sides of the pet (oops)")
+        case .attention: return L("an exclamation mark (attention)")
         }
     }
 }

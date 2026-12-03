@@ -22,6 +22,13 @@ final class ModelPricingAppTests: XCTestCase {
         try runProductionChecks(arguments: ["--menu-bar"])
     }
 
+    private func excerpt(_ source: String, after prefix: String, before suffix: String = "\n") throws -> String {
+        let start = try XCTUnwrap(source.range(of: prefix), "Missing production anchor: \(prefix)")
+        let end = try XCTUnwrap(source.range(of: suffix, range: start.upperBound..<source.endIndex),
+                                "Missing production terminator after: \(prefix)")
+        return String(source[start.upperBound..<end.lowerBound])
+    }
+
     private func runProductionChecks(arguments: [String] = []) throws {
         let home = try SyntheticHome(createRoots: false)
         let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -51,6 +58,10 @@ final class ModelPricingAppTests: XCTestCase {
         let filterStart = try XCTUnwrap(panel.range(of: "        let period = model.headerTokenPeriod"))
         let filterEnd = try XCTUnwrap(panel.range(of: "        let details = headerSummaryDetails", range: filterStart.upperBound..<panel.endIndex))
         let probe = home.path("PricingAppProbe.swift")
+        let interfaceStartup = checksMenuBar
+            ? try excerpt(source, after: "    init() {\n", before: "        settings = SettingsPersistence.load()")
+                .replacingOccurrences(of: "PresentationPreferences.", with: "ProbePreferences.")
+            : ""
         // Existing app-source harness convention: execute the exact production
         // method bodies, with a recording transport and deterministic fields.
         // No real AppModel init, defaults, collector, observer or NSApplication.
@@ -58,6 +69,7 @@ final class ModelPricingAppTests: XCTestCase {
         import AppKit
         import Combine
         import Foundation
+        import SwiftUI
         @testable import CAMCore
         // Keep the property observers without touching standard defaults.
         enum ProbePreferences {
@@ -74,6 +86,18 @@ final class ModelPricingAppTests: XCTestCase {
             }
             static func saveMenuBarDisplay(_ value: MenuBarDisplay) {
                 PresentationPreferences.saveMenuBarDisplay(value, defaults: defaults)
+            }
+            static func loadAppLanguage() -> AppLanguage {
+                PresentationPreferences.loadAppLanguage(defaults: defaults)
+            }
+            static func saveAppLanguage(_ value: AppLanguage) {
+                PresentationPreferences.saveAppLanguage(value, defaults: defaults)
+            }
+            static func loadPetShowsOriginBadges() -> Bool {
+                PresentationPreferences.loadPetShowsOriginBadges(defaults: defaults)
+            }
+            static func savePetShowsOriginBadges(_ value: Bool) {
+                PresentationPreferences.savePetShowsOriginBadges(value, defaults: defaults)
             }
         #endif
         }
@@ -103,6 +127,7 @@ final class ModelPricingAppTests: XCTestCase {
                 tokenPeriod = .day
                 headerTokenPeriod = .day
         #if MENU_BAR_PROBE
+        \(interfaceStartup)
                 iconOnly = PresentationPreferences.loadIconOnly(defaults: ProbePreferences.defaults)
                 menuBarDisplay = PresentationPreferences.loadMenuBarDisplay(defaults: ProbePreferences.defaults)
         #endif
@@ -128,6 +153,13 @@ final class ModelPricingAppTests: XCTestCase {
             let expansion = try XCTUnwrap(source.range(of: "    // MARK: - Expansion"))
             probeSource += "\n" + source[iconOnly.lowerBound..<refresh.lowerBound]
             probeSource += "\n" + source[end.lowerBound..<expansion.lowerBound]
+            // Compile the actual @Published values and didSet observers.
+            // Redirect only their persistence calls to the test-owned suite.
+            let properties = try XCTUnwrap(source.range(of: "    @Published var petShowsOriginBadges:"))
+            let prefsEnd = try XCTUnwrap(source.range(of: "    /// How long one Copilot work record",
+                                                      range: properties.upperBound..<source.endIndex))
+            probeSource += "\n" + source[properties.lowerBound..<prefsEnd.lowerBound]
+                .replacingOccurrences(of: "PresentationPreferences.", with: "ProbePreferences.")
         }
         // Redirect extracted property observers, not the probe's calls to the
         // production helpers with explicitly isolated defaults.
@@ -152,6 +184,7 @@ final class ModelPricingAppTests: XCTestCase {
             // button double with a fixed bar height; no native status item is opened.
             let renderer = String(status[update.lowerBound..<toggle.lowerBound])
                 .replacingOccurrences(of: "NSStatusBar.system.thickness", with: "statusBarHeight")
+            probeSource += try surfaceBindings(package: package, app: status, panel: panel)
             probeSource += """
 
             @MainActor
@@ -212,7 +245,8 @@ final class ModelPricingAppTests: XCTestCase {
             package.appendingPathComponent("Sources/CopilotAgentsMonitoring/MenuBarStackedLabel.swift").path,
             package.appendingPathComponent("Sources/CopilotAgentsMonitoring/PresentationPreferences.swift").path,
             package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views/Format.swift").path,
-            package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views/TokenFormat.swift").path
+            package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views/TokenFormat.swift").path,
+            package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views/Theme.swift").path
         ] : []
         compiler.arguments = [
             "swiftc", "-Onone", "-I", build.appendingPathComponent("Modules").path,
@@ -231,5 +265,63 @@ final class ModelPricingAppTests: XCTestCase {
         checks.waitUntilExit()
         XCTAssertEqual(checks.terminationStatus, 0,
                        "Production pricing/accounting assertions failed \(arguments.joined(separator: " "))")
+    }
+
+    private func surfaceBindings(package: URL, app: String, panel: String) throws -> String {
+        let sources = package.appendingPathComponent("Sources/CopilotAgentsMonitoring")
+        func read(_ name: String) throws -> String {
+            try String(contentsOf: sources.appendingPathComponent(name), encoding: .utf8)
+        }
+        let settings = try read("Views/CoverageAndSettingsViews.swift")
+        let pets = try read("Pets/PetViews.swift")
+        let floating = try read("Pets/FloatingPetPanel.swift")
+        let coordinator = try read("Pets/FloatingPetCoordinator.swift")
+        let headerView = try excerpt(pets, after: "struct PetHeaderButton: View {", before: "struct PetHeaderRhythm")
+        let desktopView = try excerpt(floating, after: "struct FloatingPetView: View {",
+                                      before: "let badge = ")
+        let desktopSource = try excerpt(coordinator, after: "static func model(_ model: AppModel)",
+                                        before: "/// Display/pointer input")
+        let picker = try excerpt(settings, after: #"Text(L("General"))"#, before: ".pickerStyle(.menu)")
+        // Headless: check the owning views still observe the model/language
+        // and the app mounts them. The real expressions below are then
+        // compiled and driven against the same preference model.
+        XCTAssertTrue(app.contains("PanelView(model: model,"))
+        XCTAssertTrue(panel.contains("SettingsCard(model: model,"))
+        XCTAssertTrue(panel.contains("PetHeaderButton(model: model,"))
+        XCTAssertTrue(panel.contains(#".environment(\.locale, model.appLanguage"#))
+        XCTAssertTrue(headerView.contains("@ObservedObject var model: AppModel"))
+        XCTAssertTrue(headerView.contains("!badge.isEmpty"))
+        XCTAssertTrue(app.contains("activity: .model(model)"))
+        XCTAssertTrue(desktopSource.contains("changes: model.objectWillChange"))
+        XCTAssertTrue(floating.contains("NSHostingView(rootView: FloatingPetView(content: content))"))
+        XCTAssertTrue(desktopView.contains("@ObservedObject var content: FloatingPetContent"))
+        XCTAssertTrue(desktopView.contains("@ObservedObject private var interfaceLanguage = InterfaceLanguage.shared"))
+        XCTAssertTrue(picker.contains("ForEach(AppLanguage.allCases"))
+        XCTAssertTrue(picker.contains("Text(verbatim: choice.nativeName).tag(choice)"))
+        let language = try excerpt(picker, after: #"Picker(L("Language"), selection: "#, before: ") {")
+        let origins = try excerpt(pets, after: #"Toggle(L("Show origin badges on the pets"), isOn: "#, before: ")\n")
+        let header = try excerpt(headerView, after: "let badge = ")
+        let desktopInput = try excerpt(desktopSource, after: "            showsCopilotBadge: ")
+        let desktopBadge = try excerpt(floating, after: "let badge = ")
+        let desktopText = try excerpt(floating, after: "                    PetProvenanceBadge(\n                        text: ", before: ",\n")
+        return """
+
+        @MainActor
+        struct PresentationBindingsProbe {
+            @ObservedObject var model: PricingAppProbe
+            var language: Binding<AppLanguage> { \(language) }
+            var originBadges: Binding<Bool> { \(origins) }
+            func headerBadge(_ shown: PetShownProvenance) -> String {
+                \(header)
+            }
+            func desktopBadge(_ shown: PetShownProvenance) -> String {
+                let model = self.model
+                let showsBadge: @MainActor () -> Bool = \(desktopInput)
+                let content = (provenance: shown, showsCopilotBadge: showsBadge())
+                let badge = \(desktopBadge)
+                return \(desktopText)
+            }
+        }
+        """
     }
 }

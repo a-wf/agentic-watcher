@@ -2,6 +2,7 @@ import Foundation
 @testable import CAMCore
 #if MENU_BAR_PROBE
 import AppKit
+import SwiftUI
 #endif
 
 enum AccountingProbeClock {
@@ -775,6 +776,50 @@ enum ModelPricingAppChecks {
         app.menuBarDisplay = .todayUsage
         await expectStacked("0", cost: "—", help: "0 tokens (input 0, output 0)")
         print("PASS menu bar: stacked Today header parity, loading/empty/unavailable, count and icon-only round trips with closed popover, day/zone rollover")
+
+        app.requestAccountingAfterManualRefresh()
+        transport.requests.last!.completion(frame(1_200))
+        await expectStacked("1.2K", cost: "$4.56", help: dailyHeading)
+        let binding = PresentationBindingsProbe(model: app)
+        let defaults = ProbePreferences.defaults
+        let pendingRequests = transport.requests.count
+        assert(binding.language.wrappedValue == .english && Localization.language == .english)
+        assert(defaults.object(forKey: "appLanguage.v1") == nil, "Loading the default must not save it")
+        for choice: AppLanguage in [.simplifiedChinese, .english, .simplifiedChinese, .english] {
+            let before = button.renderCount
+            // Mutate the exact Binding used by the General picker. There is
+            // no test subscriber updating the status item.
+            binding.language.wrappedValue = choice
+            let chinese = choice == .simplifiedChinese
+            let cost = chinese ? "US$4.56" : "$4.56"
+            assert(app.appLanguage == choice && InterfaceLanguage.shared.language == (chinese ? .simplifiedChinese : .english))
+            assert(defaults.string(forKey: "appLanguage.v1") == (chinese ? "zh-Hans" : "en"))
+            await expectStacked("1.2K", cost: cost, help: chinese ? "每日用量（本地日）" : dailyHeading,
+                                afterRender: before)
+            let spoken = chinese ? "每日用量（本地日）" : "daily usage (local day)"
+            assert(button.accessibilityLabel?.contains(spoken) == true)
+            assert(binding.desktopBadge(.copilot(.sessionLog)) == (chinese ? "Copilot · 日志" : "Copilot · Log"))
+        }
+        assert(transport.requests.count == pendingRequests, "Language must not requery accounting")
+
+        // Both actual render expressions consume the same setting as the
+        // Pets toggle. Changing it must neither hide provenance nor
+        // change unrelated language persistence.
+        assert(binding.originBadges.wrappedValue)
+        assert(defaults.object(forKey: "petShowsOriginBadges.v1") == nil)
+        let source = PetShownProvenance.copilot(.sessionLog)
+        let rawLabel = source.label
+        for show in [false, true] {
+            binding.originBadges.wrappedValue = show
+            assert(defaults.object(forKey: "petShowsOriginBadges.v1") as? Bool == show)
+            assert(binding.headerBadge(source) == (show ? "C" : ""), "The header must follow the toggle")
+            assert(binding.desktopBadge(source) == (show ? "Copilot · Log" : ""), "The desktop must follow the toggle")
+            assert(binding.headerBadge(.mouse) == (show ? "M" : ""))
+            assert(binding.desktopBadge(.mouse) == (show ? "Mouse" : ""))
+            assert(binding.headerBadge(.none).isEmpty && binding.desktopBadge(.none).isEmpty)
+            assert(source.label == rawLabel && defaults.string(forKey: "appLanguage.v1") == "en")
+        }
+        print("PASS production General binding → AppModel → closed-popover status item and desktop badge; one persisted toggle drives both badges")
     }
     #endif
 }

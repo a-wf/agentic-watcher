@@ -5126,18 +5126,19 @@ final class FloatingPetC1Tests: XCTestCase {
     }
 
     func testProvenanceExposesTextForDesktopAndCompactHeaderWithoutColor() {
-        for (source, badge, accessibility) in [
-            (PetShownProvenance.copilot(.nativeLive), "Copilot · Live", "Live"),
-            (.copilot(.sessionLog), "Copilot · Log", "Session log"),
-            (.pet, "Pet", "spontaneous"), (.mouse, "Mouse", "Mouse"),
-            (.actions, "You", "Your Action"), (.localModel, "Model", "Local model"),
+        for (source, desktop, header, accessibility) in [
+            (PetShownProvenance.copilot(.nativeLive), "Copilot · Live", "C", "Live"),
+            (.copilot(.sessionLog), "Copilot · Log", "C", "Session log"),
+            (.pet, "Pet", "P", "spontaneous"), (.mouse, "Mouse", "M", "Mouse"),
+            (.actions, "You", "Y", "Your Action"), (.localModel, "Model", "L", "Local model"),
+            (.none, "", "", "Resting"),
         ] {
-            XCTAssertEqual(source.badge, badge)
+            XCTAssertEqual(source.badge(showingOrigins: true), desktop)
+            XCTAssertEqual(source.compactBadge(showingOrigins: true), header)
+            XCTAssertEqual(source.badge(showingOrigins: false), "", source.label)
+            XCTAssertEqual(source.compactBadge(showingOrigins: false), "", source.label)
             XCTAssertTrue(source.label.contains(accessibility))
         }
-        XCTAssertEqual(PetShownProvenance.copilot(.nativeLive).compactBadge, "C")
-        XCTAssertEqual(PetShownProvenance.pet.compactBadge, "P")
-        XCTAssertEqual(PetShownProvenance.none.badge, "")
     }
 
     @MainActor
@@ -6988,6 +6989,10 @@ extension FloatingPetC1Tests {
     func testUnifiedScheduleRecordsMouseInterruptionAndResumeOnlyOnTheAffectedSurface() async throws {
         let pets = try await pets(library())
         let h = FloatingPetC1Harness()
+        let suite = "FloatingPetOriginBadgeTests.\(UUID().uuidString)"
+        let badgeDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { badgeDefaults.removePersistentDomain(forName: suite) }
+        h.originBadges = { PresentationPreferences.loadPetShowsOriginBadges(defaults: badgeDefaults) }
         h.evidenceWindow = 60
         let log = PetActivityLogStore()
         let c = h.coordinator(pets, activityLog: log)
@@ -7012,6 +7017,9 @@ extension FloatingPetC1Tests {
                 }
             }
         }
+        func headerBadge(for schedule: PetAnimationSchedule) -> String? {
+            schedule.current?.source.compactBadge(showingOrigins: h.originBadges())
+        }
         defer { c.shutdown(); pets.shutdown() }
         c.setEnabled(true)
         try await waitUntil { c.isShowing }
@@ -7024,13 +7032,16 @@ extension FloatingPetC1Tests {
         XCTAssertEqual(initial.pending, [])
         XCTAssertEqual(c.content.stateMark, .work)
         XCTAssertTrue(c.content.showsCopilotBadge)
-        XCTAssertEqual(c.content.provenance.badge(showingCopilot: c.content.showsCopilotBadge), "Copilot · Log")
-        h.showsCopilotBadge = false
-        h.tick()
-        XCTAssertFalse(c.content.showsCopilotBadge)
-        XCTAssertEqual(c.content.provenance.badge(showingCopilot: c.content.showsCopilotBadge), "")
-        XCTAssertEqual(initial.current?.source.compactBadge(showingCopilot: false), "")
+        XCTAssertEqual(c.content.provenance.badge(showingOrigins: c.content.showsCopilotBadge), "Copilot · Log")
+        XCTAssertEqual(headerBadge(for: initial), "C")
+        let historyBeforeToggle = log.log.entries
+        PresentationPreferences.savePetShowsOriginBadges(false, defaults: badgeDefaults)
+        h.activityChanges.send(())
+        try await waitUntil { !c.content.showsCopilotBadge }
+        XCTAssertEqual(c.content.provenance.badge(showingOrigins: c.content.showsCopilotBadge), "")
+        XCTAssertEqual(headerBadge(for: initial), "")
         XCTAssertEqual(c.animationSchedule(at: h.time)?.current?.source, .copilot(.sessionLog))
+        XCTAssertEqual(log.log.entries, historyBeforeToggle, "Badge changes must not rewrite provenance or history")
 
         let petFrame = try XCTUnwrap(c.surfaceFrame)
         h.probe()
@@ -7043,7 +7054,17 @@ extension FloatingPetC1Tests {
         let waveEnd = try XCTUnwrap(wave.current?.endsAt)
         XCTAssertEqual(waveEnd.timeIntervalSince(h.time), 1.4, accuracy: 0.000001)
         XCTAssertEqual(c.content.cueMark, .greeting)
-        XCTAssertEqual(c.content.provenance.badge(showingCopilot: c.content.showsCopilotBadge), "Mouse")
+        XCTAssertEqual(c.content.provenance, .mouse)
+        XCTAssertEqual(c.content.provenance.badge(showingOrigins: c.content.showsCopilotBadge), "",
+                       "The migrated setting hides mouse badges too")
+        let historyDuringWave = log.log.entries
+        PresentationPreferences.savePetShowsOriginBadges(true, defaults: badgeDefaults)
+        h.activityChanges.send(())
+        try await waitUntil { c.content.showsCopilotBadge }
+        XCTAssertEqual(headerBadge(for: initial), "C")
+        XCTAssertEqual(c.content.provenance.badge(showingOrigins: c.content.showsCopilotBadge), "Mouse")
+        XCTAssertEqual(c.animationSchedule(at: h.time)?.current, wave.current, "Toggling must not restart the pose")
+        XCTAssertEqual(log.log.entries, historyDuringWave)
         XCTAssertEqual(wave.underlying?.row, .running)
         XCTAssertEqual(wave.underlying?.startedAt, began)
         XCTAssertEqual(wave.pending, [], "Underlying work is not a fabricated waiting entry")
@@ -12843,7 +12864,7 @@ private final class FloatingPetC1Harness {
     var statusOverride: PetAnimationState?
     var statusOverrideIsHealth = false
     var evidenceWindow: TimeInterval?
-    var showsCopilotBadge = true
+    var originBadges: () -> Bool = { true }
     var time = epoch
     var generatedAt: Date? = epoch
     var pollInterval = 1
@@ -12935,7 +12956,7 @@ private final class FloatingPetC1Harness {
                 ambientInterval: { [unowned self] in frequency.ambientInterval },
                 wandersOften: { [unowned self] in companionExpectations && frequency.wandersOften },
                 decorativeSpacing: { [unowned self] in frequency.decorativeSpacing },
-                showsCopilotBadge: { [unowned self] in showsCopilotBadge }
+                showsCopilotBadge: { [unowned self] in originBadges() }
             ),
             defaults: defaults,
             screens: FloatingPetScreens(

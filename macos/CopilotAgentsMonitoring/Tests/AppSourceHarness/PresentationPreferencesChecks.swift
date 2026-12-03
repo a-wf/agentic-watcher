@@ -133,5 +133,71 @@ enum PresentationPreferencesChecks {
         assert(Set(otherDefaults.persistentDomain(forName: otherSuite)!.keys) == [providerKey, legacyKey, activationKey])
         assert(defaults.data(forKey: numericKey) == numericJSON)
         print("PASS versioned provider defaults, strict types, legacy migration, choices and activation")
+
+        otherDefaults.removePersistentDomain(forName: otherSuite)
+        let languageKey = "appLanguage.v1"
+        let beforeLanguageDefault = otherDefaults.persistentDomain(forName: otherSuite) as NSDictionary?
+        assert(PresentationPreferences.loadAppLanguage(defaults: otherDefaults) == .english)
+        assert(otherDefaults.persistentDomain(forName: otherSuite) as NSDictionary? == beforeLanguageDefault,
+               "The absent language must not be persisted on load")
+        for value in ["zh", "zh-Hant", "", 1, true, ["zh-Hans"]] as [Any] {
+            otherDefaults.set(value, forKey: languageKey)
+            let before = otherDefaults.persistentDomain(forName: otherSuite)! as NSDictionary
+            assert(PresentationPreferences.loadAppLanguage(defaults: otherDefaults) == .english,
+                   "Unsupported language value \(value) should use English")
+            assert(otherDefaults.persistentDomain(forName: otherSuite)! as NSDictionary == before,
+                   "Loading an unsupported value must not repair or remove it")
+        }
+        otherDefaults.set(numericJSON, forKey: numericKey)
+        for (choice, raw): (AppLanguage, String) in [(.simplifiedChinese, "zh-Hans"), (.english, "en")] {
+            PresentationPreferences.saveAppLanguage(choice, defaults: otherDefaults)
+            let reopened = UserDefaults(suiteName: otherSuite)!
+            assert(PresentationPreferences.loadAppLanguage(defaults: reopened) == choice)
+            let expected: NSDictionary = [languageKey: raw, numericKey: numericJSON]
+            assert(reopened.persistentDomain(forName: otherSuite)! as NSDictionary == expected,
+                   "A language write must leave existing settings unchanged and add no other key")
+        }
+        print("PASS app language defaults, strict values and isolated round trips")
+
+        otherDefaults.removePersistentDomain(forName: otherSuite)
+        let legacyBadgeKey = "petShowsCopilotBadge.v1"
+        let originBadgeKey = "petShowsOriginBadges.v1"
+        let beforeBadgeDefault = otherDefaults.persistentDomain(forName: otherSuite) as NSDictionary?
+        assert(PresentationPreferences.loadPetShowsOriginBadges(defaults: otherDefaults))
+        assert(otherDefaults.persistentDomain(forName: otherSuite) as NSDictionary? == beforeBadgeDefault)
+        for legacy in [true, false] {
+            otherDefaults.set(legacy, forKey: legacyBadgeKey)
+            let before = otherDefaults.persistentDomain(forName: otherSuite)! as NSDictionary
+            assert(PresentationPreferences.loadPetShowsOriginBadges(defaults: otherDefaults) == legacy)
+            assert(otherDefaults.persistentDomain(forName: otherSuite)! as NSDictionary == before,
+                   "Migrating a legacy badge preference by reading must not write")
+            PresentationPreferences.savePetShowsOriginBadges(!legacy, defaults: otherDefaults)
+            let reopened = UserDefaults(suiteName: otherSuite)!
+            assert(PresentationPreferences.loadPetShowsOriginBadges(defaults: reopened) == !legacy,
+                   "Explicit new preference must win even when it conflicts with the legacy boolean")
+            let expected: NSDictionary = [legacyBadgeKey: legacy, originBadgeKey: !legacy]
+            assert(reopened.persistentDomain(forName: otherSuite)! as NSDictionary == expected,
+                   "The save must change only the new key")
+            otherDefaults.removeObject(forKey: originBadgeKey)
+        }
+        for value in [0, 1, 0.0, "false", ["enabled": false]] as [Any] {
+            otherDefaults.removePersistentDomain(forName: otherSuite)
+            otherDefaults.set(false, forKey: legacyBadgeKey)
+            otherDefaults.set(value, forKey: originBadgeKey)
+            let before = otherDefaults.persistentDomain(forName: otherSuite)! as NSDictionary
+            assert(!PresentationPreferences.loadPetShowsOriginBadges(defaults: otherDefaults),
+                   "A malformed new value \(String(reflecting: value)) must fall back to the valid legacy choice")
+            assert(otherDefaults.persistentDomain(forName: otherSuite)! as NSDictionary == before)
+            // CFPreferences can elide replacing false with numeric zero as
+            // value-equal, leaving a genuine boolean in the store.
+            otherDefaults.removeObject(forKey: legacyBadgeKey)
+            otherDefaults.set(value, forKey: legacyBadgeKey)
+            let invalid = otherDefaults.persistentDomain(forName: otherSuite)! as NSDictionary
+            assert(PresentationPreferences.loadPetShowsOriginBadges(defaults: otherDefaults),
+                   "With two malformed values \(String(reflecting: value)) the origin badges must default on")
+            assert(otherDefaults.persistentDomain(forName: otherSuite)! as NSDictionary == invalid,
+                   "Loading malformed values must not overwrite either key")
+        }
+        print("PASS origin badge default, read-only migration, strict booleans and new-key-only writes")
     }
 }

@@ -247,6 +247,8 @@ final class ReleaseUpdatesTests: XCTestCase {
         let overlongZeroSevenLabel = maximumZeroSevenLabel + "a"
         let maximumZeroSevenOneLabel = "0.7.1-" + String(repeating: "a", count: 122)
         let overlongZeroSevenOneLabel = maximumZeroSevenOneLabel + "a"
+        let maximumZeroSevenTwoLabel = "0.7.2-" + String(repeating: "a", count: 122)
+        let overlongZeroSevenTwoLabel = maximumZeroSevenTwoLabel + "a"
         XCTAssertEqual(maximumZeroFourLabel.utf8.count, 128)
         XCTAssertEqual(overlongZeroFourLabel.utf8.count, 129)
         XCTAssertEqual(maximumZeroFiveLabel.utf8.count, 128)
@@ -259,7 +261,9 @@ final class ReleaseUpdatesTests: XCTestCase {
         XCTAssertEqual(overlongZeroSevenLabel.utf8.count, 129)
         XCTAssertEqual(maximumZeroSevenOneLabel.utf8.count, 128)
         XCTAssertEqual(overlongZeroSevenOneLabel.utf8.count, 129)
-        let advertisedCores = ["0.5.1", "0.6.0", "0.7.0", "0.7.1"]
+        XCTAssertEqual(maximumZeroSevenTwoLabel.utf8.count, 128)
+        XCTAssertEqual(overlongZeroSevenTwoLabel.utf8.count, 129)
+        let advertisedCores = ["0.5.1", "0.6.0", "0.7.0", "0.7.1", "0.7.2"]
         for (name, boundary) in scripts {
             let source = try String(contentsOf: package.appendingPathComponent("scripts/\(name)"), encoding: .utf8)
             let end = try XCTUnwrap(source.range(of: boundary), "Missing safe preamble boundary for \(name)")
@@ -304,7 +308,8 @@ final class ReleaseUpdatesTests: XCTestCase {
                 "0.5.1", "0.5.1-rc.1", maximumZeroFiveOneLabel,
                 "0.6.0", "0.6.0-rc.1", maximumZeroSixLabel,
                 "0.7.0", "0.7.0-rc.1", maximumZeroSevenLabel,
-                "0.7.1", "0.7.1-rc.1", "0.7.1-beta.1", maximumZeroSevenOneLabel
+                "0.7.1", "0.7.1-rc.1", "0.7.1-beta.1", maximumZeroSevenOneLabel,
+                "0.7.2", "0.7.2-rc.1", "0.7.2-beta.1", maximumZeroSevenTwoLabel
             ] {
                 let result = try run(arguments(label))
                 let core = String(label.prefix(5))
@@ -332,8 +337,10 @@ final class ReleaseUpdatesTests: XCTestCase {
                 "0.6.0-", "0.6.0-rc.01", "0.6.0-rc..1", "0.6.0-β", overlongZeroSixLabel,
                 "0.7.00", "v0.7.0", "0.7.0+build.1", "0.7.0-rc.1+build.1",
                 "0.7.0-", "0.7.0-rc.01", "0.7.0-rc..1", "0.7.0-β", overlongZeroSevenLabel,
-                "0.7.2", "0.7.2-rc.1", "0.7.01", "v0.7.1", "0.7.1+build", "0.7.1-rc.1+build",
-                "0.7.1-rc.01", overlongZeroSevenOneLabel
+                "0.7.01", "v0.7.1", "0.7.1+build", "0.7.1-rc.1+build",
+                "0.7.1-rc.01", overlongZeroSevenOneLabel,
+                "0.7.3", "0.7.3-rc.1", "0.7.02", "v0.7.2", "0.7.2+build", "0.7.2-rc.1+build",
+                "0.7.2-", "0.7.2-rc.01", "0.7.2-rc..1", overlongZeroSevenTwoLabel
             ] {
                 let result = try run(arguments(label))
                 XCTAssertEqual(result.0, 1, "\(name) must reject \(label): \(result.1)")

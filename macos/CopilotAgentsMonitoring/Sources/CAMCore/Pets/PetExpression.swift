@@ -307,6 +307,13 @@ public enum PetExpressionPrompt {
         let expressions = query.allowedExpressions.map { "\($0.rawValue)=\($0.meaning)" }.joined(separator: "; ")
         let animations = query.allowedAnimations.map { "\($0.rawValue)=\($0.meaning)" }.joined(separator: "; ")
         let agent = query.agentRole.map { "\nAgent type: \($0.rawValue)" } ?? ""
+        // Focus is offered only for verified work (`work_started`,
+        // `subagent_active`); there, lean toward it over a bare none. This is
+        // guidance only: none stays a valid answer, the closed lists and the
+        // strict response validation are unchanged, and nothing is forced.
+        let guidance = query.allowedExpressions.contains(.focus)
+            ? "This is verified work: prefer focus over none; none is still allowed."
+            : "Prefer none when routine."
         return """
         Pick a tiny nonverbal reaction for a desktop pet watching a coding assistant. No words; invent nothing.
         Event: \(query.event.rawValue)\(agent)
@@ -315,7 +322,7 @@ public enum PetExpressionPrompt {
         Counts: \(history)
         Expressions: \(expressions)
         Animations: \(animations)
-        Agent type (review, plan_test or other) comes from an exact local list; never guess one. wait is a posture only, never a claim that anyone waits. Prefer none when routine.
+        Agent type (review, plan_test or other) comes from an exact local list; never guess one. wait is a posture only, never a claim that anyone waits. \(guidance)
         Answer only JSON: {"expression":"<expression>","animation":"<animation>"}
         """
     }

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import XCTest
 @testable import CAMCore
@@ -154,6 +155,164 @@ final class MultiPetZipC1Tests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: indexURL), before)
         XCTAssertEqual(try Data(contentsOf: target), zip, "The symlink target must not be changed")
         XCTAssertFalse(pets.acknowledgesUnknownLicense)
+    }
+
+    @MainActor
+    func testFinishedImportSummaryAndFileErrorsFollowLanguageSwitchWithoutAnotherImport() async throws {
+        let language = InterfaceLanguage.shared
+        let original = language.language
+        defer { language.apply(original) }
+        language.apply(.simplifiedChinese)
+        let root = try PetControllerFixtures.temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fileName = "General · 测试.zip"
+        let bad = try write(Data([0, 1, 2]), named: fileName, in: root)
+        let other = try write(Data([0, 1, 2]), named: "other.zip", in: root)
+        let pets = controller(store: PetLibraryStore(location: .inMemory))
+        defer { pets.shutdown() }
+        try await waitUntil { pets.libraryLoaded }
+        pets.checkLocalZipFiles([bad, other])
+        pets.acknowledgesUnknownLicense = true
+        pets.confirmLocalBatch()
+        try await waitUntil { if case .batchFinished = pets.phase { return !pets.isBusy }; return false }
+
+        let phase = pets.phase
+        let prefixes = ["1. \(fileName): ", "2. other.zip: "]
+        let englishSummary = "Added 0 of 2 pets. No pets were added; your previous selection is unchanged."
+        let chineseSummary = "已添加 0/2 个宠物。未添加任何宠物；之前的选择保持不变。"
+        for choice: UILanguage in [.simplifiedChinese, .english, .simplifiedChinese, .english] {
+            language.apply(choice)
+            // Use the display transforms used for both strings in PetViews.
+            let current = try finished(pets)
+            let chinese = choice == .simplifiedChinese
+            XCTAssertEqual(LD(current.summary), chinese ? chineseSummary : englishSummary)
+            let reason = chinese ? "该文件不是 ZIP 归档。" : "The file is not a ZIP archive."
+            XCTAssertEqual(current.failures.map { LD($0) }, prefixes.map { $0 + reason })
+            XCTAssertEqual(pets.phase, phase, "Redrawing must not restart or change the import result")
+        }
+    }
+
+    @MainActor
+    func testImportFailuresLocalizeReasonsAndGeneratedFallbackWithoutRewritingFilenames() async throws {
+        let language = InterfaceLanguage.shared
+        let original = language.language
+        defer { language.apply(original) }
+        language.apply(.english)
+        let root = try PetControllerFixtures.temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let colonName = "Build: General · 测试 {2}{=1}{#0}.zip"
+        // The controller accepts local URLs with or without an extension.
+        // One invisible basename exercises its display fallback; another
+        // contains the fallback's exact words as actual user data.
+        let names = [colonName, "\u{200B}", "ZIP file"]
+        let urls = try names.map { try write(Data([0, 1, 2]), named: $0, in: root) }
+        let englishNames = [colonName, "ZIP file", "ZIP file"]
+        let chineseNames = [colonName, "ZIP 文件", "ZIP file"]
+        let englishStatus = englishNames.enumerated().map { index, name in
+            "Checking ZIP \(index + 1) of \(urls.count): \(name)…"
+        }
+        let chineseStatus = chineseNames.enumerated().map { index, name in
+            "正在检查第 \(index + 1)/\(urls.count) 个 ZIP：\(name)…"
+        }
+        let pets = controller(store: PetLibraryStore(location: .inMemory))
+        defer { pets.shutdown() }
+        try await waitUntil { pets.libraryLoaded }
+        pets.checkLocalZipFiles(urls)
+        XCTAssertEqual(pets.phase, .reviewLocalBatch(urls))
+        XCTAssertEqual(urls.map { PetController.localFileDisplayLabel($0) }, englishNames)
+        language.apply(.simplifiedChinese)
+        XCTAssertEqual(urls.map { PetController.localFileDisplayLabel($0) }, chineseNames)
+        language.apply(.english)
+
+        var checking: [String] = []
+        let subscription = pets.$phase.sink { phase in
+            if case .working(let status) = phase { checking.append(status) }
+        }
+        defer { subscription.cancel() }
+        pets.acknowledgesUnknownLicense = true
+        pets.confirmLocalBatch()
+        // The first checking state is synchronous on the main actor. Switch
+        // before yielding, so this is the same in-progress operation.
+        XCTAssertEqual(pets.phase, .working(englishStatus[0]))
+        for choice: UILanguage in [.english, .simplifiedChinese, .english, .simplifiedChinese] {
+            language.apply(choice)
+            guard case .working(let status) = pets.phase else {
+                XCTFail("Changing language must not leave the in-progress ZIP check")
+                return
+            }
+            XCTAssertEqual(status, englishStatus[0], "The stored status must not change")
+            XCTAssertEqual(LD(status), choice == .english ? englishStatus[0] : chineseStatus[0])
+        }
+        language.apply(.english)
+        try await waitUntil { if case .batchFinished = pets.phase { return !pets.isBusy }; return false }
+
+        XCTAssertEqual(checking.map { LD($0) }, englishStatus)
+        let english = try finished(pets).failures.map { LD($0) }
+        XCTAssertEqual(english, [
+            "1. \(colonName): The file is not a ZIP archive.",
+            "2. ZIP file: The file is not a ZIP archive.",
+            "3. ZIP file: The file is not a ZIP archive.",
+        ])
+        language.apply(.simplifiedChinese)
+        XCTAssertEqual(checking.map { LD($0) }, chineseStatus)
+        let chinese = try finished(pets).failures.map { LD($0) }
+        XCTAssertEqual(chinese, [
+            "1. \(colonName): 该文件不是 ZIP 归档。",
+            "2. ZIP 文件: 该文件不是 ZIP 归档。",
+            "3. ZIP file: 该文件不是 ZIP 归档。",
+        ])
+        language.apply(.english)
+        XCTAssertEqual(checking.map { LD($0) }, englishStatus)
+        XCTAssertEqual(try finished(pets).failures.map { LD($0) }, english)
+    }
+
+    @MainActor
+    func testRetriedFailureStillLocalizesInAFullBatchAfterPreviousImports() async throws {
+        let language = InterfaceLanguage.shared
+        let original = language.language
+        defer { language.apply(original) }
+        language.apply(.english)
+        let root = try PetControllerFixtures.temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pets = controller(store: PetLibraryStore(location: .inMemory))
+        defer { pets.shutdown() }
+        try await waitUntil { pets.libraryLoaded }
+
+        let limit = PetController.maxLocalSelection
+        let retryName = "Retry: General {2}.zip"
+        let retry = try write(Data([0, 1, 2]), named: retryName, in: root)
+        func runBatch(_ urls: [URL]) async throws -> [String] {
+            pets.checkLocalZipFiles(urls)
+            XCTAssertEqual(pets.phase, .reviewLocalBatch(urls))
+            pets.acknowledgesUnknownLicense = true
+            pets.confirmLocalBatch()
+            try await waitUntil { if case .batchFinished = pets.phase { return !pets.isBusy }; return false }
+            let result = try finished(pets)
+            XCTAssertEqual(result.failures.count, limit)
+            return result.failures
+        }
+
+        // At the supported 32 files per selection, four all-failure
+        // batches exercise 256 distinct checks and failure lines. The next
+        // batch retries a previous file in the same position, with other
+        // files the app hasn't seen before.
+        for batch in 0...4 {
+            let start = batch == 0 || batch == 4 ? [retry] : []
+            let urls = start + (try (start.count..<limit).map { index in
+                try write(Data([0, 1, 2]), named: "registry-\(batch)-\(index).zip", in: root)
+            })
+            let failures = try await runBatch(urls)
+            if batch == 4 {
+                let first = try XCTUnwrap(failures.first)
+                let last = try XCTUnwrap(failures.last)
+                let lastName = try XCTUnwrap(urls.last).lastPathComponent
+                XCTAssertEqual(LD(first), "1. \(retryName): The file is not a ZIP archive.")
+                language.apply(.simplifiedChinese)
+                XCTAssertEqual(LD(first), "1. \(retryName): 该文件不是 ZIP 归档。",
+                               "An earlier attempt must not lose localization in the current visible report")
+                XCTAssertEqual(LD(last), "\(limit). \(lastName): 该文件不是 ZIP 归档。")
+            }
+        }
     }
 
     @MainActor

@@ -56,12 +56,13 @@ struct PetHeaderButton: View {
                     Circle().fill(Theme.warning).frame(width: 6, height: 6).accessibilityHidden(true)
                 }
             }
-            // One-letter source badge (C Copilot, P Pet); the full source is
-            // in the help text and the button's accessibility label. The
-            // "Copilot" label can be hidden (the source stays in both).
+            // One-letter source badge (C Copilot, P Pet, M Mouse, Y You,
+            // L Model); the full source is in the help text and the
+            // button's accessibility label. One setting hides every badge
+            // (the source stays in both).
             .overlay(alignment: .bottomLeading) {
                 let shown = rhythm.provenance(presentation: presentation, at: now)
-                let badge = shown.compactBadge(showingCopilot: model.petShowsCopilotBadge)
+                let badge = shown.compactBadge(showingOrigins: model.petShowsOriginBadges)
                 if pets.displaySheet != nil, !badge.isEmpty {
                     PetProvenanceBadge(text: badge, accessibilityText: nil, fontSize: 6.5)
                 }
@@ -74,12 +75,12 @@ struct PetHeaderButton: View {
             }
         }
         .buttonStyle(.borderless)
-        .help(helpText(presentation) + (model.panelTab == .pets ? "\nShow agents" : "\nShow pets"))
+        .help(helpText(presentation) + (model.panelTab == .pets ? L("\nShow agents") : L("\nShow pets")))
         .accessibilityLabel(accessibilityText(presentation))
-        .accessibilityValue(model.panelTab == .pets ? "Selected" : "Not selected")
+        .accessibilityValue(model.panelTab == .pets ? L("Selected") : L("Not selected"))
         .accessibilityHint(model.panelTab == .pets
-                           ? "Returns to the Agents page."
-                           : "Shows the Pets page: load, select, hide or remove pets.")
+                           ? L("Returns to the Agents page.")
+                           : L("Shows the Pets page: load, select, hide or remove pets."))
         .onAppear { observeRhythm(canAnimate: false) }
         .onDisappear {
             rhythm.disappear(now: Date(), log: activityLog, idleLease: idleLease)
@@ -148,19 +149,19 @@ struct PetHeaderButton: View {
 
     private func helpText(_ presentation: PetActivityPresentation) -> String {
         guard let pet = pets.library.selected, pets.library.showsPet else {
-            return "Pets: \(presentation.headline). Click to load or choose a pet."
+            return L("Pets: {0}. Click to load or choose a pet.", LD(presentation.headline))
         }
-        let shown = rhythm.provenance(presentation: presentation, at: now).label
-        return "\(pet.displayName): \(presentation.headline) — \(presentation.detail)\nAnimation: \(shown)"
+        let shown = LD(rhythm.provenance(presentation: presentation, at: now).label)
+        return L("{0}: {1} — {2}\nAnimation: {3}", pet.displayName, LD(presentation.headline), LD(presentation.detail), shown)
     }
 
     private func accessibilityText(_ presentation: PetActivityPresentation) -> String {
-        let attention = pets.needsAttention ? ", action needed" : ""
+        let attention = pets.needsAttention ? L(", action needed") : ""
         guard let pet = pets.library.selected, pets.library.showsPet else {
-            return "Pets, no pet shown, watcher \(presentation.headline)\(attention)"
+            return L("Pets, no pet shown, watcher {0}{1}", LD(presentation.headline), attention)
         }
-        let shown = rhythm.provenance(presentation: presentation, at: now).label
-        return "Pet \(pet.displayName), watcher \(presentation.headline)\(attention), animation: \(shown). \(presentation.detail)"
+        let shown = LD(rhythm.provenance(presentation: presentation, at: now).label)
+        return L("Pet {0}, watcher {1}{2}, animation: {3}. {4}", pet.displayName, LD(presentation.headline), attention, shown, LD(presentation.detail))
     }
 }
 
@@ -214,7 +215,7 @@ struct PetHeaderRhythm {
     func schedule(presentation: PetActivityPresentation, at date: Date) -> PetAnimationSchedule {
         if presentation.isHealth {
             return PetAnimationSchedule(
-                current: nil, note: "\(presentation.headline): a status row shows; no animation plays."
+                current: nil, note: L("{0}: a status row shows; no animation plays.", LD(presentation.headline))
             )
         }
         let queue = rhythm.queueSnapshot(at: date)
@@ -247,23 +248,23 @@ struct PetHeaderRhythm {
             let remaining = resuming.startedAt.addingTimeInterval(resuming.duration).timeIntervalSince(playing.endsAt)
             paused.append(.init(
                 row: resuming.row, source: .pet, title: Self.ambientTitle(resuming.row),
-                note: "continues for about \(Int(max(0, remaining).rounded())) s after the Copilot reaction"
+                note: L("continues for about {0} s after the Copilot reaction", Int(max(0, remaining).rounded()))
             ))
         }
         return PetAnimationSchedule(
             current: current, underlying: current?.kind == .finite ? continuous : nil,
             pending: pending, paused: paused,
-            note: current == nil ? "At rest: \(presentation.headline)." : nil
+            note: current == nil ? L("At rest: {0}.", LD(presentation.headline)) : nil
         )
     }
 
     /// Name of a free pet life cue.
     static func ambientTitle(_ row: PetAnimationState) -> String {
         switch row {
-        case .idle: return "Resting animation"
-        case .jumping: return "Spontaneous hop"
-        case .waving: return "Spontaneous wave"
-        default: return "Spontaneous \(row.displayName.lowercased())"
+        case .idle: return L("Resting animation")
+        case .jumping: return L("Spontaneous hop")
+        case .waving: return L("Spontaneous wave")
+        default: return L("Spontaneous {0}", LD(row.displayName).lowercased())
         }
     }
 
@@ -337,6 +338,7 @@ struct PetHeaderRhythm {
 /// `accessibilityText` it is its own accessibility element; nil hides it
 /// (the surrounding control already says the same).
 struct PetProvenanceBadge: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let text: String
     let accessibilityText: String?
     let fontSize: CGFloat
@@ -465,7 +467,7 @@ struct PetManagerView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Pets")
+                Text(L("Pets"))
                     .font(.system(size: 14, weight: .semibold, design: .rounded))
                     .accessibilityAddTraits(.isHeader)
                 current
@@ -506,63 +508,64 @@ struct PetManagerView: View {
                     .frame(width: 48, height: 52)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: pets.library.selected?.displayName ?? "No pet selected")
+                    Text(verbatim: pets.library.selected?.displayName ?? L("No pet selected"))
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
-                    Text(verbatim: "\(presentation.headline) · \(presentation.state.displayName)")
+                    Text(verbatim: "\(LD(presentation.headline)) · \(LD(presentation.state.displayName))")
                         .font(.system(size: 11, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
-                    Text(verbatim: presentation.detail)
+                    Text(verbatim: LD(presentation.detail))
                         .font(.system(size: 10.5))
                         .foregroundStyle(Theme.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
                     // Provenance as text (never colour alone): the status
                     // source and what the desktop pet animates now. Always
                     // here, also when the on-pet Copilot label is hidden.
-                    Text(verbatim: "Status source: \(presentation.source?.label ?? "none") · Desktop pet now: \(floatingPet.isShowing ? floatingPet.shownProvenance(at: Date()).label : "not shown")")
+                    Text(verbatim: L("Status source: {0} · Desktop pet now: {1}", presentation.source.map { LD($0.label) } ?? L("none"),
+                                     floatingPet.isShowing ? LD(floatingPet.shownProvenance(at: Date()).label) : L("not shown")))
                         .font(.system(size: 10.5))
                         .foregroundStyle(Theme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(verbatim: (model.snapshot?.petActivity.native ?? .absent).summaryText)
+                    Text(verbatim: LD((model.snapshot?.petActivity.native ?? .absent).summaryText))
                         .font(.system(size: 10.5))
                         .foregroundStyle(Theme.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .accessibilityElement(children: .combine)
-            Toggle("Show pet in the header", isOn: Binding(
+            Toggle(L("Show pet in the header"), isOn: Binding(
                 get: { pets.library.showsPet },
                 set: { pets.setShowsPet($0) }
             ))
             .toggleStyle(.checkbox)
             .font(.system(size: 11))
             .disabled(pets.isBusy)
-            Toggle("Show the “Copilot” label on the pet", isOn: $model.petShowsCopilotBadge)
+            Toggle(L("Show origin badges on the pets"), isOn: $model.petShowsOriginBadges)
                 .toggleStyle(.checkbox)
                 .font(.system(size: 11))
-                .help("The small “Copilot” label under the desktop pet and the “C” on the header pet while they show a Copilot animation. Other labels (Pet, Mouse, You, Model) stay.")
-                .accessibilityHint("Off hides only the Copilot source label drawn on the desktop and header pets. The source is still listed on this page, in the header pet's help text and for VoiceOver.")
-            if !model.petShowsCopilotBadge {
-                note("The Copilot label is hidden on the pets; the source of every animation is still listed on this page (Desktop pet now, Animation schedule, history) and in the header pet's help and VoiceOver text.")
+                .help(L("The small label under the desktop pet (Copilot · Live, Copilot · Log, Pet, Mouse, You, Model) and the letter on the header pet (C, P, M, Y, L) naming what each animation comes from. One setting for all of them, on both pets."))
+                .accessibilityHint(L("Off hides every origin badge drawn on the desktop and header pets. The source is still listed on this page, in the activity history, in the header pet's help text and for VoiceOver."))
+            if !model.petShowsOriginBadges {
+                note(L("Origin badges are hidden on the pets; the source of every animation is still listed on this page (Desktop pet now, Animation schedule, history) and in the header pet's help and VoiceOver text."))
             }
             evidenceWindowControl
             PetObserverSection(model: model)
             VStack(alignment: .leading, spacing: 4) {
-                Text("Resting life frequency").font(.system(size: 11))
+                Text(L("Resting life frequency")).font(.system(size: 11))
                 HStack(spacing: 8) {
-                    Text("Discreet").font(.system(size: 10.5))
+                    Text(L("Discreet")).font(.system(size: 10.5))
                         .accessibilityHidden(true)
                     Slider(value: Binding(
                         get: { model.petReactionFrequency.level },
                         set: { model.petReactionFrequency = PetReactionFrequency(level: $0) }
                     ), in: 0...2, step: 1)
-                    .accessibilityLabel("Pet resting life frequency")
-                    .accessibilityValue(model.petReactionFrequency.accessibilityValue)
-                    .accessibilityHint("Adjusts only the pet's decorative life: decorative animations start at least 15, 8 or 6 seconds apart, and above Discreet it stirs at rest now and then; that resting animation is not activity. Copilot activity and reactions are never throttled by it. It does not change status, create activity or affect how often the watcher scans.")
-                    Text("Frequent").font(.system(size: 10.5))
+                    .accessibilityLabel(L("Pet resting life frequency"))
+                    .accessibilityValue(LD(model.petReactionFrequency.accessibilityValue))
+                    .accessibilityHint(L("Adjusts only the pet's decorative life: decorative animations start at least 15, 8 or 6 seconds apart, and above Discreet it stirs at rest now and then; that resting animation is not activity. Copilot activity and reactions are never throttled by it. It does not change status, create activity or affect how often the watcher scans."))
+                    Text(L("Frequent")).font(.system(size: 10.5))
                         .accessibilityHidden(true)
                 }
-                .help("Decorative life only: decorative animations (resting animation, spontaneous gestures, local-model touches) start at least 15 seconds (Discreet), 8 seconds (Moderate) or 6 seconds (Frequent) apart. Resting animation: none at Discreet; 3 to 10 seconds at most about every 45 seconds (Moderate) or 20 seconds (Frequent), only while the pet is visible and Copilot shows no ongoing activity. At Frequent with \"Let the pet wander\" on, the desktop pet instead comes alive every 6 to 10 seconds, about half the time with a short walk. Copilot activity loops for as long as it lasts and Copilot reactions wait in order; neither is throttled by this setting. Polling fallback in Settings is separate.")
-                note("Ongoing Copilot work, review and plan/test loop while they last. Reactions (a sub-agent finishing, when on) wait in order, up to 50 for at most 60 s each, so not all may play; hidden surfaces and history never replay. Decorative animations start at least 15/8/6 s apart; Moderate and Frequent add a 3–10 second resting animation at rest only. Discreet keeps rest still. Nothing is cut midway except for safety (hidden, Reduce Motion, dragging, a status problem).")
+                .help(L("Decorative life only: decorative animations (resting animation, spontaneous gestures, local-model touches) start at least 15 seconds (Discreet), 8 seconds (Moderate) or 6 seconds (Frequent) apart. Resting animation: none at Discreet; 3 to 10 seconds at most about every 45 seconds (Moderate) or 20 seconds (Frequent), only while the pet is visible and Copilot shows no ongoing activity. At Frequent with \"Let the pet wander\" on, the desktop pet instead comes alive every 6 to 10 seconds, about half the time with a short walk. Copilot activity loops for as long as it lasts and Copilot reactions wait in order; neither is throttled by this setting. Polling fallback in Settings is separate."))
+                note(L("Ongoing Copilot work, review and plan/test loop while they last. Reactions (a sub-agent finishing, when on) wait in order, up to 50 for at most 60 s each, so not all may play; hidden surfaces and history never replay. Decorative animations start at least 15/8/6 s apart; Moderate and Frequent add a 3–10 second resting animation at rest only. Discreet keeps rest still. Nothing is cut midway except for safety (hidden, Reduce Motion, dragging, a status problem)."))
             }
             Stepper(
                 value: Binding(
@@ -572,36 +575,36 @@ struct PetManagerView: View {
                 in: PetReactionDuration.range,
                 step: PetReactionDuration.step
             ) {
-                Text(verbatim: "Shortest reaction: \(Int(model.petMinimumReactionDuration.rounded())) s")
+                Text(verbatim: L("Shortest reaction: {0} s", Int(model.petMinimumReactionDuration.rounded())))
                     .font(.system(size: 11))
             }
-            .accessibilityLabel("Shortest reaction")
-            .accessibilityValue("\(Int(model.petMinimumReactionDuration.rounded())) seconds")
-            .accessibilityHint("Sets the minimum length of each Copilot reaction in the header and on the desktop; it then finishes its current animation cycle.")
-            note("Minimum length of each Copilot reaction in the header and on the desktop (3–30 s), completed to a whole animation cycle (e.g. 5 s of jumps → 5.04 s). Ongoing activity has no limit. Does not change resting animations or Actions previews.")
-            Toggle("React when a sub-agent finishes", isOn: $model.petCompletionReactions)
+            .accessibilityLabel(L("Shortest reaction"))
+            .accessibilityValue(L("{0} seconds", Int(model.petMinimumReactionDuration.rounded())))
+            .accessibilityHint(L("Sets the minimum length of each Copilot reaction in the header and on the desktop; it then finishes its current animation cycle."))
+            note(L("Minimum length of each Copilot reaction in the header and on the desktop (3–30 s), completed to a whole animation cycle (e.g. 5 s of jumps → 5.04 s). Ongoing activity has no limit. Does not change resting animations or Actions previews."))
+            Toggle(L("React when a sub-agent finishes"), isOn: $model.petCompletionReactions)
                 .toggleStyle(.checkbox)
                 .font(.system(size: 11))
-                .help("The pet jumps for each fresh verified sub-agent completion, in order. Working status stays unchanged.")
-                .accessibilityHint("Briefly acknowledges a verified sub-agent completion seen while the watcher is running. It never means a session is done.")
+                .help(L("The pet jumps for each fresh verified sub-agent completion, in order. Working status stays unchanged."))
+                .accessibilityHint(L("Briefly acknowledges a verified sub-agent completion seen while the watcher is running. It never means a session is done."))
             if model.petCompletionReactions {
-                note("Only fresh completions logged while the watcher is running and caught up count (never history, restarts or re-reads). Each one queues one reaction (up to 50 waiting, at most 60 s each, so not all may play) that acknowledges that sub-agent, not overall success; Working text stays factual. Hidden surfaces do not replay.")
+                note(L("Only fresh completions logged while the watcher is running and caught up count (never history, restarts or re-reads). Each one queues one reaction (up to 50 waiting, at most 60 s each, so not all may play) that acknowledges that sub-agent, not overall success; Working text stays factual. Hidden surfaces do not replay."))
             }
             if let localModels = expressions.localModels {
                 PetExpressionSettingsView(expressions: expressions, localModels: localModels)
             }
-            Toggle("Show pet on the desktop", isOn: Binding(
+            Toggle(L("Show pet on the desktop"), isOn: Binding(
                 get: { floatingPet.isEnabled },
                 set: { floatingPet.setEnabled($0) }
             ))
             .toggleStyle(.checkbox)
             .font(.system(size: 11))
-            .help("Shows the selected pet on the screen, above app windows.")
-            .accessibilityHint("Shows the selected pet on the desktop. It never takes focus.")
+            .help(L("Shows the selected pet on the screen, above app windows."))
+            .accessibilityHint(L("Shows the selected pet on the desktop. It never takes focus."))
             if floatingPet.isEnabled {
                 note(pets.library.selected == nil
-                     ? "Select a pet to show it on the desktop."
-                     : "Shown above app windows (not over full-screen apps or system menus); it never takes focus.")
+                     ? L("Select a pet to show it on the desktop.")
+                     : L("Shown above app windows (not over full-screen apps or system menus); it never takes focus."))
                 desktopControls
             }
             if let error = pets.sheetError, pets.library.showsPet || floatingPet.isEnabled {
@@ -612,9 +615,9 @@ struct PetManagerView: View {
             }
             switch pets.library.status {
             case .ready: EmptyView()
-            case .memoryOnly: note("Pets are kept in memory only on this Mac (no storage folder).")
-            case .unreadable: warning("The saved pet list could not be read or is missing. Earlier pet data stays on this Mac and is not deleted; your next change starts a new list and keeps any unreadable list aside.")
-            case .unavailable: warning("The pet storage folder is unavailable; pets cannot be saved.")
+            case .memoryOnly: note(L("Pets are kept in memory only on this Mac (no storage folder)."))
+            case .unreadable: warning(L("The saved pet list could not be read or is missing. Earlier pet data stays on this Mac and is not deleted; your next change starts a new list and keeps any unreadable list aside."))
+            case .unavailable: warning(L("The pet storage folder is unavailable; pets cannot be saved."))
             }
             if let pet = pets.library.selected {
                 PetAttributionView(record: pet)
@@ -627,21 +630,22 @@ struct PetManagerView: View {
     private var evidenceWindowControl: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                Text("Copilot evidence window").font(.system(size: 11))
-                Picker("Copilot evidence window", selection: $model.petEvidenceWindow) {
+                Text(L("Copilot evidence window")).font(.system(size: 11))
+                Picker(L("Copilot evidence window"), selection: $model.petEvidenceWindow) {
                     ForEach(PetEvidenceWindow.allCases) { window in
-                        Text(verbatim: window.label)
-                            .accessibilityLabel(window.spelled)
+                        Text(verbatim: L("{0} min", window.minutes))
+                            .accessibilityLabel(window.minutes == 1 ? L("1 minute") : L("{0} minutes", window.minutes))
                             .tag(window)
                     }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .fixedSize()
-                .accessibilityLabel("Copilot evidence window")
-                .accessibilityValue(model.petEvidenceWindow.spelled)
+                .accessibilityLabel(L("Copilot evidence window"))
+                .accessibilityValue(model.petEvidenceWindow.minutes == 1
+                                    ? L("1 minute") : L("{0} minutes", model.petEvidenceWindow.minutes))
             }
-            note("A Copilot animation (Work, Review, Plan/Test) keeps looping only while its session or helper produced a new turn or tool start within this window (default 3 min). After that the pet rests and the status says “Activity unconfirmed” — never idle: no idle was reported, and a long silent task may still be running. Any new activity starts it again at once, and an idle reported by the native observer ends that session's work at once (other sessions keep their own state). This is a freshness limit checked every second (header) and every 5 s (desktop) and on each watcher pass, not a scan interval. An open question (Input requested) stays while the observer reports it open.")
+            note(L("A Copilot animation (Work, Review, Plan/Test) keeps looping only while its session or helper produced a new turn or tool start within this window (default 3 min). After that the pet rests and the status says “Activity unconfirmed” — never idle: no idle was reported, and a long silent task may still be running. Any new activity starts it again at once, and an idle reported by the native observer ends that session's work at once (other sessions keep their own state). This is a freshness limit checked every second (header) and every 5 s (desktop) and on each watcher pass, not a scan interval. An open question (Input requested) stays while the observer reports it open."))
         }
     }
 
@@ -650,43 +654,43 @@ struct PetManagerView: View {
     private var desktopControls: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Text("Size").font(.system(size: 11))
-                Picker("Size", selection: Binding(
+                Text(L("Size")).font(.system(size: 11))
+                Picker(L("Size"), selection: Binding(
                     get: { floatingPet.size },
                     set: { floatingPet.setSize($0) }
                 )) {
                     ForEach(FloatingPetSize.allCases) { size in
-                        Text(verbatim: size.label)
-                            .accessibilityLabel(size.accessibilityName)
+                        Text(verbatim: L(size.label))
+                            .accessibilityLabel(L(size.accessibilityName))
                             .tag(size)
                     }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .fixedSize()
-                .accessibilityLabel("Desktop pet size")
+                .accessibilityLabel(L("Desktop pet size"))
             }
-            note("To drag the pet, rest the pointer on it for a moment, then press and drag; the position is saved for that display. A click made the instant the pointer arrives may still reach the app behind, as do clicks on transparent areas.")
-            note("Move the pointer onto the pet and it waves once (it waves again the next time the pointer moves onto it from an empty spot). Double-click it and it jumps in place; four quick clicks play Oops instead. Just for fun: nothing is saved and none of these means anything about Copilot.")
+            note(L("To drag the pet, rest the pointer on it for a moment, then press and drag; the position is saved for that display. A click made the instant the pointer arrives may still reach the app behind, as do clicks on transparent areas."))
+            note(L("Move the pointer onto the pet and it waves once (it waves again the next time the pointer moves onto it from an empty spot). Double-click it and it jumps in place; four quick clicks play Oops instead. Just for fun: nothing is saved and none of these means anything about Copilot."))
             if floatingPet.savedPlacement != nil {
-                Button("Reset Position") { floatingPet.resetPosition() }
+                Button(L("Reset Position")) { floatingPet.resetPosition() }
                     .buttonStyle(.borderless)
                     .font(.system(size: 11))
-                    .accessibilityHint("Moves the desktop pet back to the bottom-right corner.")
+                    .accessibilityHint(L("Moves the desktop pet back to the bottom-right corner."))
             }
-            Toggle("Let the pet wander", isOn: Binding(
+            Toggle(L("Let the pet wander"), isOn: Binding(
                 get: { floatingPet.roams },
                 set: { floatingPet.setRoams($0) }
             ))
             .toggleStyle(.checkbox)
             .font(.system(size: 11))
             .accessibilityHint(model.petReactionFrequency.wandersOften
-                ? "At Frequent, the desktop pet comes alive every 6 to 10 seconds: about half the time a short walk left or right near its spot, otherwise its resting animation, also while Copilot works."
-                : "The desktop pet slowly walks a short way left and right while no Copilot activity is shown (idle, or activity unconfirmed within the evidence window).")
+                ? L("At Frequent, the desktop pet comes alive every 6 to 10 seconds: about half the time a short walk left or right near its spot, otherwise its resting animation, also while Copilot works.")
+                : L("The desktop pet slowly walks a short way left and right while no Copilot activity is shown (idle, or activity unconfirmed within the evidence window)."))
             if floatingPet.roams {
                 note(model.petReactionFrequency.wandersOften
-                     ? "At Frequent it comes alive every 6–10 seconds: about half the time a short walk near its spot, otherwise its resting animation, also while Copilot works. This is not activity; reactions to fresh activity come first. Pauses while the watcher is starting, stale or paused, during imports, while you point at or drag it, while hidden, and with Reduce Motion."
-                     : "Walks a short way while no Copilot activity is shown (idle, or unconfirmed within the evidence window — which is not idle). Pauses during activity, imports, while you point at or drag it, while hidden, and with Reduce Motion.")
+                     ? L("At Frequent it comes alive every 6–10 seconds: about half the time a short walk near its spot, otherwise its resting animation, also while Copilot works. This is not activity; reactions to fresh activity come first. Pauses while the watcher is starting, stale or paused, during imports, while you point at or drag it, while hidden, and with Reduce Motion.")
+                     : L("Walks a short way while no Copilot activity is shown (idle, or unconfirmed within the evidence window — which is not idle). Pauses during activity, imports, while you point at or drag it, while hidden, and with Reduce Motion."))
                 Stepper(
                     value: Binding(
                         get: { floatingPet.minimumWalkDuration },
@@ -695,24 +699,24 @@ struct PetManagerView: View {
                     in: FloatingPetWalkDuration.range,
                     step: FloatingPetWalkDuration.step
                 ) {
-                    Text(verbatim: "Shortest walk: \(Int(floatingPet.minimumWalkDuration.rounded())) s")
+                    Text(verbatim: L("Shortest walk: {0} s", Int(floatingPet.minimumWalkDuration.rounded())))
                         .font(.system(size: 11))
                 }
-                .accessibilityLabel("Shortest walk")
-                .accessibilityValue("\(Int(floatingPet.minimumWalkDuration.rounded())) seconds")
-                .accessibilityHint("Each walk lasts at least this long; the pet walks at normal, 1.5× or double speed, so faster walks go farther. Applies from the next walk.")
-                note("Each walk lasts at least this long (2–10 s) and goes at normal, 1.5× or double speed, so faster walks cover more ground. Where the screen leaves no room for a walk that long, the pet skips that walk.")
+                .accessibilityLabel(L("Shortest walk"))
+                .accessibilityValue(L("{0} seconds", Int(floatingPet.minimumWalkDuration.rounded())))
+                .accessibilityHint(L("Each walk lasts at least this long; the pet walks at normal, 1.5× or double speed, so faster walks go farther. Applies from the next walk."))
+                note(L("Each walk lasts at least this long (2–10 s) and goes at normal, 1.5× or double speed, so faster walks cover more ground. Where the screen leaves no room for a walk that long, the pet skips that walk."))
             }
-            Toggle("Follow mouse cursor", isOn: Binding(
+            Toggle(L("Follow mouse cursor"), isOn: Binding(
                 get: { floatingPet.followsCursor },
                 set: { floatingPet.setFollowsCursor($0) }
             ))
             .toggleStyle(.checkbox)
             .font(.system(size: 11))
-            .help("When you move the mouse, the desktop pet runs after the pointer on its current screen and stops a short way from it.")
-            .accessibilityHint("When you move the mouse, the desktop pet runs after the pointer on its current screen and stops a short way from it. Separate from wandering.")
+            .help(L("When you move the mouse, the desktop pet runs after the pointer on its current screen and stops a short way from it."))
+            .accessibilityHint(L("When you move the mouse, the desktop pet runs after the pointer on its current screen and stops a short way from it. Separate from wandering."))
             if floatingPet.followsCursor {
-                note("When you move the mouse away from it, the pet runs after the pointer on its current screen and stops a short way off, so it never runs under the pointer. It stays on screen and never crosses to another display. Pauses while you point at, click or drag it, while a mouse button is held, during reactions, Actions, imports, a starting, stale or paused status, while hidden, and with Reduce Motion; it continues only once you move the mouse again. Where it stops is not saved (only dragging saves a position); turning this off leaves it where it is. With wandering on, wandering waits while it runs and starts again from where it stopped.")
+                note(L("When you move the mouse away from it, the pet runs after the pointer on its current screen and stops a short way off, so it never runs under the pointer. It stays on screen and never crosses to another display. Pauses while you point at, click or drag it, while a mouse button is held, during reactions, Actions, imports, a starting, stale or paused status, while hidden, and with Reduce Motion; it continues only once you move the mouse again. Where it stops is not saved (only dragging saves a position); turning this off leaves it where it is. With wandering on, wandering waits while it runs and starts again from where it stopped."))
             }
         }
         .padding(.leading, 18)
@@ -722,11 +726,11 @@ struct PetManagerView: View {
 
     private var libraryList: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(verbatim: "Your pets (\(pets.library.pets.count) of \(PetLibraryStore.maxPets))")
+            Text(verbatim: L("Your pets ({0} of {1})", pets.library.pets.count, PetLibraryStore.maxPets))
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
                 .foregroundStyle(Theme.textSecondary)
             if pets.library.pets.isEmpty {
-                note(pets.libraryLoaded ? "No pets yet. Use Load a Pet to add one." : "Loading…")
+                note(pets.libraryLoaded ? L("No pets yet. Use Load a Pet to add one.") : L("Loading…"))
             }
             ForEach(pets.library.pets) { pet in
                 row(pet)
@@ -745,37 +749,37 @@ struct PetManagerView: View {
                         Image(systemName: selected ? "largecircle.fill.circle" : "circle")
                         Text(verbatim: pet.displayName).lineLimit(1)
                         Spacer(minLength: 4)
-                        Text(verbatim: pet.source.kind == .petdex ? "Petdex" : "Local ZIP")
+                        Text(verbatim: pet.source.kind == .petdex ? L("Petdex") : L("Local ZIP"))
                             .font(.system(size: 9.5, weight: .medium))
                             .foregroundStyle(Theme.textTertiary)
-                        Label("License unknown", systemImage: "exclamationmark.triangle")
+                        Label(L("License unknown"), systemImage: "exclamationmark.triangle")
                             .labelStyle(.iconOnly)
                             .foregroundStyle(Theme.warning)
-                            .help("License unknown")
+                            .help(L("License unknown"))
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("\(pet.displayName), \(pet.source.kind == .petdex ? "from Petdex" : "from a local ZIP"), license unknown\(selected ? ", selected" : "")")
-                .accessibilityHint(selected ? "Deselects this pet" : "Shows this pet in the header")
+                .accessibilityLabel(L("{0}, {1}, license unknown{2}", pet.displayName, pet.source.kind == .petdex ? L("from Petdex") : L("from a local ZIP"), selected ? L(", selected") : ""))
+                .accessibilityHint(selected ? L("Deselects this pet") : L("Shows this pet in the header"))
                 Button {
                     pendingRemoval = pendingRemoval == pet.id ? nil : pet.id
                 } label: {
                     Image(systemName: "trash")
                 }
                 .buttonStyle(.borderless)
-                .help("Remove \(pet.displayName)")
-                .accessibilityLabel("Remove \(pet.displayName)")
+                .help(L("Remove {0}", pet.displayName))
+                .accessibilityLabel(L("Remove {0}", pet.displayName))
             }
             .font(.system(size: 11.5))
             if pendingRemoval == pet.id {
                 HStack(spacing: 8) {
-                    Text("Remove this pet and its stored image?")
+                    Text(L("Remove this pet and its stored image?"))
                         .font(.system(size: 10.5))
                         .foregroundStyle(Theme.textSecondary)
                     Spacer()
-                    Button("Cancel") { pendingRemoval = nil }
-                    Button("Remove", role: .destructive) {
+                    Button(L("Cancel")) { pendingRemoval = nil }
+                    Button(L("Remove"), role: .destructive) {
                         pendingRemoval = nil
                         pets.remove(pet.id)
                     }
@@ -799,10 +803,10 @@ struct PetManagerView: View {
             case .working(let status):
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(verbatim: status).font(.system(size: 11)).foregroundStyle(Theme.textSecondary)
+                    Text(verbatim: LD(status)).font(.system(size: 11)).foregroundStyle(Theme.textSecondary)
                     Spacer()
                     if !pets.isPublishing {
-                        Button("Cancel") { pets.dismissImport() }.buttonStyle(.borderless)
+                        Button(L("Cancel")) { pets.dismissImport() }.buttonStyle(.borderless)
                     }
                 }
                 .accessibilityElement(children: .combine)
@@ -814,54 +818,54 @@ struct PetManagerView: View {
                 reviewPetdex(listing)
             case .failed(let message):
                 warning(message)
-                Button("Dismiss") { pets.dismissImport() }.buttonStyle(.borderless).font(.system(size: 11))
+                Button(L("Dismiss")) { pets.dismissImport() }.buttonStyle(.borderless).font(.system(size: 11))
             case .added(let name):
-                Label("Added “\(name)” and selected it.", systemImage: "checkmark.circle")
+                Label(L("Added “{0}” and selected it.", name), systemImage: "checkmark.circle")
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.success)
             case .batchFinished(let summary, let failures):
-                note(summary)
+                note(LD(summary))
                 ForEach(Array(failures.enumerated()), id: \.offset) { _, message in
                     warning(message)
                 }
-                Button("Done") { pets.dismissImport() }
+                Button(L("Done")) { pets.dismissImport() }
                     .buttonStyle(.borderless)
                     .font(.system(size: 11))
             }
             if pets.library.isFull {
-                note("The library holds \(PetLibraryStore.maxPets) pets. Remove one to load another.")
+                note(L("The library holds {0} pets. Remove one to load another.", PetLibraryStore.maxPets))
             }
             Menu {
-                Button("From ZIP File…") { pets.chooseZipFile() }
-                Button("From Petdex Page Address…") { pets.beginURLEntry() }
+                Button(L("From ZIP File…")) { pets.chooseZipFile() }
+                Button(L("From Petdex Page Address…")) { pets.beginURLEntry() }
             } label: {
-                Label("Load a Pet…", systemImage: "plus.circle")
+                Label(L("Load a Pet…"), systemImage: "plus.circle")
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
             .disabled(!pets.canStartImport)
-            .accessibilityLabel("Load a Pet")
-            .accessibilityHint("Choose one or several pet ZIP files on this Mac, or enter a Petdex pet page address. Nothing is downloaded until you approve it.")
+            .accessibilityLabel(L("Load a Pet"))
+            .accessibilityHint(L("Choose one or several pet ZIP files on this Mac, or enter a Petdex pet page address. Nothing is downloaded until you approve it."))
         }
     }
 
     private var urlEntry: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Petdex pet page address")
+            Text(L("Petdex pet page address"))
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
             TextField("https://petdex.dev/pets/…", text: $pets.urlText)
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 11, design: .monospaced))
                 .onSubmit { pets.lookUp() }
-                .accessibilityLabel("Petdex pet page address")
+                .accessibilityLabel(L("Petdex pet page address"))
             if let error = pets.urlError {
                 warning(error)
             }
-            note("Look Up reads the public Petdex manifest once (petdex.dev, redirected only to assets.petdex.dev). Nothing else is sent.")
+            note(L("Look Up reads the public Petdex manifest once (petdex.dev, redirected only to assets.petdex.dev). Nothing else is sent."))
             HStack {
-                Button("Cancel") { pets.dismissImport() }
+                Button(L("Cancel")) { pets.dismissImport() }
                 Spacer()
-                Button("Look Up") { pets.lookUp() }
+                Button(L("Look Up")) { pets.lookUp() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(pets.urlText.trimmingCharacters(in: .whitespaces).isEmpty)
             }
@@ -871,67 +875,67 @@ struct PetManagerView: View {
 
     private func reviewLocal(_ package: ValidatedPetPackage) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: "Add “\(package.displayName)”?")
+            Text(verbatim: L("Add “{0}”?", package.displayName))
                 .font(.system(size: 12, weight: .semibold, design: .rounded))
-            detail("Source", "Local ZIP file (its location is not stored)")
-            detail("Atlas", "Version \(package.atlasVersion.rawValue), \(package.sourceWidth)×\(package.sourceHeight) px")
-            if let id = package.packageIdentifier { detail("pet.json “id”", id) }
-            if let description = package.description { detail("pet.json “description”", description) }
-            if let credit = package.declaredCredit { detail("pet.json “\(credit.field)” (self-declared, unverified)", credit.value) }
-            if let license = package.declaredLicense { detail("pet.json “license” (self-declared, unverified)", license.value) }
+            detail(L("Source"), L("Local ZIP file (its location is not stored)"))
+            detail(L("Atlas"), L("Version {0}, {1}×{2} px", package.atlasVersion.rawValue, package.sourceWidth, package.sourceHeight))
+            if let id = package.packageIdentifier { detail(L("pet.json “id”"), id) }
+            if let description = package.description { detail(L("pet.json “description”"), description) }
+            if let credit = package.declaredCredit { detail(L("pet.json “{0}” (self-declared, unverified)", credit.field), credit.value) }
+            if let license = package.declaredLicense { detail(L("pet.json “license” (self-declared, unverified)"), license.value) }
             licenseNotice
-            confirmButtons(action: "Add Pet") { pets.confirmLocal() }
+            confirmButtons(action: L("Add Pet")) { pets.confirmLocal() }
         }
     }
 
     private func reviewLocalBatch(_ urls: [URL]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: "Add pets from \(urls.count) ZIP files?")
+            Text(verbatim: L("Add pets from {0} ZIP files?", urls.count))
                 .font(.system(size: 12, weight: .semibold, design: .rounded))
-            detail("Source", "Local ZIP files (names and locations are not stored)")
+            detail(L("Source"), L("Local ZIP files (names and locations are not stored)"))
             ForEach(Array(urls.enumerated()), id: \.offset) { index, url in
-                Text(verbatim: "\(index + 1). \(PetController.localFileLabel(url))")
+                Text(verbatim: "\(index + 1). \(PetController.localFileDisplayLabel(url))")
                     .font(.system(size: 10.5))
                     .fixedSize(horizontal: false, vertical: true)
             }
-            note("Each ZIP is checked and saved separately after Add. Invalid ZIPs are skipped and reported. There is room for \(PetLibraryStore.maxPets - pets.library.pets.count) more pets; only the first successfully added pet is selected.")
-            note("Cancel stops the remaining ZIPs, but keeps pets already saved. Cancel is unavailable during each atomic save.")
+            note(L("Each ZIP is checked and saved separately after Add. Invalid ZIPs are skipped and reported. There is room for {0} more pets; only the first successfully added pet is selected.", PetLibraryStore.maxPets - pets.library.pets.count))
+            note(L("Cancel stops the remaining ZIPs, but keeps pets already saved. Cancel is unavailable during each atomic save."))
             batchLicenseNotice
-            confirmButtons(action: "Add Pets") { pets.confirmLocalBatch() }
+            confirmButtons(action: L("Add Pets")) { pets.confirmLocalBatch() }
         }
     }
 
     private func reviewPetdex(_ listing: PetdexListing) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: "Download “\(listing.displayName)” from Petdex?")
+            Text(verbatim: L("Download “{0}” from Petdex?", listing.displayName))
                 .font(.system(size: 12, weight: .semibold, design: .rounded))
-            detail("Page", PetdexURLPolicy.pageURL(slug: listing.slug)?.absoluteString ?? listing.slug)
-            detail("Manifest “submittedBy”", listing.submittedBy ?? "not provided")
-            note("“submittedBy” is the submitter name from the Petdex manifest. The Petdex page may show different attribution. Neither is a license.")
-            if let kind = listing.kind { detail("Manifest “kind”", kind) }
-            detail("ZIP", listing.archiveURL.absoluteString)
+            detail(L("Page"), PetdexURLPolicy.pageURL(slug: listing.slug)?.absoluteString ?? listing.slug)
+            detail(L("Manifest “submittedBy”"), listing.submittedBy ?? L("not provided"))
+            note(L("“submittedBy” is the submitter name from the Petdex manifest. The Petdex page may show different attribution. Neither is a license."))
+            if let kind = listing.kind { detail(L("Manifest “kind”"), kind) }
+            detail(L("ZIP"), listing.archiveURL.absoluteString)
             licenseNotice
-            confirmButtons(action: "Download & Add") { pets.approveDownload() }
+            confirmButtons(action: L("Download & Add")) { pets.approveDownload() }
         }
     }
 
     private var licenseNotice: some View {
         usageNotice(
-            notice: "No license is provided for this artwork. It will be stored privately on this Mac and shown only in this app; it is never shared or redistributed.",
-            acknowledgment: "I have permission to use this pet locally, or will use it only for my own local display."
+            notice: L("No license is provided for this artwork. It will be stored privately on this Mac and shown only in this app; it is never shared or redistributed."),
+            acknowledgment: L("I have permission to use this pet locally, or will use it only for my own local display.")
         )
     }
 
     private var batchLicenseNotice: some View {
         usageNotice(
-            notice: "No verified license is provided for the artwork in these ZIPs. It will be stored privately on this Mac and shown only in this app; it is never shared or redistributed.",
-            acknowledgment: "For every selected pet, I have permission to use it locally, or will use it only for my own local display."
+            notice: L("No verified license is provided for the artwork in these ZIPs. It will be stored privately on this Mac and shown only in this app; it is never shared or redistributed."),
+            acknowledgment: L("For every selected pet, I have permission to use it locally, or will use it only for my own local display.")
         )
     }
 
     private func usageNotice(notice: String, acknowledgment: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Label("License: unknown", systemImage: "exclamationmark.triangle.fill")
+            Label(L("License: unknown"), systemImage: "exclamationmark.triangle.fill")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Theme.warning)
             Text(verbatim: notice)
@@ -948,7 +952,7 @@ struct PetManagerView: View {
 
     private func confirmButtons(action: String, perform: @escaping () -> Void) -> some View {
         HStack {
-            Button("Cancel") { pets.dismissImport() }
+            Button(L("Cancel")) { pets.dismissImport() }
             Spacer()
             Button(action, action: perform)
                 .keyboardShortcut(.defaultAction)
@@ -974,9 +978,11 @@ struct PetManagerView: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
+    /// App and validation messages (fixed copy, translated for display;
+    /// file names and other data in them stay as they are).
     private func warning(_ text: String) -> some View {
         Label {
-            Text(verbatim: text).fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: LD(text)).fixedSize(horizontal: false, vertical: true)
         } icon: {
             Image(systemName: "exclamationmark.triangle")
         }
@@ -987,30 +993,31 @@ struct PetManagerView: View {
 
 /// Stored attribution for the selected pet, labelled by origin.
 struct PetAttributionView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let record: PetRecord
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Label("License: unknown", systemImage: "exclamationmark.triangle")
+            Label(L("License: unknown"), systemImage: "exclamationmark.triangle")
                 .foregroundStyle(Theme.warning)
-            line("Local use confirmed \(Format.dateTime(record.usageConfirmedAt)); stored privately on this Mac.")
+            line(L("Local use confirmed {0}; stored privately on this Mac.", Format.dateTime(record.usageConfirmedAt)))
             if let license = record.declaredLicense {
-                line("pet.json “license” (self-declared, unverified): \(license.value)")
+                line(L("pet.json “license” (self-declared, unverified): {0}", license.value))
             }
             if let credit = record.declaredCredit {
-                line("pet.json “\(credit.field)” (self-declared, unverified): \(credit.value)")
+                line(L("pet.json “{0}” (self-declared, unverified): {1}", credit.field, credit.value))
             }
             if let id = record.packageIdentifier {
-                line("pet.json “id”: \(id)")
+                line(L("pet.json “id”: {0}", id))
             }
             switch record.source.kind {
             case .localArchive:
-                line("Source: local ZIP file, added \(Format.dateTime(record.importedAt)) (location not stored).")
+                line(L("Source: local ZIP file, added {0} (location not stored).", Format.dateTime(record.importedAt)))
             case .petdex:
                 if let petdex = record.source.petdex {
-                    line("Source: Petdex \(petdex.pageURL), downloaded \(Format.dateTime(petdex.downloadedAt)).")
-                    line("Petdex manifest “submittedBy”: \(petdex.submittedBy ?? "not provided") (submitter name; the Petdex page may show different attribution; not a license).")
-                    line("Petdex manifest “displayName”: \(petdex.manifestDisplayName)")
+                    line(L("Source: Petdex {0}, downloaded {1}.", petdex.pageURL, Format.dateTime(petdex.downloadedAt)))
+                    line(L("Petdex manifest “submittedBy”: {0} (submitter name; the Petdex page may show different attribution; not a license).", petdex.submittedBy ?? L("not provided")))
+                    line(L("Petdex manifest “displayName”: {0}", petdex.manifestDisplayName))
                 }
             }
         }

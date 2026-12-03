@@ -71,8 +71,8 @@ enum TokenFormat {
         switch estimate.state {
         case .unavailable: return "—"
         case .billed: return dollars(estimate.totalUSD)
-        case .estimate: return dollars(estimate.totalUSD) + " est."
-        case .partial, .billedPartial: return dollars(estimate.totalUSD) + " partial est."
+        case .estimate: return dollars(estimate.totalUSD) + L(" est.")
+        case .partial, .billedPartial: return dollars(estimate.totalUSD) + L(" partial est.")
         }
     }
 
@@ -92,8 +92,8 @@ enum TokenFormat {
         switch estimate.state {
         case .unavailable: return "—"
         case .billed: return dollars(estimate.totalUSD)
-        case .estimate: return dollars(estimate.totalUSD) + " est."
-        case .partial, .billedPartial: return dollars(estimate.totalUSD) + "* est."
+        case .estimate: return dollars(estimate.totalUSD) + L(" est.")
+        case .partial, .billedPartial: return dollars(estimate.totalUSD) + L("* est.")
         }
     }
 
@@ -101,8 +101,13 @@ enum TokenFormat {
     /// "6,543 credits", "1 credit", "<1 credit", "0 credits".
     static func credits(_ credits: Double, unit: String = "credit") -> String {
         guard credits.isFinite, credits >= 0 else { return "—" }
-        if credits > 0, credits < 0.5 { return "<1 \(unit)" }
+        // Another interface language: the unit from the table ("#credit",
+        // "#AI credit"), no plural.
+        let unitKey = "#" + unit
+        let localizedUnit: String? = Localization.isEnglish || L(unitKey) == unitKey ? nil : L(unitKey)
+        if credits > 0, credits < 0.5 { return "<1 \(localizedUnit ?? unit)" }
         let whole = Int64(credits.rounded())
+        if let localizedUnit { return "\(grouped(whole)) \(localizedUnit)" }
         return "\(grouped(whole)) \(unit)\(whole == 1 ? "" : "s")"
     }
 
@@ -118,34 +123,36 @@ enum TokenFormat {
         var lines: [String] = []
         switch estimate.state {
         case .unavailable:
-            lines.append("Cost unavailable")
+            lines.append(L("Cost unavailable"))
             if estimate.unpricedCalls > 0 {
-                lines.append("\(calls(estimate.unpricedCalls)) without Copilot billing data use models without a usable list price.")
+                lines.append(L("{0} without Copilot billing data use models without a usable list price.", calls(estimate.unpricedCalls)))
             }
         case .billed:
-            lines.append("Cost \(dollars(estimate.totalUSD)) (Copilot billed)")
-            lines.append("\(aiCredits(estimate)) (Copilot billed) · \(calls(estimate.billedCalls))")
+            lines.append(L("Cost {0} (Copilot billed)", dollars(estimate.totalUSD)))
+            lines.append(L("{0} (Copilot billed) · {1}", aiCredits(estimate), calls(estimate.billedCalls)))
         case .billedPartial:
-            lines.append("Cost \(cost(estimate))")
-            lines.append("\(dollars(estimate.billedUSD)) · \(aiCredits(estimate)) billed by Copilot for \(grouped(estimate.billedCalls)) of \(calls(estimate.calls))")
+            lines.append(L("Cost {0}", cost(estimate)))
+            lines.append(L("{0} · {1} billed by Copilot for {2} of {3}", dollars(estimate.billedUSD), aiCredits(estimate),
+                           grouped(estimate.billedCalls), calls(estimate.calls)))
             if estimate.pricedCalls > 0 {
-                lines.append("+ \(dollars(estimate.usd)) estimated from API list prices for \(calls(estimate.pricedCalls)) without Copilot billing data")
+                lines.append(L("+ {0} estimated from API list prices for {1} without Copilot billing data",
+                               dollars(estimate.usd), calls(estimate.pricedCalls)))
             }
             if estimate.unpricedCalls > 0 {
-                lines.append("\(calls(estimate.unpricedCalls)) without billing data use models without a usable list price and are not included.")
+                lines.append(L("{0} without billing data use models without a usable list price and are not included.", calls(estimate.unpricedCalls)))
             }
         case .estimate, .partial:
-            lines.append("Estimated cost \(cost(estimate))")
-            lines.append("No Copilot billing data for these calls; estimated from API list prices.")
+            lines.append(L("Estimated cost {0}", cost(estimate)))
+            lines.append(L("No Copilot billing data for these calls; estimated from API list prices."))
             if estimate.unpricedCalls > 0 {
-                lines.append("\(calls(estimate.unpricedCalls)) use models without a usable list price and are not included.")
+                lines.append(L("{0} use models without a usable list price and are not included.", calls(estimate.unpricedCalls)))
             }
         }
         if estimate.unbilledCalls > 0, estimate.incompleteFields {
-            lines.append("Some estimated calls lacked token fields (missing cache counts are priced as uncached input).")
+            lines.append(L("Some estimated calls lacked token fields (missing cache counts are priced as uncached input)."))
         }
         if updatingBilling, estimate.state != .billed {
-            lines.append("Updating billing from session history…")
+            lines.append(L("Updating billing from session history…"))
         }
         return lines
     }
@@ -153,20 +160,20 @@ enum TokenFormat {
     /// Accessibility wording that states exact vs estimated.
     static func costAccessibility(_ estimate: CostEstimate) -> String {
         switch estimate.state {
-        case .unavailable: return "Cost unavailable"
+        case .unavailable: return L("Cost unavailable")
         case .billed:
-            return "Copilot billed cost \(dollars(estimate.totalUSD)), \(aiCredits(estimate))"
+            return L("Copilot billed cost {0}, {1}", dollars(estimate.totalUSD), aiCredits(estimate))
         case .billedPartial:
-            var parts = ["Partially estimated cost \(dollars(estimate.totalUSD)): \(dollars(estimate.billedUSD)) billed by Copilot"]
+            var parts = [L("Partially estimated cost {0}: {1} billed by Copilot", dollars(estimate.totalUSD), dollars(estimate.billedUSD))]
             if estimate.pricedCalls > 0 {
-                parts.append("\(dollars(estimate.usd)) estimated")
+                parts.append(L("{0} estimated", dollars(estimate.usd)))
             }
             if estimate.unpricedCalls > 0 {
-                parts.append("\(calls(estimate.unpricedCalls)) without billing data not included (no list price)")
+                parts.append(L("{0} without billing data not included (no list price)", calls(estimate.unpricedCalls)))
             }
-            return parts.joined(separator: ", ")
-        case .estimate: return "Estimated cost \(dollars(estimate.totalUSD))"
-        case .partial: return "Partially estimated cost \(dollars(estimate.totalUSD))"
+            return parts.joined(separator: L(", "))
+        case .estimate: return L("Estimated cost {0}", dollars(estimate.totalUSD))
+        case .partial: return L("Partially estimated cost {0}", dollars(estimate.totalUSD))
         }
     }
 
@@ -176,13 +183,15 @@ enum TokenFormat {
     static func costNote(_ estimate: CostEstimate, billingNote: String, pricingNote: String) -> String {
         if estimate.billedCalls == 0 { return pricingNote }
         if estimate.unbilledCalls == 0 { return billingNote }
-        return "\(billingNote) Copilot billing data covers \(grouped(estimate.billedCalls)) of \(calls(estimate.calls)). \(pricingNote)"
+        return L("{0} Copilot billing data covers {1} of {2}. {3}", billingNote, grouped(estimate.billedCalls),
+                 calls(estimate.calls), pricingNote)
     }
 
     static func dollars(_ usd: Double) -> String {
         guard usd.isFinite, usd >= 0 else { return "—" }
-        if usd > 0, usd < 0.005 { return "<$0.01" }
-        return "$" + groupedDecimal(usd)
+        // Always US dollars; only the prefix is spelled per language.
+        if usd > 0, usd < 0.005 { return "<" + Localization.dollarPrefix + "0.01" }
+        return Localization.dollarPrefix + groupedDecimal(usd)
     }
 
     private static func groupedDecimal(_ value: Double) -> String {
@@ -222,7 +231,7 @@ enum TokenFormat {
     /// (without its period label and click hint). Accessibility: the same
     /// context with the title (or state word), then those lines.
     static func menuBarToday(_ summary: HeaderTokenSummary?, unavailable: Bool, calendar: Calendar) -> MenuBarUsage {
-        let heading = "Daily usage (local day)"
+        let heading = L("Daily usage (local day)")
         let title: String
         let state: String
         let details: [String]
@@ -233,21 +242,21 @@ enum TokenFormat {
             title = stacked.joined(separator: " · ")
             state = title
             details = [
-                summary.periodStart.map { "Since \(shortDate($0, calendar: calendar))" } ?? "Current local day",
-                "\(grouped(summary.tokens)) tokens (input \(grouped(summary.input)), output \(grouped(summary.output)))",
+                summary.periodStart.map { L("Since {0}", shortDate($0, calendar: calendar)) } ?? L("Current local day"),
+                L("{0} tokens (input {1}, output {2})", grouped(summary.tokens), grouped(summary.input), grouped(summary.output)),
                 calls(summary.calls),
             ] + costDetails(summary.cost, updatingBilling: summary.billingUpdating) + [
-                "Usage records · updated \(Format.dateTime(summary.generatedAt))",
+                L("Usage records · updated {0}", Format.dateTime(summary.generatedAt)),
             ]
         } else {
             title = unavailable ? "—" : "…"
-            state = unavailable ? "Unavailable" : "Loading…"
+            state = unavailable ? L("Unavailable") : L("Loading…")
             details = [state]
         }
         return MenuBarUsage(
             title: title,
-            help: (["Agentic Watcher · \(heading)"] + details).joined(separator: "\n"),
-            accessibility: (["Agentic Watcher, daily usage (local day): \(state)"]
+            help: ([L("Agentic Watcher · {0}", heading)] + details).joined(separator: "\n"),
+            accessibility: ([L("Agentic Watcher, daily usage (local day): {0}", state)]
                 + (summary == nil ? [] : details)).joined(separator: "; "),
             lines: lines
         )
@@ -264,12 +273,13 @@ enum TokenFormat {
     /// Output throughput: "48 tok/s", "7.5 tok/s" (< 10), `nil` when unknown.
     static func tokensPerSecond(_ value: Double?) -> String? {
         guard let value, value.isFinite, value >= 0 else { return nil }
-        if value < 10 { return oneDecimal(value) + " tok/s" }
-        return "\(Int(value.rounded())) tok/s"
+        if value < 10 { return oneDecimal(value) + L(" tok/s") }
+        return "\(Int(value.rounded()))" + L(" tok/s")
     }
 
     static func calls(_ count: Int64) -> String {
-        "\(grouped(count)) \(count == 1 ? "call" : "calls")"
+        if !Localization.isEnglish { return L("{0} calls", grouped(count)) }
+        return "\(grouped(count)) \(count == 1 ? "call" : "calls")"
     }
 
     // MARK: Time
@@ -289,15 +299,15 @@ enum TokenFormat {
     /// "due" once the reset time has passed.
     static func resetCountdown(to reset: Date, now: Date) -> String {
         let seconds = reset.timeIntervalSince(now)
-        guard seconds > 0 else { return "due" }
+        guard seconds > 0 else { return L("due") }
         let minutes = Int(seconds / 60)
         let days = minutes / 1_440
         let hours = (minutes % 1_440) / 60
         let mins = minutes % 60
-        if days > 0 { return "\(days)d \(hours)h" }
-        if hours > 0 { return "\(hours)h \(mins)m" }
-        if mins > 0 { return "\(mins)m" }
-        return "<1m"
+        if days > 0 { return L("{0}d {1}h", days, hours) }
+        if hours > 0 { return L("{0}h {1}m", hours, mins) }
+        if mins > 0 { return L("{0}m", mins) }
+        return L("<1m")
     }
 
     /// Caption under the big total: "Today", "November 2026",
@@ -305,22 +315,26 @@ enum TokenFormat {
     static func periodCaption(_ period: TokenPeriod, earliest: Date?, now: Date, calendar: Calendar) -> String {
         switch period {
         case .day:
-            return "Today"
+            return L("Today")
         case .month:
             let month = calendar.component(.month, from: now)
             let year = calendar.component(.year, from: now)
+            if !Localization.isEnglish { return L("{0}/{1} (year/month)", year, month) }
             let symbols = calendar.monthSymbols
             let name = (1...symbols.count).contains(month) ? symbols[month - 1] : "\(month)"
             return "\(name) \(year)"
         case .total:
-            guard let earliest else { return "Total · no data retained" }
-            return "Total · since " + shortDate(earliest, calendar: calendar)
+            guard let earliest else { return L("Total · no data retained") }
+            return L("Total · since {0}", shortDate(earliest, calendar: calendar))
         }
     }
 
     /// "Jun 3, 2026" from the calendar's locale month symbols.
     static func shortDate(_ date: Date, calendar: Calendar) -> String {
         let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        if !Localization.isEnglish {
+            return L("{0}/{1}/{2} (year/month/day)", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+        }
         let symbols = calendar.shortMonthSymbols
         let month = parts.month.flatMap { (1...symbols.count).contains($0) ? symbols[$0 - 1] : nil } ?? "?"
         return "\(month) \(parts.day ?? 0), \(parts.year ?? 0)"
@@ -328,9 +342,9 @@ enum TokenFormat {
 
     static func periodTitle(_ period: TokenPeriod) -> String {
         switch period {
-        case .day: return "Day"
-        case .month: return "Month"
-        case .total: return "Total"
+        case .day: return L("Day")
+        case .month: return L("Month")
+        case .total: return L("Total")
         }
     }
 
@@ -338,18 +352,18 @@ enum TokenFormat {
 
     static func quotaLabel(_ category: String) -> String {
         switch category {
-        case "premium_interactions": return "Premium"
-        case "chat": return "Chat"
-        case "completions": return "Completions"
+        case "premium_interactions": return L("Premium")
+        case "chat": return L("Chat")
+        case "completions": return L("Completions")
         default: return category
         }
     }
 
     /// "93% left", "Unlimited", or "—" (unknown).
     static func remaining(_ quota: QuotaCategorySnapshot) -> String {
-        if quota.isUnlimited == true { return "Unlimited" }
+        if quota.isUnlimited == true { return L("Unlimited") }
         guard let percent = quota.remainingPercentage else { return "—" }
-        return "\(Int(percent.rounded(.down)))% left"
+        return L("{0}% left", Int(percent.rounded(.down)))
     }
 
     /// Reset time shown on the limits card: the premium category's, else
@@ -366,15 +380,15 @@ enum TokenFormat {
     static func sessionHeadline(providers: [String], models: [String]) -> String {
         let provider: String
         switch providers.count {
-        case 0: provider = "Unknown provider"
+        case 0: provider = L("Unknown provider")
         case 1: provider = providers[0]
-        default: provider = "\(providers.count) providers"
+        default: provider = L("{0} providers", providers.count)
         }
         let model: String
         switch models.count {
-        case 0: model = "model not reported"
+        case 0: model = L("model not reported")
         case 1: model = models[0]
-        default: model = "\(models.count) models"
+        default: model = L("{0} models", models.count)
         }
         return provider + " · " + model
     }
@@ -405,11 +419,11 @@ enum TokenFormat {
     }
 
     static func modelName(_ model: String) -> String {
-        model.isEmpty ? "Model not reported" : model
+        model.isEmpty ? L("Model not reported") : model
     }
 
     static func providerName(_ provider: String) -> String {
-        provider.isEmpty ? "Unknown provider" : provider
+        provider.isEmpty ? L("Unknown provider") : provider
     }
 
     // MARK: Heatmap
@@ -486,7 +500,7 @@ enum TokenFormat {
             let month = calendar.component(.month, from: day)
             guard month != lastMonth else { continue }
             lastMonth = month
-            let symbols = calendar.shortMonthSymbols
+            let symbols = Localization.displayCalendar(calendar).shortMonthSymbols
             let label = (1...symbols.count).contains(month) ? symbols[month - 1] : "\(month)"
             // Too close to the previous label: keep the newer month.
             if let previous = out.last, index - previous.column < 3 { out.removeLast() }
@@ -498,7 +512,7 @@ enum TokenFormat {
     /// Accessibility text for one heatmap day.
     static func heatCellAccessibility(_ cell: HeatCell, calendar: Calendar) -> String {
         let date = shortDate(cell.day, calendar: calendar)
-        guard cell.calls > 0 || cell.tokens > 0 else { return "\(date): no usage" }
-        return "\(date): \(grouped(cell.tokens)) tokens, \(calls(cell.calls))"
+        guard cell.calls > 0 || cell.tokens > 0 else { return L("{0}: no usage", date) }
+        return L("{0}: {1} tokens, {2}", date, grouped(cell.tokens), calls(cell.calls))
     }
 }

@@ -38,6 +38,9 @@ struct PanelView: View {
         .background(Theme.background)
         .foregroundStyle(Theme.textPrimary)
         .environment(\.colorScheme, .dark)
+        // Dates/numbers SwiftUI formats itself follow the interface language
+        // (re-evaluated when `model.appLanguage` changes).
+        .environment(\.locale, model.appLanguage == .english ? Locale.autoupdatingCurrent : Localization.formatLocale)
     }
 
     /// The Tokens tab reuses the existing settings: switch to Agents, expand
@@ -76,7 +79,7 @@ struct PanelView: View {
                         Card {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small)
-                                Text("Discovering sessions…").foregroundStyle(Theme.textSecondary)
+                                Text(L("Discovering sessions…")).foregroundStyle(Theme.textSecondary)
                             }
                         }
                     }
@@ -113,7 +116,7 @@ private struct HeaderView: View {
                 .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Agentic Watcher")
+                    Text(L("Agentic Watcher"))
                         .font(.system(size: 14, weight: .semibold, design: .rounded))
                     Text(verbatim: freshness(now: context.date))
                         .font(.system(size: 10.5, design: .rounded))
@@ -135,8 +138,8 @@ private struct HeaderView: View {
                     Image(systemName: model.panelTab == .tokens ? "rectangle.stack" : "chart.bar.xaxis")
                 }
                 .buttonStyle(.borderless)
-                .help(model.panelTab == .tokens ? "Show agents" : "Show token usage")
-                .accessibilityLabel(model.panelTab == .tokens ? "Show agents" : "Show token usage")
+                .help(model.panelTab == .tokens ? L("Show agents") : L("Show token usage"))
+                .accessibilityLabel(model.panelTab == .tokens ? L("Show agents") : L("Show token usage"))
                 .keyboardShortcut("t")
                 // Pet (between Tokens and Pin): animates only while this
                 // popover is open; see Pets/PetViews.swift.
@@ -146,9 +149,9 @@ private struct HeaderView: View {
                 }
                 .buttonStyle(.borderless)
                 .help(isPinned
-                      ? "Unpin this popup; outside clicks will dismiss it"
-                      : "Keep this popup open when you click elsewhere")
-                .accessibilityLabel(isPinned ? "Unpin popup" : "Pin popup")
+                      ? L("Unpin this popup; outside clicks will dismiss it")
+                      : L("Keep this popup open when you click elsewhere"))
+                .accessibilityLabel(isPinned ? L("Unpin popup") : L("Pin popup"))
                 .keyboardShortcut("p", modifiers: [.command, .shift])
                 Button(action: model.refresh) {
                     if model.isRefreshing {
@@ -159,8 +162,8 @@ private struct HeaderView: View {
                 }
                 .buttonStyle(.borderless)
                 .disabled(model.isRefreshing)
-                .help(model.isRefreshing ? "Refreshing: waiting for a collection pass to finish" : "Scan now")
-                .accessibilityLabel(model.isRefreshing ? "Refreshing" : "Scan now")
+                .help(model.isRefreshing ? L("Refreshing: waiting for a collection pass to finish") : L("Scan now"))
+                .accessibilityLabel(model.isRefreshing ? L("Refreshing") : L("Scan now"))
                 .keyboardShortcut("r")
             }
             .padding(.horizontal, 14)
@@ -186,7 +189,7 @@ private struct HeaderView: View {
         } label: {
             VStack(alignment: .trailing, spacing: 0) {
                 HStack(spacing: 4) {
-                    Text(verbatim: period.shortLabel.uppercased())
+                    Text(verbatim: LD(period.shortLabel).uppercased())
                         .font(.system(size: 8.5, weight: .semibold, design: .rounded))
                         .foregroundStyle(Theme.textTertiary)
                     if let summary {
@@ -201,7 +204,7 @@ private struct HeaderView: View {
                     }
                 }
                 Text(verbatim: summary.map { TokenFormat.headerCost($0.cost) }
-                     ?? (model.headerSummaryUnavailable ? "unavailable" : "loading…"))
+                     ?? (model.headerSummaryUnavailable ? L("unavailable") : L("loading…")))
                     .font(.system(size: 10, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
             }
@@ -211,30 +214,39 @@ private struct HeaderView: View {
         .buttonStyle(.plain)
         .help(details)
         .contextMenu {
-            Button("Open Tokens tab") { model.openTokensTabForHeaderPeriod() }
+            Button(L("Open Tokens tab")) { model.openTokensTabForHeaderPeriod() }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(details)
         .accessibilityAddTraits(.isButton)
-        .accessibilityHint("Switches the header to \(period.toggled.title.lowercased()). Open the context menu to show the Tokens tab for \(period.title.lowercased()).")
-        .accessibilityAction(named: "Open Tokens tab") { model.openTokensTabForHeaderPeriod() }
+        .accessibilityHint(L("Switches the header to {0}. Open the context menu to show the Tokens tab for {1}.",
+                             Self.lowercasedTitle(period.toggled.title), Self.lowercasedTitle(period.title)))
+        .accessibilityAction(named: L("Open Tokens tab")) { model.openTokensTabForHeaderPeriod() }
+    }
+
+    /// A period title inside a sentence: lowercased in English (as before),
+    /// unchanged in Chinese (which would otherwise lowercase "Token").
+    private static func lowercasedTitle(_ title: String) -> String {
+        Localization.isEnglish ? title.lowercased() : LD(title)
     }
 
     private func headerSummaryDetails(_ summary: HeaderTokenSummary?, period: HeaderTokenPeriod) -> String {
-        let toggle = "Click to show \(period.toggled.title.lowercased()) · right-click to open Tokens · \(period == .day ? "Day" : "Month")"
+        let toggle = L("Click to show {0} · right-click to open Tokens · {1}",
+                       Self.lowercasedTitle(period.toggled.title), period == .day ? L("Day") : L("Month"))
         guard let summary else {
-            let state = model.headerSummaryUnavailable ? "Unavailable" : "Loading…"
-            return [period.title, state, toggle].joined(separator: "\n")
+            let state = model.headerSummaryUnavailable ? L("Unavailable") : L("Loading…")
+            return [LD(period.title), state, toggle].joined(separator: "\n")
         }
-        let since = summary.periodStart.map { "Since \(TokenFormat.shortDate($0, calendar: model.headerCalendar))" }
-            ?? (period == .day ? "Today" : "This month")
+        let since = summary.periodStart.map { L("Since {0}", TokenFormat.shortDate($0, calendar: model.headerCalendar)) }
+            ?? (period == .day ? L("Today") : L("This month"))
         return ([
-            period.title,
+            LD(period.title),
             since,
-            "\(TokenFormat.grouped(summary.tokens)) tokens (input \(TokenFormat.grouped(summary.input)), output \(TokenFormat.grouped(summary.output)))",
+            L("{0} tokens (input {1}, output {2})", TokenFormat.grouped(summary.tokens),
+              TokenFormat.grouped(summary.input), TokenFormat.grouped(summary.output)),
             TokenFormat.calls(summary.calls),
         ] + TokenFormat.costDetails(summary.cost, updatingBilling: summary.billingUpdating) + [
-            "Usage records · updated \(Format.dateTime(summary.generatedAt))",
+            L("Usage records · updated {0}", Format.dateTime(summary.generatedAt)),
             toggle,
         ]).joined(separator: "\n")
     }
@@ -242,11 +254,11 @@ private struct HeaderView: View {
     private var watchChip: some View {
         switch model.watchMode {
         case .starting:
-            return Chip(text: "Starting", symbol: "hourglass")
+            return Chip(text: L("Starting"), symbol: "hourglass")
         case .fileEvents:
-            return Chip(text: "Live · poll \(model.settings.pollIntervalSeconds)s", symbol: "dot.radiowaves.left.and.right", tint: Theme.measured)
+            return Chip(text: L("Live · poll {0}s", model.settings.pollIntervalSeconds), symbol: "dot.radiowaves.left.and.right", tint: Theme.measured)
         case .pollingOnly:
-            return Chip(text: "Polling \(model.settings.pollIntervalSeconds)s", symbol: "timer", tint: Theme.warning)
+            return Chip(text: L("Polling {0}s", model.settings.pollIntervalSeconds), symbol: "timer", tint: Theme.warning)
         }
     }
 
@@ -260,20 +272,20 @@ private struct HeaderView: View {
 
     private func freshnessDetails(now: Date) -> String {
         var parts = [freshness(now: now)]
-        if let status = model.refreshStatus { parts.append(status) }
+        if let status = model.refreshStatus { parts.append(LD(status)) }
         if let date = model.lastManualRefreshAt {
-            parts.append("Last completed manual scan \(Format.dateTime(date))")
+            parts.append(L("Last completed manual scan {0}", Format.dateTime(date)))
         }
         switch model.watchMode {
-        case .starting: parts.append("Watch starting")
-        case .fileEvents: parts.append("File events with polling fallback every \(model.settings.pollIntervalSeconds) seconds")
-        case .pollingOnly: parts.append("Polling only every \(model.settings.pollIntervalSeconds) seconds")
+        case .starting: parts.append(L("Watch starting"))
+        case .fileEvents: parts.append(L("File events with polling fallback every {0} seconds", model.settings.pollIntervalSeconds))
+        case .pollingOnly: parts.append(L("Polling only every {0} seconds", model.settings.pollIntervalSeconds))
         }
         guard let snapshot = model.snapshot else { return parts.joined(separator: " · ") }
-        parts.append("Scanned \(Format.dateTime(snapshot.generatedAt))")
-        parts.append(snapshot.lastNewDataAt.map { "new data \(Format.relative($0, now: now))" } ?? "no new data this run")
-        parts.append(snapshot.backfillInProgress ? "Updating history; more bounded passes remain" : "No history backfill pending")
-        parts.append("A completed scan confirms one bounded pass, not complete source coverage")
+        parts.append(L("Scanned {0}", Format.dateTime(snapshot.generatedAt)))
+        parts.append(snapshot.lastNewDataAt.map { L("new data {0}", Format.relative($0, now: now)) } ?? L("no new data this run"))
+        parts.append(snapshot.backfillInProgress ? L("Updating history; more bounded passes remain") : L("No history backfill pending"))
+        parts.append(L("A completed scan confirms one bounded pass, not complete source coverage"))
         return parts.joined(separator: " · ")
     }
 }
@@ -292,7 +304,7 @@ private struct FooterBar: View {
                     .lineLimit(1)
             }
             Spacer()
-            Button("Quit", action: model.quit)
+            Button(L("Quit"), action: model.quit)
                 .buttonStyle(.borderless)
                 .keyboardShortcut("q")
         }
@@ -302,9 +314,9 @@ private struct FooterBar: View {
 
     private func storeText(_ status: StoreStatus) -> String {
         switch status {
-        case .persistent: return "Aggregates & cursors stored locally · no raw events"
-        case .inMemory: return "Memory only"
-        case .inMemoryFallback(let message), .writeFailed(let message), .resetFailed(let message): return message
+        case .persistent: return L("Aggregates & cursors stored locally · no raw events")
+        case .inMemory: return L("Memory only")
+        case .inMemoryFallback(let message), .writeFailed(let message), .resetFailed(let message): return LD(message)
         }
     }
 
