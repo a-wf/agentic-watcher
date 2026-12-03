@@ -116,9 +116,11 @@ public struct PetNativeFeedStatus: Sendable, Equatable {
 
 /// The native observer's *effective* status for the Pets page, from the
 /// user's choice in the app and the evidence of the latest pass only. The
-/// app never enables, approves or starts the observer (a packaged app may
-/// only place its files; see `CopilotObserverDeploymentStatus`, which is
-/// never a connection), so "on" in the app means only "use it when it is
+/// app never approves or starts the observer (a packaged app may place its
+/// files, see `CopilotObserverDeploymentStatus`, and only on explicit,
+/// confirmed request turn on Copilot's experimental features and
+/// extensions, see `CopilotObserverSettings`; neither is ever a
+/// connection), so "on" in the app means only "use it when it is
 /// connected". "Connected" needs a
 /// fresh, exactly matched feed this pass; other recent sessions without one
 /// are counted as using session logs (never assumed connected).
@@ -187,9 +189,9 @@ public enum PetObserverStatus: Sendable, Equatable {
         case .off:
             return "Agentic Watcher does not read the observer feed; the pet uses session logs only."
         case .setupNeeded:
-            return "No observer feed folder was found: the observer has not run on this Mac yet (or its folder was removed). The pet uses session logs until you set it up."
+            return "No observer feed folder was found: the observer has not run on this Mac yet (or its folder was removed). The pet uses session logs until it is set up and loaded by a new local Copilot session."
         case .waiting:
-            return "The feed folder exists, but no observer is writing now (no Copilot CLI session with it loaded is running, or it has not been approved there). The pet uses session logs."
+            return "The feed folder exists, but no observer is writing now (no local Copilot session with it loaded is running, or extensions are off or it has not been approved there). The pet uses session logs."
         case .connected(let live, let logOnly):
             let sessions = live == 1 ? "1 session" : "\(live) sessions"
             let others = logOnly == 0 ? ""

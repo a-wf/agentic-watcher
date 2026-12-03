@@ -5,11 +5,13 @@ An optional, read-only observer that lets Agentic Watcher's pet follow the
 allow (foreground idle, whole-session idle, an open `ask_user` question).
 The packaged app carries these files and, on launch, **copies** them once
 into your Copilot CLI user extension folder (see *Automatic placement*
-below). It never runs, activates or contacts the extension, and it never
-changes Copilot CLI settings, experimental mode, folder trust,
-extension-launch approval or organization policies: whether the CLI loads
-it stays with you and the CLI. Installed files are never reported as
-"connected". Without a connected observer the app keeps working from
+below). It never runs, activates or contacts the extension, and placement
+never changes Copilot settings, experimental mode, folder trust,
+extension-launch approval or organization policies: whether Copilot loads
+it stays with you and Copilot. The one separate, explicit exception is
+**Enable Observer Support…** (see *Activation*), which turns on two
+documented settings only after you confirm it. Installed files are never
+reported as "connected". Without a connected observer the app keeps working from
 session logs, labelled as such.
 
 Files (`agentic-watcher-observer/`):
@@ -183,13 +185,44 @@ setup off, folder problems) separately from the observer's connection
 status, and never links the two: a live feed may come from any loaded copy
 of the observer.
 
-## Activation (yours; the app never does this)
+## Activation (yours; the app never activates the observer)
 
 In Agentic Watcher, **Pets → Use the Copilot CLI native observer when
 connected** is on by default. That only means the app reads the feed when an
-observer the CLI loaded writes it; it never runs the extension, changes
-Copilot CLI settings, enables experimental mode or approves folder-trust or
-extension-launch prompts. The Pets page shows the effective status from the
+observer Copilot loaded writes it; it never runs the extension or approves
+folder-trust or extension-launch prompts. Copilot (the CLI, or Copilot
+Desktop's local sessions when they use the same Copilot folder) loads
+extensions only when `"experimental": true` and extensions are effectively
+on in `<Copilot folder>/settings.json` (an explicit boolean
+`extensions.enabled` wins; otherwise a legacy `extensions.mode` of
+`disabled`/`load_only` is off; a missing `extensions` is on), and some
+organizations disable extensions entirely (nothing in the app bypasses that).
+
+**Enable Observer Support…** (Pets page, and the Getting Started & Help
+guide in the app's Settings window) is the only Copilot setting change the
+app can make, so no CLI installation is needed. The app *reads* the readiness
+of that exact file (the Copilot folder placement uses; read-only, also at
+launch) and changes it only after a native confirmation that names the file
+and keys, explains that experimental features and every other installed
+extension become eligible (still subject to Copilot's own approvals and
+policies), and requires confirming that Copilot Desktop and every Copilot CLI
+session are quit; Cancel writes nothing. It edits only an existing, safe
+`settings.json` (never creates or repairs one; refuses symlinks, hard links,
+files not owned by you or writable by others, read-only or oversized files,
+non-strict JSON, duplicate keys and unexpected types) with a narrow byte
+edit that sets `experimental` and, if needed, `extensions.enabled` to `true`,
+keeping every other byte, including `disabledExtensions` (an individually
+disabled observer stays disabled: re-enable it in Copilot yourself). Only the
+edits shown in the confirmation are ever made (if more is needed by then,
+nothing is written). The file is re-checked and swapped in atomically from a
+private temporary file in the same folder; no backup is kept. A detected
+last-moment change by another program is never reverted or deleted: the
+current `settings.json` is left as found and any displaced version is kept
+next to it, with its path shown. A client writing the file at the very
+last moment is not coordinated with, which is why Copilot must be quit
+first. Afterwards reopen Copilot, approve the extension if asked, and start a
+new local session: configured is not connected, and only a live feed shows a
+connection. The app never restarts or launches Copilot or approves anything. The Pets page shows the effective status from the
 latest pass: *Setup needed* (no `NativeFeed` folder yet), *Waiting for a
 connection* (folder exists, no observer writing now), *Connected* (live feeds
 for N sessions; other recent sessions without one are counted as using
@@ -209,13 +242,16 @@ your CLI sessions):
    project's `.github/extensions/agentic-watcher-observer/`, or your user
    extension directory (`~/.copilot/extensions/agentic-watcher-observer/`
    per the Copilot CLI's own extension documentation at the time of writing).
-3. Enable extensions as your Copilot CLI version requires (the probe used an
+3. Use **Enable Observer Support…** (above), or enable experimental
+   features and extensions yourself, for example as your Copilot CLI version
+   requires (the CLI is optional; the probe used an
    isolated `settings.json` with `"extensions": { "enabled": true }` and the
    `--experimental` flag with CLI 1.0.118; that flag may save the
-   experimental setting) and accept the CLI's folder-trust/extension-launch
+   experimental setting), and accept Copilot's folder-trust/extension-launch
    prompts yourself. `/extensions` in the CLI lists and manages them.
-4. Start a new session (or `/clear`): the observer does not attach to
-   sessions that were already running.
+4. Reopen Copilot Desktop or start the CLI and start a new local session (or
+   `/clear`): the observer does not attach to sessions that were already
+   running.
 
 To stop: **Remove** on the Pets page (moves it into Agentic Watcher's data folder; or remove the folder yourself, or
 disable extensions), and turn off automatic setup if you do not want it

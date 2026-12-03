@@ -17,7 +17,14 @@ final class CopilotObserverDeploymentControllerTests: XCTestCase {
         try writePayload(in: payload)
         let data = root.appendingPathComponent("watcher-data")
         let target = cli.appendingPathComponent("extensions/agentic-watcher-observer")
-        let controller = makeController(root: root, data: data, payload: payload, cli: cli)
+        let settings = cli.appendingPathComponent("settings.json")
+        let initial = Data(#"{"experimental":false,"extensions":{"enabled":false}}"#.utf8)
+        try initial.write(to: settings)
+        let settingsInode = try inode(at: settings)
+        let controller = makeController(root: root, data: data, payload: payload, cli: cli) { _ in
+            XCTFail("Startup, recheck, and placement must not prompt to update settings")
+            return .cancelled
+        }
 
         XCTAssertEqual(controller.status.state, .checking)
         controller.start()
@@ -27,6 +34,9 @@ final class CopilotObserverDeploymentControllerTests: XCTestCase {
         XCTAssertEqual(placed.homeSource, .environment)
         XCTAssertTrue(FileManager.default.fileExists(atPath: target.appendingPathComponent("extension.mjs").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: data.appendingPathComponent("NativeFeed").path))
+        XCTAssertEqual(controller.settingsReport?.readiness, .needsChange(experimental: true, extensions: true))
+        XCTAssertEqual(try Data(contentsOf: settings), initial)
+        XCTAssertEqual(try inode(at: settings), settingsInode)
         let observer = PetObserverStatus.resolve(desired: true, frame: .empty, now: Date())
         XCTAssertEqual(observer, .setupNeeded, "Placement is not feed evidence")
         let placementTitle = placed.title
@@ -38,6 +48,16 @@ final class CopilotObserverDeploymentControllerTests: XCTestCase {
         XCTAssertEqual(controller.status.title, placementTitle)
         XCTAssertEqual(controller.status.detail, placementDetail)
         assertLocalized(placed)
+
+        let edited = Data(#"{"experimental":true,"extensions":{"enabled":false}}"#.utf8)
+        try edited.write(to: settings)
+        controller.recheckSettings()
+        try await finish(controller)
+        XCTAssertEqual(controller.status, placed)
+        XCTAssertEqual(controller.settingsReport?.readiness, .needsChange(experimental: false, extensions: true))
+        XCTAssertNil(controller.settingsAction)
+        XCTAssertEqual(try inode(at: settings), settingsInode)
+        XCTAssertEqual(try Data(contentsOf: settings), edited)
 
         try FileManager.default.removeItem(at: target)
         controller.start()
@@ -51,6 +71,167 @@ final class CopilotObserverDeploymentControllerTests: XCTestCase {
         try await finish(controller)
         XCTAssertEqual(controller.status.state, .installed)
         XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+    }
+
+    @MainActor
+    func testEnablingRequiresConsentAndQuitConfirmationAndDoesNotConnect() async throws {
+        let root = try localRoot()
+        let cli = root.appendingPathComponent("cli-home")
+        let payload = root.appendingPathComponent("CopilotObserver")
+        let data = root.appendingPathComponent("watcher-data")
+        for folder in [cli, payload] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        }
+        try writePayload(in: payload)
+        let target = cli.appendingPathComponent("settings.json")
+        let original = Data(#"{"experimental":false,"extensions":{"enabled":false,"disabledExtensions":["keep-off"]}}"#.utf8)
+        try original.write(to: target)
+        let oldInode = try inode(at: target)
+        var answer = CopilotObserverSettingsConfirmationAnswer.cancelled
+        var requests: [CopilotObserverSettingsConfirmation] = []
+        let controller = makeController(root: root, data: data, payload: payload, cli: cli) {
+            requests.append($0)
+            return answer
+        }
+        controller.start()
+        try await finish(controller)
+        let placement = controller.status
+        XCTAssertTrue(requests.isEmpty)
+
+        controller.enableObserverSupport()
+        XCTAssertFalse(controller.isWorking)
+        XCTAssertNil(controller.settingsAction)
+        XCTAssertEqual(try Data(contentsOf: target), original)
+        XCTAssertEqual(try inode(at: target), oldInode)
+
+        answer = .confirmedWithoutQuitting
+        controller.enableObserverSupport()
+        XCTAssertFalse(controller.isWorking)
+        XCTAssertEqual(controller.settingsAction, .notConfirmed)
+        XCTAssertEqual(try Data(contentsOf: target), original)
+        XCTAssertEqual(try inode(at: target), oldInode)
+
+        answer = .confirmed
+        controller.enableObserverSupport()
+        XCTAssertTrue(controller.isWorking)
+        controller.perform(.remove)
+        controller.recheckSettings()
+        controller.enableObserverSupport()
+        try await finish(controller)
+        XCTAssertEqual(controller.status, placement, "Placement actions cannot run during a settings write")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cli.appendingPathComponent(
+            "extensions/agentic-watcher-observer/extension.mjs"
+        ).path))
+        XCTAssertEqual(controller.settingsAction, .outcome(.updated))
+        XCTAssertEqual(controller.settingsReport?.readiness, .enabled)
+        XCTAssertTrue(controller.settingsReport?.hasIndividuallyDisabledExtensions == true)
+        XCTAssertEqual(try Data(contentsOf: target),
+                       Data(#"{"experimental":true,"extensions":{"enabled":true,"disabledExtensions":["keep-off"]}}"#.utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: data.appendingPathComponent("NativeFeed").path))
+        XCTAssertEqual(PetObserverStatus.resolve(desired: true, frame: .empty, now: Date()), .setupNeeded)
+
+        let request = CopilotObserverSettingsConfirmation(
+            settingsPath: target.path, changesExperimental: true, changesExtensions: true
+        )
+        XCTAssertEqual(requests, [request, request, request], "A second enable cannot prompt during the first write")
+        let previous = Localization.language
+        defer { Localization.language = previous }
+        Localization.language = .english
+        XCTAssertTrue(request.message.contains(target.path))
+        XCTAssertTrue(request.message.contains("every Copilot session"))
+        XCTAssertTrue(request.message.contains("Every other installed extension"))
+        XCTAssertTrue(request.message.contains("quit Copilot Desktop and every Copilot CLI session"))
+        XCTAssertTrue(controller.settingsAction?.text.contains("configured, not running") == true)
+        Localization.language = .simplifiedChinese
+        XCTAssertTrue(request.message.contains(target.path))
+        XCTAssertTrue(request.message.contains("其他所有已安装的扩展"))
+        XCTAssertTrue(controller.settingsAction?.text.contains("已配置，但尚未运行") == true)
+    }
+
+    @MainActor
+    func testConfirmationCannotAuthorizeNewlyRequiredEditsToTheSameSettingsFile() async throws {
+        let root = try localRoot()
+        let cli = root.appendingPathComponent("cli-home")
+        let payload = root.appendingPathComponent("CopilotObserver")
+        for folder in [cli, payload] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        }
+        try writePayload(in: payload)
+        let target = cli.appendingPathComponent("settings.json")
+        let original = Data(#"{"experimental":false,"extensions":{"enabled":true}}"#.utf8)
+        let concurrent = Data(#"{"experimental":false,"extensions":{"enabled":false,"disabledExtensions":["keep-off"]}}"#.utf8)
+        try original.write(to: target)
+        let originalInode = try inode(at: target)
+        var requests: [CopilotObserverSettingsConfirmation] = []
+        let controller = makeController(
+            root: root, data: root.appendingPathComponent("watcher-data"), payload: payload, cli: cli
+        ) { request in
+            requests.append(request)
+            do { try concurrent.write(to: target) }
+            catch {
+                XCTFail("Could not simulate a settings edit during confirmation: \(error)")
+                return .cancelled
+            }
+            return .confirmed
+        }
+        controller.start()
+        try await finish(controller)
+
+        controller.enableObserverSupport()
+        try await finish(controller)
+
+        XCTAssertEqual(requests, [.init(settingsPath: target.path, changesExperimental: true, changesExtensions: false)])
+        XCTAssertEqual(controller.status.homePath, cli.path)
+        XCTAssertEqual(controller.settingsReport?.readiness, .needsChange(experimental: true, extensions: true))
+        XCTAssertEqual(controller.settingsAction, .outcome(.refused(.changed)))
+        XCTAssertEqual(try Data(contentsOf: target), concurrent)
+        XCTAssertEqual(try inode(at: target), originalInode)
+
+        let previous = Localization.language
+        defer { Localization.language = previous }
+        Localization.language = .english
+        XCTAssertTrue(controller.settingsAction?.text.contains("Press Check Again, then confirm") == true)
+        Localization.language = .simplifiedChinese
+        XCTAssertTrue(controller.settingsAction?.text.contains("请按“再次检查”，然后确认") == true)
+    }
+
+    @MainActor
+    func testConfirmationForOldFolderCannotWriteWhenAnotherFolderWasChosenInTheDialog() async throws {
+        let root = try localRoot()
+        let cli = root.appendingPathComponent("old-home")
+        let chosen = root.appendingPathComponent("chosen-home")
+        let payload = root.appendingPathComponent("CopilotObserver")
+        for folder in [cli, chosen, payload] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        }
+        try writePayload(in: payload)
+        let paths = [cli, chosen].map { $0.appendingPathComponent("settings.json") }
+        let originals = [Data(#"{"experimental":false,"note":"old"}"#.utf8),
+                         Data(#"{"experimental":false,"note":"chosen"}"#.utf8)]
+        for (file, bytes) in zip(paths, originals) { try bytes.write(to: file) }
+        let inodes = try paths.map { try inode(at: $0) }
+        var chooseAnotherFolder: (@MainActor () -> Void)?
+        let controller = makeController(
+            root: root, data: root.appendingPathComponent("watcher-data"), payload: payload, cli: cli
+        ) { request in
+            XCTAssertEqual(request.settingsPath, paths[0].path)
+            XCTAssertTrue(request.changesExperimental)
+            XCTAssertFalse(request.changesExtensions)
+            chooseAnotherFolder?()
+            return .confirmed
+        }
+        chooseAnotherFolder = { [weak controller] in controller?.perform(.chooseHome(chosen.path)) }
+        controller.start()
+        try await finish(controller)
+
+        controller.enableObserverSupport()
+
+        XCTAssertEqual(controller.settingsAction, .folderChanged)
+        try await finish(controller)
+        XCTAssertEqual(controller.status.homePath, chosen.path)
+        XCTAssertEqual(controller.settingsReport?.settingsPath, paths[1].path)
+        XCTAssertEqual(try paths.map { try Data(contentsOf: $0) }, originals)
+        XCTAssertEqual(try paths.map { try inode(at: $0) }, inodes)
     }
 
     @MainActor
@@ -283,10 +464,16 @@ final class CopilotObserverDeploymentControllerTests: XCTestCase {
     }
 
     @MainActor
-    private func makeController(root: URL, data: URL, payload: URL?, cli: URL?) -> CopilotObserverDeploymentController {
+    private func makeController(
+        root: URL, data: URL, payload: URL?, cli: URL?,
+        confirm: @escaping @MainActor (CopilotObserverSettingsConfirmation) -> CopilotObserverSettingsConfirmationAnswer = { _ in
+            XCTFail("Unexpected use of settings confirmation")
+            return .cancelled
+        }
+    ) -> CopilotObserverDeploymentController {
         CopilotObserverDeploymentController(deployer: .init(
             payloadDirectory: payload, appDataDirectory: data, accountHome: root.path, environmentHome: cli?.path
-        ))
+        ), confirm: confirm)
     }
 
     @MainActor

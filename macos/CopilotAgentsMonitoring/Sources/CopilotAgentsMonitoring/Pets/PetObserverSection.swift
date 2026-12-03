@@ -9,9 +9,12 @@ import SwiftUI
 /// (`CopilotObserverDeploymentStatus`): a packaged app copies the bundled
 /// observer into the Copilot CLI's user extension folder once, with explicit
 /// update/remove/restore actions, an opt-out and a Watcher-only folder
-/// choice. Placed files are never reported as connected. The app never runs
-/// the extension, changes Copilot CLI settings, enables experimental
-/// features, or accepts trust or launch prompts.
+/// choice. Placed files are never reported as connected. The shared setup
+/// checklist (`ObserverSupportSetupView`, also in the Getting Started & Help
+/// window) adds the read-only `settings.json` readiness and the explicit,
+/// consent-gated "Enable Observer Support…" action; nothing else here changes
+/// Copilot settings. The app never runs the extension or accepts trust or
+/// launch prompts.
 struct PetObserverSection: View {
     @ObservedObject var model: AppModel
     @ObservedObject private var deployment = CopilotObserverDeploymentController.shared
@@ -28,8 +31,8 @@ struct PetObserverSection: View {
             Toggle(L("Use the Copilot CLI native observer when connected"), isOn: $model.petUsesNativeObserver)
                 .toggleStyle(.checkbox)
                 .font(.system(size: 11))
-                .help(L("Reads the private feed of the observer extension (idle, open questions). Agentic Watcher may place the extension's files, but never enables, approves or runs it in the Copilot CLI."))
-                .accessibilityHint(L("On by default. Reads the observer's private feed when it is connected; otherwise the pet uses session logs. Agentic Watcher never enables or runs the extension."))
+                .help(L("Reads the private feed of the observer extension (idle, open questions). Agentic Watcher may place the extension's files and, only when you confirm Enable Observer Support…, turn on Copilot's experimental features and extensions; it never approves or runs the extension."))
+                .accessibilityHint(L("On by default. Reads the observer's private feed when it is connected; otherwise the pet uses session logs. Agentic Watcher never approves or runs the extension."))
             Text(verbatim: L("Observer: {0}", LD(status.title)))
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(Theme.textSecondary)
@@ -38,13 +41,15 @@ struct PetObserverSection: View {
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
             deploymentSection
+            ObserverSupportSetupView(liveStatus: status, showsPlacement: false)
+                .padding(.top, 2)
             if status.needsSetupHelp {
                 DisclosureGroup(isExpanded: $showsSteps) {
                     VStack(alignment: .leading, spacing: 3) {
                         step(L("1. The packaged Agentic Watcher places the observer in your Copilot CLI user extension folder (see Extension above). If it cannot, or you prefer one project, copy integrations/copilot-extension/agentic-watcher-observer/ (three .mjs files) from the Agentic Watcher repository into ~/.copilot/extensions/agentic-watcher-observer/ or a project's .github/extensions/agentic-watcher-observer/."))
-                        step(L("2. Extensions are experimental in the Copilot CLI: enable them as your CLI version requires (for example start it with --experimental, which may save that setting), then accept its folder-trust and extension-launch prompts yourself. /extensions in the CLI lists and manages them."))
-                        step(L("3. Start a new Copilot CLI session (or /clear). Sessions that were running before the observer loaded are not observed; they keep using session logs."))
-                        step(L("Agentic Watcher only places these files: it never runs the extension, changes Copilot CLI settings, enables experimental mode or approves prompts for you. The observer only writes anonymous, bounded metadata to a private folder of this app; it never answers questions or approves permissions."))
+                        step(L("2. Copilot loads extensions only when experimental features and extensions are on for that Copilot folder (some organizations disable extensions; nothing here bypasses that). Use Enable Observer Support… above (asks first; quit Copilot Desktop and every Copilot CLI session before confirming), or turn them on in Copilot yourself. The Copilot CLI is optional: if you use it, /extensions lists and manages extensions there."))
+                        step(L("3. Reopen Copilot Desktop (or start the Copilot CLI), approve the extension if Copilot asks, and start a new local session (or /clear in the CLI). Sessions that were running before the observer loaded are not observed; they keep using session logs."))
+                        step(L("Agentic Watcher places these files and, only when you confirm it, changes those two settings. It never runs the extension, restarts or launches Copilot, or approves prompts for you. The observer only writes private, bounded, hashed metadata to a folder of this app; it never answers questions or approves permissions."))
                         if let url = Self.guideURL {
                             Link(L("Open the setup guide (GitHub)"), destination: url)
                                 .font(.system(size: 10.5))
@@ -118,7 +123,7 @@ struct PetObserverSection: View {
             .disabled(working)
             HStack(spacing: 10) {
                 Button(L("Choose Copilot Folder…")) { deployment.chooseCopilotFolder() }
-                    .help(L("Only for placing the observer, for example when COPILOT_HOME is set only in your shell. Stored in Agentic Watcher; no Copilot CLI setting changes."))
+                    .help(L("Only for placing the observer and checking its settings, for example when COPILOT_HOME is set only in your shell. Stored in Agentic Watcher; choosing it changes no Copilot setting."))
                 if placement.chosenHome != nil {
                     Button(L("Use Default Folder")) { deployment.perform(.chooseHome(nil)) }
                         .help(L("Forgets the chosen folder: COPILOT_HOME if this app can see it, otherwise ~/.copilot."))
@@ -138,8 +143,8 @@ struct PetObserverSection: View {
             .accessibilityHint(L("Turning this off stops automatic placement of the observer files. Use Remove to delete an installed copy."))
             DisclosureGroup(isExpanded: $showsFolderHelp) {
                 step(L("Agentic Watcher uses the folder chosen here, otherwise COPILOT_HOME when this app can see it, otherwise ~/.copilot. A COPILOT_HOME set only in your shell profile is invisible to an app opened from Finder, and Agentic Watcher never reads shell files: choose that folder here instead."))
-                step(L("The chosen folder is used only to place the extension. Session monitoring still reads ~/.copilot only, so sessions of another Copilot folder show as connected elsewhere and keep using what Agentic Watcher can see."))
-                step(L("Placing files never changes Copilot CLI settings, experimental mode, folder trust, extension-launch approval or organization policies; the Copilot CLI and you stay in control of loading it."))
+                step(L("The chosen folder is used only to place the extension and for its settings.json (read, and changed only when you confirm Enable Observer Support…). Session monitoring still reads ~/.copilot only, so sessions of another Copilot folder show as connected elsewhere and keep using what Agentic Watcher can see."))
+                step(L("Placing files never changes Copilot settings, experimental mode, folder trust, extension-launch approval or organization policies. Only Enable Observer Support…, after you confirm it, turns on experimental features and extensions; Copilot and you stay in control of loading and approving the extension."))
             } label: {
                 Text(L("About the Copilot folder"))
                     .font(.system(size: 10.5))

@@ -9,9 +9,12 @@ struct CopilotAgentsMonitoringApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        // AppKit owns the only presentation. No launch window or second panel.
+        // AppKit owns the panel (status item + popover). The native Settings
+        // window, when macOS shows it, is a localized Getting Started & Help
+        // guide; it shares the observer setup controller and creates no second
+        // model, collector or panel.
         Settings {
-            EmptyView()
+            GettingStartedHelpView()
         }
     }
 }

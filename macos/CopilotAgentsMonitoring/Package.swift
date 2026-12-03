@@ -12,9 +12,17 @@
 // Sources/CAMCore/Pets/PetNativeFeed.swift). A packaged app bundles that
 // extension's files and copies them, locally and without running them, into
 // the Copilot CLI's user extension folder (once; explicit update/remove;
-// existing or changed copies are never touched; Copilot CLI settings, trust
-// and launch approval stay with the user; see
-// Sources/CAMCore/Pets/CopilotObserverDeployment.swift). Networking has two narrow manual exceptions: a single
+// existing or changed copies are never touched; placement leaves Copilot
+// settings, trust and launch approval with the user; see
+// Sources/CAMCore/Pets/CopilotObserverDeployment.swift). The one exception to
+// "never writes Copilot configuration" is the explicit, consent-gated
+// "Enable Observer Support…" action: after a native confirmation naming the
+// file and keys, a narrow byte edit sets `experimental` and
+// `extensions.enabled` to true in that Copilot folder's existing
+// settings.json, preserving everything else (no backup, no creation; read-only
+// readiness checks otherwise; see Sources/CAMCore/Pets/CopilotObserverSettings.swift).
+// The native Settings window shows a localized Getting Started & Help guide
+// (no second model or collector). Networking has two narrow manual exceptions: a single
 // HTTPS GET of the public models.dev price catalog, only when the user presses
 // "Refresh" on the Tokens tab's fallback-prices card (no automatic, startup or
 // background requests; no session/model IDs, prompts or usage data are sent; see

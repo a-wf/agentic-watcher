@@ -2,12 +2,50 @@ import AppKit
 import CAMCore
 import Foundation
 
+/// The user's answer to the "Enable Observer Support…" confirmation.
+enum CopilotObserverSettingsConfirmationAnswer: Equatable {
+    /// Cancel: nothing is written.
+    case cancelled
+    /// Confirmed, but without confirming that Copilot is quit: nothing is written.
+    case confirmedWithoutQuitting
+    case confirmed
+}
+
+/// What the confirmation dialog shows (exact file and changes).
+struct CopilotObserverSettingsConfirmation: Equatable {
+    /// Absolute path of the exact `settings.json` (data, never translated).
+    let settingsPath: String
+    let changesExperimental: Bool
+    let changesExtensions: Bool
+
+    /// The exact edit scope shown, and the only one `enable` may apply.
+    var changes: CopilotObserverSettingsChanges {
+        CopilotObserverSettingsChanges(experimental: changesExperimental, extensions: changesExtensions)
+    }
+}
+
+/// The latest explicit "Enable Observer Support…" result.
+enum CopilotObserverSettingsActionResult: Equatable {
+    case outcome(CopilotObserverSettingsOutcome)
+    /// The dialog was confirmed without confirming that Copilot is quit.
+    case notConfirmed
+    /// The Copilot folder changed while the dialog was open.
+    case folderChanged
+}
+
 /// Runs the bundled observer placement (`CopilotObserverDeployer`) off the
 /// main thread: once at launch (automatic setup) and on the Pets page's
 /// explicit actions. No polling and no prompts: a failed attempt is retried
-/// at the next launch or with "Try Again". It only places files; it never
-/// runs the extension or changes anything in the Copilot CLI, so whether the
+/// at the next launch or with "Try Again". Placement only places files; it
+/// never runs the extension or changes Copilot settings, so whether the
 /// observer is *connected* stays `PetObserverStatus`'s job (feed evidence).
+///
+/// Separately, it reads (never writes) the Copilot folder's `settings.json`
+/// readiness after each placement pass and on "Check Again", and runs the
+/// explicit, user-confirmed "Enable Observer Support…" change
+/// (`CopilotObserverSettings`) for exactly the folder shown in the dialog.
+/// All of these run one at a time (`isWorking`), off the main thread. There
+/// is no automatic write, startup prompt, restart, launch or approval.
 @MainActor
 final class CopilotObserverDeploymentController: ObservableObject {
     static let shared = CopilotObserverDeploymentController()
@@ -15,12 +53,28 @@ final class CopilotObserverDeploymentController: ObservableObject {
     @Published private(set) var status = CopilotObserverDeploymentStatus.checking
     /// An action is running (buttons are disabled meanwhile).
     @Published private(set) var isWorking = false
+    /// Read-only readiness of `<status.homePath>/settings.json` (nil until
+    /// the first pass). Configuration only: never a connection.
+    @Published private(set) var settingsReport: CopilotObserverSettingsReport?
+    /// The latest explicit settings action, for the folder still shown.
+    @Published private(set) var settingsAction: CopilotObserverSettingsActionResult?
 
     private let deployer: CopilotObserverDeployer
+    private let settings: CopilotObserverSettings
+    private let confirmSettingsChange: @MainActor (CopilotObserverSettingsConfirmation) -> CopilotObserverSettingsConfirmationAnswer
     private var started = false
 
-    init(deployer: CopilotObserverDeployer = .forThisApp(payloadDirectory: CopilotObserverDeploymentController.bundledPayload)) {
+    /// `settings` and `confirm` are test seams (disposable folders; a
+    /// scripted answer instead of the modal dialog).
+    init(
+        deployer: CopilotObserverDeployer = .forThisApp(payloadDirectory: CopilotObserverDeploymentController.bundledPayload),
+        settings: CopilotObserverSettings = CopilotObserverSettings(),
+        confirm: @escaping @MainActor (CopilotObserverSettingsConfirmation) -> CopilotObserverSettingsConfirmationAnswer
+            = CopilotObserverDeploymentController.presentSettingsConfirmation
+    ) {
         self.deployer = deployer
+        self.settings = settings
+        self.confirmSettingsChange = confirm
     }
 
     /// The payload of a packaged `.app` only; nil for `swift run` and other
@@ -43,13 +97,99 @@ final class CopilotObserverDeploymentController: ObservableObject {
         guard !isWorking else { return }
         isWorking = true
         let deployer = deployer
+        let settings = settings
         Task.detached(priority: .utility) {
             let result = deployer.run(action)
+            // Read-only, for the folder placement just resolved.
+            let report = settings.inspect(homePath: result.homePath)
             await MainActor.run {
+                if result.homePath != self.status.homePath { self.settingsAction = nil }
                 self.status = result
+                self.settingsReport = report
                 self.isWorking = false
             }
         }
+    }
+
+    /// "Check Again": re-reads `settings.json` of the folder shown (read-only).
+    func recheckSettings() {
+        guard !isWorking else { return }
+        isWorking = true
+        let settings = settings
+        let home = status.homePath
+        Task.detached(priority: .utility) {
+            let report = settings.inspect(homePath: home)
+            await MainActor.run {
+                if home == self.status.homePath { self.settingsReport = report }
+                self.isWorking = false
+            }
+        }
+    }
+
+    /// "Enable Observer Support…": asks for explicit consent naming the
+    /// exact file and the exact edits, then (only if confirmed, including
+    /// that Copilot is quit) updates exactly that file off the main thread,
+    /// within exactly the confirmed edits (fixed before the dialog and never
+    /// widened: if more is needed by then, nothing is written). Cancel
+    /// writes nothing. Bound to the folder shown in the dialog: if it changed
+    /// meanwhile, nothing is written.
+    func enableObserverSupport() {
+        guard !isWorking, let report = settingsReport, let needed = report.neededChanges, !needed.isEmpty,
+              let home = status.homePath, report.homePath == home, let path = report.settingsPath
+        else { return }
+        let request = CopilotObserverSettingsConfirmation(
+            settingsPath: path, changesExperimental: needed.experimental, changesExtensions: needed.extensions
+        )
+        let confirmed = request.changes
+        let answer = confirmSettingsChange(request)
+        switch answer {
+        case .cancelled:
+            return
+        case .confirmedWithoutQuitting:
+            settingsAction = .notConfirmed
+            return
+        case .confirmed:
+            break
+        }
+        // The dialog is modal: a placement pass may have finished meanwhile.
+        guard !isWorking, status.homePath == home else {
+            settingsAction = .folderChanged
+            return
+        }
+        isWorking = true
+        settingsAction = nil
+        let settings = settings
+        Task.detached(priority: .utility) {
+            let result = settings.enable(homePath: home, confirmed: confirmed)
+            await MainActor.run {
+                if home == self.status.homePath {
+                    self.settingsReport = result.report
+                    self.settingsAction = .outcome(result.outcome)
+                }
+                self.isWorking = false
+            }
+        }
+    }
+
+    /// The native confirmation. Return does not confirm (Cancel is the
+    /// default button); the change also needs the "quit" checkbox.
+    static func presentSettingsConfirmation(
+        _ request: CopilotObserverSettingsConfirmation
+    ) -> CopilotObserverSettingsConfirmationAnswer {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L("Enable Observer Support in your Copilot settings?")
+        alert.informativeText = request.message
+        let confirm = alert.addButton(withTitle: L("Update settings.json"))
+        let cancel = alert.addButton(withTitle: L("Cancel"))
+        confirm.keyEquivalent = ""
+        cancel.keyEquivalent = "\r"
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = L("I have quit Copilot Desktop and every Copilot CLI session")
+        alert.suppressionButton?.state = .off
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return .cancelled }
+        return alert.suppressionButton?.state == .on ? .confirmed : .confirmedWithoutQuitting
     }
 
     /// A Watcher-only choice of the Copilot CLI folder (for a COPILOT_HOME
@@ -63,7 +203,7 @@ final class CopilotObserverDeploymentController: ObservableObject {
         panel.canCreateDirectories = false
         panel.resolvesAliases = false
         panel.showsHiddenFiles = true
-        panel.message = L("Choose your Copilot CLI folder (the one your COPILOT_HOME points to). Agentic Watcher uses it only to place the observer extension; it changes no Copilot CLI setting.")
+        panel.message = L("Choose your Copilot folder (the one your COPILOT_HOME points to). Agentic Watcher uses it only to place the observer extension and to read its settings.json; choosing it changes no Copilot setting.")
         panel.prompt = L("Use This Folder")
         if let current = status.homePath {
             panel.directoryURL = URL(fileURLWithPath: current, isDirectory: true)
@@ -121,11 +261,11 @@ extension CopilotObserverDeploymentStatus {
         case .payloadInvalid:
             return L("The observer files bundled with this app failed verification, so nothing was placed. Reinstall Agentic Watcher.")
         case .homeMissing:
-            return L("No Copilot CLI folder was found at {0}. Run the Copilot CLI once (or choose its folder below), then press Try Again.", home)
+            return L("No Copilot folder was found at {0}. Agentic Watcher does not create it: once Copilot has created it (or after you choose its folder below), press Try Again.", home)
         case .folderRefused(let problem):
             return L("{0} cannot be used ({1}). Nothing was placed, and Agentic Watcher does not fall back to another folder.", home, Self.text(problem))
         case .installed:
-            return L("The observer files are in {0}. Installed files are not a connection: the Copilot CLI loads them only if extensions are enabled for your CLI version (they are experimental; some organizations disable them) and you accept its folder-trust and extension-launch prompts yourself; then start a new session. The Observer line above reports live feeds on their own evidence and cannot tell which copy of the observer sent them. Agentic Watcher never runs the extension.", target)
+            return L("The observer files are in {0}. Installed files are not a connection: Copilot loads them only when experimental features and extensions are on for this Copilot folder (some organizations disable extensions), in a new local session (Copilot CLI, or Copilot Desktop when its local sessions use the same folder), after any extension prompt is approved. The Observer line above reports live feeds on their own evidence and cannot tell which copy of the observer sent them. Agentic Watcher never runs the extension.", target)
         case .newerInstalled:
             return L("Revision {0} in {1} is newer than this app's revision {2}; it is left unchanged (never downgraded).",
                      installedRevision.map { "\($0)" } ?? "?", target, bundledRevision.map { "\($0)" } ?? "?")
@@ -208,5 +348,115 @@ extension CopilotObserverDeploymentStatus {
         case .accountHome: return L("your home folder could not be determined")
         case .tooManyKept: return L("too many kept folders are waiting in Agentic Watcher's data folder; review them with Show Kept Copies")
         }
+    }
+}
+
+// MARK: - Settings readiness presentation (English source text; translated with `L`)
+
+extension CopilotObserverSettingsReport {
+    /// Short state name. Configuration only: never a connection.
+    var title: String {
+        switch readiness {
+        case .enabled: return L("On in settings.json")
+        case .needsChange: return L("Off in settings.json")
+        case .refused(.fileMissing): return L("No settings.json yet")
+        case .refused(.folderMissing): return L("Copilot folder not found")
+        case .refused(.folderUnknown): return L("Copilot folder not known yet")
+        case .refused: return L("settings.json not usable")
+        }
+    }
+
+    /// One or two plain sentences; the path is data and never translated.
+    var detail: String {
+        let file = settingsPath ?? "~/.copilot/settings.json"
+        switch readiness {
+        case .enabled:
+            return L("Experimental features and extensions are on in {0}. That is configuration, not a connection: Copilot loads the observer only in a new local session, after any extension prompt is approved.", file)
+        case .needsChange:
+            return L("In {0}: experimental features {1}, extensions {2}. Copilot loads extensions only when both are on. Enable Observer Support… can turn them on after you confirm; you can also turn them on in Copilot yourself.",
+                     file, experimentalEnabled ? L("on") : L("off"), extensionsEnabled ? L("on") : L("off"))
+        case .refused(.folderUnknown):
+            return L("Agentic Watcher has not determined the Copilot folder yet. Nothing is read or changed until it has.")
+        case .refused(.fileMissing), .refused(.folderMissing):
+            return L("{0} does not exist. Agentic Watcher never creates it. Once Copilot has created its settings file, press Check Again; you can also turn on experimental features and extensions in Copilot yourself.", file)
+        case .refused(let problem):
+            return L("{0} is left exactly as it is ({1}). Agentic Watcher does not repair it; you can turn on experimental features and extensions in Copilot yourself.", file, Self.text(problem))
+        }
+    }
+
+    /// Shown only when some extensions are individually disabled (no IDs).
+    var disabledExtensionsNote: String? {
+        guard hasIndividuallyDisabledExtensions else { return nil }
+        return L("Some extensions are individually disabled in this file. Those choices are kept: if the Agentic Watcher observer is one of them, turn it on again in Copilot's extension list yourself.")
+    }
+
+    static func text(_ problem: CopilotObserverSettingsProblem) -> String {
+        switch problem {
+        case .folderUnknown: return L("the Copilot folder is not known yet")
+        case .invalidPath: return L("not a plain absolute folder path")
+        case .folderMissing: return L("the Copilot folder does not exist")
+        case .folderNotUsable: return L("the Copilot folder is a symbolic link, not yours, writable by others or unreadable")
+        case .fileMissing: return L("settings.json does not exist")
+        case .symbolicLink: return L("settings.json is a symbolic link")
+        case .notRegularFile: return L("settings.json is not a regular file")
+        case .hardLinked: return L("settings.json has more than one hard link")
+        case .notOwned: return L("settings.json is not owned by you")
+        case .writableByOthers: return L("other users can write to settings.json")
+        case .readOnly: return L("settings.json is read-only")
+        case .tooLarge: return L("settings.json is larger than 1 MB")
+        case .unreadable: return L("settings.json could not be read")
+        case .malformed: return L("settings.json is not plain JSON, for example it contains comments")
+        case .duplicateKey: return L("settings.json repeats a key")
+        case .unexpectedType: return L("a related setting in settings.json has an unexpected type")
+        case .changed: return L("settings.json or its folder changed meanwhile")
+        case .writeFailed: return L("the updated file could not be written")
+        }
+    }
+}
+
+extension CopilotObserverSettingsActionResult {
+    /// The latest action's result. "Configured" is never "running".
+    var text: String {
+        switch self {
+        case .outcome(.alreadyEnabled):
+            return L("Already on: nothing was written. Observer support is configured, which does not mean the observer is running.")
+        case .outcome(.updated):
+            return L("settings.json was updated. Observer support is configured, not running: reopen Copilot Desktop (or start the Copilot CLI), approve the extension if Copilot asks, then start a new local session. Only a live feed on the Observer line shows a connection.")
+        case .outcome(.refused(.changed)):
+            return L("Nothing was changed: settings.json or its folder changed meanwhile. Press Check Again, then confirm the changes shown.")
+        case .outcome(.refused(let problem)):
+            return L("Nothing was changed ({0}).", CopilotObserverSettingsReport.text(problem))
+        case .outcome(.conflict(let kept)):
+            return L("Another program changed settings.json while it was being updated. Agentic Watcher overwrote and deleted neither version: settings.json stays as it is now, and the other version is kept at {0}. Compare them, keep what you need and delete the extra file yourself, then press Check Again.", kept)
+        case .notConfirmed:
+            return L("Nothing was changed: tick the confirmation that Copilot Desktop and every Copilot CLI session are quit, then try again.")
+        case .folderChanged:
+            return L("Nothing was changed: the Copilot folder changed while the dialog was open. Check the folder, then try again.")
+        }
+    }
+
+    var isSuccess: Bool {
+        switch self {
+        case .outcome(.alreadyEnabled), .outcome(.updated): return true
+        default: return false
+        }
+    }
+}
+
+extension CopilotObserverSettingsConfirmation {
+    /// The dialog's informative text: exact file, exact keys, global effects
+    /// and what is never done. The path is data.
+    var message: String {
+        var lines = [L("Agentic Watcher will edit only this file:"), settingsPath, ""]
+        if changesExperimental {
+            lines.append(L("• Sets \"experimental\": true. This turns on Copilot's experimental features for every Copilot session that uses this folder, not only for the observer."))
+        }
+        if changesExtensions {
+            lines.append(L("• Sets \"enabled\": true inside \"extensions\". Every other installed extension also becomes eligible to load, still subject to Copilot's own approval prompts and your organization's policies."))
+        }
+        lines.append(L("Everything else in the file stays exactly as it is, including individually disabled extensions, trust and permissions. No file is created and no backup is kept. Agentic Watcher does not restart, launch or approve anything, and changes nothing if the file changes meanwhile."))
+        lines.append("")
+        lines.append(L("First quit Copilot Desktop and every Copilot CLI session, so they cannot write the file at the same time. Afterwards reopen Copilot, approve the extension if asked, and start a new local session. To undo, set these values back yourself, in the file or in Copilot's own settings where available."))
+        return lines.joined(separator: "\n")
     }
 }
