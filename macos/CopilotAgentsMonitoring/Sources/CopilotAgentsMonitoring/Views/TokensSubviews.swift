@@ -643,6 +643,139 @@ struct TokensSessionsView: View {
     }
 }
 
+// MARK: - Live observer preview
+
+/// Partial live usage preview from the native observer, for currently
+/// observed, exactly matched sessions only (`NativeUsagePreview`). A
+/// separate card: never a component of the usage-record totals, billing,
+/// history or cost, and never a currency amount. Unknown values are shown
+/// as unknown, never zero.
+struct LiveObserverPreviewCard: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
+    let sessions: [SessionSnapshot]
+    static let limit = 8
+
+    /// Any session of the snapshot carries a preview with something to show.
+    static func hasPreview(_ sessions: [SessionSnapshot]) -> Bool {
+        sessions.contains { $0.observer?.usage?.hasData == true }
+    }
+
+    /// Currently observed sessions with a preview (newest connection first).
+    static func rows(_ sessions: [SessionSnapshot], now: Date) -> [(session: SessionSnapshot, usage: NativeUsagePreview)] {
+        let rows = sessions.compactMap { session -> (session: SessionSnapshot, usage: NativeUsagePreview)? in
+            // Both the activity feeds and the usage document must still be
+            // fresh at display time (each on its own heartbeat).
+            guard let usage = session.observer?.currentUsage(now: now), usage.hasData else { return nil }
+            return (session, usage)
+        }
+        return Array(rows.sorted { lhs, rhs in
+            lhs.usage.since != rhs.usage.since ? lhs.usage.since > rhs.usage.since : lhs.session.key < rhs.session.key
+        }.prefix(limit))
+    }
+
+    var body: some View {
+        // 5 s cadence plus a redraw just after each preview's own deadline
+        // (activity feeds and usage document), so no expired figures stay.
+        TimelineView(ObserverDeadlineSchedule(
+            period: 5, deadlines: sessions.compactMap { $0.observer?.usageValidUntil }
+        )) { context in
+            let rows = Self.rows(sessions, now: context.date)
+            Card {
+                VStack(alignment: .leading, spacing: 8) {
+                    SectionTitle(text: L("Live observer preview"), trailing: L("partial"))
+                    Text(L("Observed since observer connected • partial. Not included in the totals, billing or history, and never a cost: only the model calls a connected observer saw for this session (sub-agent calls may be included). Calls before it connected or while it was disconnected are missing."))
+                        .font(.system(size: 10, design: .rounded))
+                        .foregroundStyle(Theme.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if rows.isEmpty {
+                        // Only previews whose report expired get here (the
+                        // card needs one in the snapshot): say that, not
+                        // whether an observer is connected.
+                        Text(L("No current usage preview: the latest report is no longer fresh."))
+                            .font(.system(size: 10.5, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    ForEach(Array(rows.enumerated()), id: \.element.session.id) { index, row in
+                        if index > 0 { Divider().overlay(Theme.stroke) }
+                        sessionPreview(row.session, row.usage, now: context.date)
+                    }
+                }
+            }
+        }
+    }
+
+    private func sessionPreview(_ session: SessionSnapshot, _ usage: NativeUsagePreview, now: Date) -> some View {
+        let name = session.resolvedTitle?.text ?? Format.shortKey(session.key)
+        // `calls` are the counted calls; dropped ones are observed but not
+        // counted and are flagged below.
+        let window = L("Since observer connected {0} · {1} counted", Format.relative(usage.since, now: now), TokenFormat.calls(usage.calls))
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: name)
+                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(L("{0}\nName source: {1}", session.key, session.resolvedTitle.map { LD($0.source.displayName) } ?? L("session ID")))
+            Text(verbatim: window)
+                .font(.system(size: 10.5, design: .rounded))
+                .foregroundStyle(Theme.textSecondary)
+            if usage.calls > 0 {
+                previewRow(L("Input (incl. cache)"), usage.input)
+                previewRow(L("Cache read (part of input)"), usage.cacheRead, indent: true)
+                previewRow(L("Cache write (part of input)"), usage.cacheWrite, indent: true)
+                previewRow(L("Output (incl. reasoning)"), usage.output)
+                previewRow(L("Reasoning (part of output)"), usage.reasoning, indent: true)
+            } else {
+                // Dropped-only previews still show the warning below.
+                Text(L("No model calls counted since the observer connected."))
+                    .font(.system(size: 10.5, design: .rounded))
+                    .foregroundStyle(Theme.textTertiary)
+            }
+            if usage.dropped {
+                Label(L("Some observed calls could not be counted."), systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 10, design: .rounded))
+                    .foregroundStyle(Theme.warning)
+            }
+            if let context = usage.context {
+                contextRow(context, now: now)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func previewRow(_ label: String, _ value: Int64?, indent: Bool = false) -> some View {
+        HStack {
+            Text(verbatim: label)
+                .font(.system(size: 10.5, design: .rounded))
+                .foregroundStyle(indent ? Theme.textTertiary : Theme.textSecondary)
+            Spacer()
+            Text(verbatim: value.map(TokenFormat.grouped) ?? L("unknown"))
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(value == nil ? Theme.textTertiary : Theme.textPrimary)
+        }
+        .padding(.leading, indent ? 12 : 0)
+    }
+
+    private func contextRow(_ context: NativeUsagePreview.ContextWindow, now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(L("Context window (latest report)"))
+                    .font(.system(size: 10.5, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+                Spacer()
+                Text(verbatim: L("{0} of {1}", TokenFormat.grouped(context.currentTokens), TokenFormat.grouped(context.tokenLimit)))
+                    .font(.system(size: 10.5, design: .monospaced))
+            }
+            if let fraction = context.fraction {
+                ShareBar(fraction: fraction, tint: fraction >= 0.9 ? Theme.warning : Theme.open, height: 3)
+            }
+            Text(verbatim: L("Current size reported {0}; not cumulative and not billed.", Format.relative(context.reportedAt, now: now)))
+                .font(.system(size: 9.5, design: .rounded))
+                .foregroundStyle(Theme.textTertiary)
+        }
+        .padding(.top, 2)
+    }
+}
+
 // MARK: - Tools
 
 struct TokensToolsView: View {

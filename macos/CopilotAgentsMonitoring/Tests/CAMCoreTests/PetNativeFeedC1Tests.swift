@@ -42,6 +42,32 @@ final class PetNativeFeedC1Tests: XCTestCase {
         return url
     }
 
+    private func usageDocument(
+        _ root: FileIdentity, key: String? = nil, writer id: String? = nil, generation: Int = 1,
+        seq: Int = 1, heartbeat: Int64? = nil, since: Int64? = nil, input: Int = 1_000
+    ) -> [String: Any] {
+        [
+            "format": "agentic-watcher-native-usage", "version": 1, "writer": id ?? writer,
+            "generation": generation, "seq": seq, "heartbeatAt": heartbeat ?? ms,
+            "home": PetNativeFeed.homeDigest(root),
+            "session": PetNativeFeed.sessionDigest(root, sessionKey: key ?? session),
+            "usage": [
+                "since": since ?? ms, "calls": 2, "dropped": true, "input": input, "output": 200,
+                "cacheRead": 40, "cacheWrite": NSNull(), "reasoning": 25,
+                "context": ["current": 3_000, "limit": 4_000, "at": since ?? ms] as [String: Any],
+            ] as [String: Any],
+        ]
+    }
+
+    @discardableResult
+    private func installUsage(_ object: [String: Any], in dir: URL, named id: String? = nil) throws -> URL {
+        let name = try id ?? XCTUnwrap(object["writer"] as? String)
+        let url = dir.appendingPathComponent("usage-\(name).json")
+        try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]).write(to: url, options: .atomic)
+        XCTAssertEqual(chmod(url.path, 0o600), 0)
+        return url
+    }
+
     private func privateFeed(_ home: SyntheticHome) throws -> URL {
         let feed = try home.directory("aggregate-store/NativeFeed")
         XCTAssertEqual(chmod(feed.path, 0o700), 0)
@@ -254,6 +280,339 @@ final class PetNativeFeedC1Tests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(marks.rootIdle).timeIntervalSince(start), 0.010, accuracy: 0.0001)
     }
 
+    func testBrokenUsageSidecarsNeverChangeMatchedActivityOrItsCounters() throws {
+        let home = try SyntheticHome()
+        let id = try identity(home.path(".copilot/session-state"))
+        let wrongHome = try identity(home.url)
+        let feed = try privateFeed(home)
+        var progress = PetNativeFeedProgress()
+        func read() -> PetNativeFeed.Result {
+            PetNativeFeed.read(directory: feed, rootIdentity: id, sessionKeys: [session], now: start, progress: &progress)
+        }
+        _ = try install(document(id, generation: 4, seq: 20), in: feed)
+        let baseline = read()
+        XCTAssertEqual(baseline.status.liveSessions, 1)
+        func expectNoUsage(_ reason: String, line: UInt = #line) {
+            let pass = read()
+            XCTAssertTrue(pass.usage.isEmpty, reason, line: line)
+            XCTAssertEqual(pass.sessions[session]?.rootWork, start, reason, line: line)
+            XCTAssertEqual(pass.status, baseline.status, reason, line: line)
+        }
+        let good = usageDocument(id, generation: 4, seq: 10)
+        let sidecar = try installUsage(good, in: feed)
+        XCTAssertEqual(read().usage[session]?.input, 1_000, "a fresh sidecar can lag the activity write")
+        XCTAssertEqual(read().usage[session]?.calls, 2, "re-reading identical bytes does not double-count")
+        let otherWriter = String(repeating: "b", count: 32)
+        for (reason, bad) in [
+            ("wrong writer", usageDocument(id, writer: otherWriter, generation: 4, seq: 11)),
+            ("wrong session", usageDocument(id, key: "another-session", generation: 4, seq: 11)),
+            ("wrong home", usageDocument(wrongHome, generation: 4, seq: 11)),
+            ("wrong generation", usageDocument(id, generation: 5, seq: 11)),
+            ("rollback", usageDocument(id, generation: 4, seq: 9)),
+            ("same-position rewrite", usageDocument(id, generation: 4, seq: 10, input: 2_000)),
+            ("stale", usageDocument(id, generation: 4, seq: 11, heartbeat: ms - 30_001, since: ms - 31_000)),
+            ("future heartbeat", usageDocument(id, generation: 4, seq: 12, heartbeat: ms + 121_000)),
+            ("outside token bounds", usageDocument(id, generation: 4, seq: 13, input: 1_000_000_000_001)),
+        ] {
+            _ = try installUsage(bad, in: feed, named: writer)
+            expectNoUsage(reason)
+        }
+
+        var numeric = usageDocument(id, generation: 4, seq: 14)
+        var values = try XCTUnwrap(numeric["usage"] as? [String: Any])
+        values["calls"] = 1_000_001
+        numeric["usage"] = values
+        _ = try installUsage(numeric, in: feed)
+        expectNoUsage("outside call bounds")
+        values["calls"] = 2
+        values["output"] = false
+        numeric["usage"] = values
+        _ = try installUsage(numeric, in: feed)
+        expectNoUsage("boolean instead of a numeric token count")
+        values["output"] = 200
+        values["model"] = "PRIVATE_MODEL_CANARY"
+        numeric["usage"] = values
+        _ = try installUsage(numeric, in: feed)
+        expectNoUsage("unallowlisted payload field")
+
+        let renewed = usageDocument(id, generation: 4, seq: 15)
+        _ = try installUsage(renewed, in: feed)
+        let bytes = try Data(contentsOf: sidecar)
+        let duplicate = String(decoding: bytes, as: UTF8.self)
+            .replacingOccurrences(of: "\"calls\":2", with: "\"calls\":2,\"cal\\u006cs\":2")
+        XCTAssertNotEqual(Data(duplicate.utf8), bytes)
+        for (reason, badBytes) in [
+            ("nested duplicate key", Data(duplicate.utf8)), ("malformed JSON", Data("{".utf8)),
+            ("oversize valid JSON", bytes + Data(repeating: 0x20, count: 4_096)),
+        ] {
+            try badBytes.write(to: sidecar)
+            expectNoUsage(reason)
+        }
+        _ = try installUsage(renewed, in: feed, named: otherWriter)
+        try FileManager.default.removeItem(at: sidecar)
+        expectNoUsage("only the exact writer's filename can join")
+        _ = try installUsage(renewed, in: feed)
+        XCTAssertEqual(chmod(sidecar.path, 0o640), 0)
+        expectNoUsage("sidecar must be private")
+        XCTAssertEqual(chmod(sidecar.path, 0o600), 0)
+        let extraLink = home.path("extra-sidecar-link")
+        try FileManager.default.linkItem(at: sidecar, to: extraLink)
+        expectNoUsage("hard-linked sidecar")
+        try FileManager.default.removeItem(at: sidecar)
+        try FileManager.default.createSymbolicLink(at: sidecar, withDestinationURL: extraLink)
+        expectNoUsage("symlinked sidecar")
+        try FileManager.default.removeItem(at: sidecar)
+        try FileManager.default.removeItem(at: extraLink)
+        _ = try installUsage(renewed, in: feed)
+        XCTAssertEqual(read().usage[session]?.input, 1_000, "failures do not stop a later valid preview")
+    }
+
+    func testUsageChoosesMostRecentConnectionNotLatestHeartbeatAndCannotCarryAcrossGeneration() throws {
+        let home = try SyntheticHome()
+        let id = try identity(home.path(".copilot/session-state"))
+        let feed = try privateFeed(home)
+        let newer = String(repeating: "b", count: 32)
+        var progress = PetNativeFeedProgress()
+        func read(at time: TimeInterval = 10) -> PetNativeFeed.Result {
+            PetNativeFeed.read(
+                directory: feed, rootIdentity: id, sessionKeys: [session], now: start.addingTimeInterval(time),
+                progress: &progress
+            )
+        }
+        let oldFeed = try install(document(id, heartbeat: ms + 9_000), in: feed)
+        _ = try install(document(id, writer: newer, heartbeat: ms + 7_000), in: feed)
+        _ = try installUsage(usageDocument(id, heartbeat: ms + 9_000), in: feed)
+        var latest = usageDocument(id, writer: newer, heartbeat: ms + 7_000, since: ms + 5_000, input: 500)
+        var counts = try XCTUnwrap(latest["usage"] as? [String: Any])
+        counts["context"] = ["current": 100, "limit": 0, "at": ms + 5_000]
+        latest["usage"] = counts
+        try installUsage(latest, in: feed)
+
+        let matched = read()
+        let preview = try XCTUnwrap(matched.usage[session])
+        XCTAssertEqual(matched.status.liveSessions, 1)
+        XCTAssertEqual(preview.since, start.addingTimeInterval(5))
+        XCTAssertEqual(preview.input, 500, "never sum concurrent writers or prefer the more recent heartbeat")
+        XCTAssertEqual(preview.output, 200)
+        XCTAssertEqual(preview.calls, 2)
+        XCTAssertNil(preview.cacheWrite)
+        XCTAssertTrue(preview.dropped)
+        XCTAssertNil(preview.context, "malformed latest context does not invalidate good counts")
+
+        try FileManager.default.removeItem(at: oldFeed)
+        let newFeed = try install(document(id, writer: newer, generation: 2, heartbeat: ms + 11_000), in: feed)
+        XCTAssertNil(read(at: 11).usage[session], "the previous generation's preview cannot survive a restart")
+        XCTAssertEqual(read(at: 11).status.liveSessions, 1)
+        var restarted = usageDocument(id, writer: newer, generation: 2, heartbeat: ms + 11_000, since: ms + 11_000)
+        restarted["usage"] = [
+            "since": ms + 11_000, "calls": 0, "dropped": false,
+            "input": NSNull(), "output": NSNull(), "cacheRead": NSNull(), "cacheWrite": NSNull(), "reasoning": NSNull(),
+            "context": ["current": 250, "limit": 1_000, "at": ms + 11_000] as [String: Any],
+        ] as [String: Any]
+        try installUsage(restarted, in: feed)
+        let after = try XCTUnwrap(read(at: 11).usage[session])
+        XCTAssertEqual(after.calls, 0)
+        XCTAssertNil(after.input)
+        XCTAssertEqual(after.context?.currentTokens, 250, "context stands alone and is not cumulative")
+        XCTAssertEqual(after.context?.tokenLimit, 1_000)
+        XCTAssertNil(read(at: 42).usage[session], "a stale activity feed cannot authorize live usage")
+        try FileManager.default.removeItem(at: newFeed)
+        XCTAssertTrue(read(at: 11).usage.isEmpty, "orphan sidecars cannot create a session or preview")
+    }
+
+    func testRefusedSidecarsCannotAdvanceUsageRollbackOrAffectActivity() throws {
+        let home = try SyntheticHome()
+        let id = try identity(home.path(".copilot/session-state"))
+        let feed = try privateFeed(home)
+        var progress = PetNativeFeedProgress()
+        func read() -> PetNativeFeed.Result {
+            PetNativeFeed.read(directory: feed, rootIdentity: id, sessionKeys: [session], now: start, progress: &progress)
+        }
+        _ = try install(document(id, generation: 4, seq: 40), in: feed)
+        try installUsage(usageDocument(id, generation: 4, seq: 1), in: feed)
+        let baseline = read()
+        XCTAssertEqual(baseline.usage[session]?.input, 1_000)
+        XCTAssertEqual(baseline.status.liveSessions, 1)
+
+        for (index, item) in [
+            ("stale", usageDocument(id, generation: 4, seq: 40, heartbeat: ms - 30_001, since: ms - 31_000)),
+            ("future", usageDocument(id, generation: 4, seq: 40, heartbeat: ms + 120_001)),
+            ("mismatched session", usageDocument(id, key: "synthetic-foreign-session", generation: 4, seq: 40)),
+            ("mismatched generation", usageDocument(id, generation: 5, seq: 40)),
+            ("ahead of activity", usageDocument(id, generation: 4, seq: 41)),
+        ].enumerated() {
+            let (reason, rejected) = item
+            try installUsage(rejected, in: feed)
+            let refused = read()
+            XCTAssertNil(refused.usage[session], reason)
+            XCTAssertEqual(refused.status, baseline.status, reason)
+            XCTAssertEqual(refused.sessions[session]?.rootWork, start, reason)
+
+            let input = 10_000 + index
+            try installUsage(usageDocument(id, generation: 4, seq: index + 2, input: input), in: feed)
+            let recovered = read()
+            XCTAssertEqual(recovered.usage[session]?.input, Int64(input), "\(reason) must not advance rollback")
+            XCTAssertEqual(recovered.status, baseline.status, reason)
+        }
+    }
+
+    func testFrozenOverlayExpiresByUsageAndOldestActivityHeartbeatsIndependently() throws {
+        let home = try SyntheticHome()
+        try home.events(session, [event("assistant.turn_start")])
+        let id = try identity(home.path(".copilot/session-state"))
+        let feed = try privateFeed(home)
+        let newer = String(repeating: "b", count: 32)
+        let collector = home.collector(persistent: true)
+        var old = document(id, seq: 10, heartbeat: ms + 2_000)
+        var oldRoot = try XCTUnwrap(old["root"] as? [String: Any])
+        oldRoot["idle"] = ms + 2_000
+        old["root"] = oldRoot
+        _ = try install(old, in: feed)
+        var heartbeatOnly = document(id, writer: newer, seq: 20, heartbeat: ms + 20_000)
+        var newRoot = try XCTUnwrap(heartbeatOnly["root"] as? [String: Any])
+        newRoot["work"] = NSNull()
+        heartbeatOnly["root"] = newRoot
+        _ = try install(heartbeatOnly, in: feed)
+        try installUsage(usageDocument(id, writer: newer, seq: 10), in: feed)
+
+        func snapshot(at offset: TimeInterval) throws -> SessionObserverOverlay {
+            let pass = collector.runPass(now: start.addingTimeInterval(offset)).snapshot
+            let row = try XCTUnwrap(pass.sessions.first(where: { $0.key == session }))
+            XCTAssertEqual(row.mainStatus, .openShutdownNotObserved)
+            XCTAssertEqual(pass.mainSessionsWithoutShutdownSinceLatestOpening, 1)
+            return try XCTUnwrap(row.observer)
+        }
+        let at20 = start.addingTimeInterval(20)
+        let sidecarDeadline = start.addingTimeInterval(30)
+        let activityDeadline = start.addingTimeInterval(32)
+        let justPastSidecar = sidecarDeadline.addingTimeInterval(0.001)
+        let justPastActivity = activityDeadline.addingTimeInterval(0.001)
+        let at33 = start.addingTimeInterval(33)
+        let frozen = try snapshot(at: 20)
+        XCTAssertEqual(frozen.activity(now: at20, freshness: 180), .foregroundIdle(aborted: false))
+        XCTAssertEqual(frozen.validUntil, activityDeadline)
+        XCTAssertEqual(frozen.usageValidUntil, sidecarDeadline)
+        XCTAssertEqual(frozen.currentUsage(now: sidecarDeadline)?.input, 1_000)
+        XCTAssertTrue(frozen.isCurrent(now: justPastSidecar), "both activity heartbeats are still fresh")
+        XCTAssertNil(frozen.currentUsage(now: justPastSidecar), "the lagging sidecar has expired even with fresh activity")
+
+        try installUsage(usageDocument(id, writer: newer, seq: 11, heartbeat: ms + 20_000, input: 2_000), in: feed)
+        let refreshedUsage = try snapshot(at: 20)
+        XCTAssertEqual(refreshedUsage.usageValidUntil, activityDeadline)
+        XCTAssertTrue(refreshedUsage.isCurrent(now: activityDeadline))
+        XCTAssertEqual(refreshedUsage.currentUsage(now: activityDeadline)?.input, 2_000)
+        XCTAssertFalse(refreshedUsage.isCurrent(now: justPastActivity), "the older activity feed contributed the idle mark")
+        XCTAssertNil(refreshedUsage.currentUsage(now: justPastActivity), "fresh usage cannot extend the fused activity lifetime")
+
+        let refreshed = try snapshot(at: 33)
+        XCTAssertTrue(refreshed.isCurrent(now: at33))
+        XCTAssertEqual(refreshed.activity(now: at33, freshness: 180), .working, "rescan falls back to logged work")
+        XCTAssertEqual(refreshed.currentUsage(now: at33)?.input, 2_000, "fresh sidecar survives with its matched feed")
+    }
+
+    func testSessionOverlayFusesScopedActivityWithoutChangingRecordedLifecycleOrBilling() throws {
+        let home = try SyntheticHome()
+        let other = "synthetic-helper-session"
+        let source = try home.events(session, [usageRecord([
+            "apiCallId": "saved-call", "accounting": ["usageId": "saved-usage"],
+            "model": "gpt-5", "inputTokens": 10, "outputTokens": 2,
+            "aiCreditsStatus": "complete", "copilotUsage": ["totalNanoAiu": 2_000_000_000],
+        ])])
+        try home.events(other, [event("assistant.turn_start")])
+        for key in [session, other] {
+            try home.write(".copilot/session-state/\(key)/workspace.yaml", "name: Same synthetic name\n")
+        }
+        let feed = try privateFeed(home)
+        let id = try identity(home.path(".copilot/session-state"))
+        let collector = home.collector(persistent: true)
+        let baseline = collector.runPass(now: start)
+        XCTAssertEqual(baseline.snapshot.mainSessionsWithoutShutdownSinceLatestOpening, 2)
+        let saved = collector.tokenUsage(period: .total, now: start)
+        XCTAssertEqual(saved.totals.calls, 1)
+        XCTAssertEqual(saved.totals.displayedTokens, 12)
+        XCTAssertEqual(saved.cost.billedNanoAiu, 2_000_000_000)
+        let store = try AggregateStore(location: .directory(home.storeURL))
+        let savedRows = try store.recordUsage().map(\.counts)
+        XCTAssertEqual(savedRows.count, 1)
+
+        func activity(
+            _ seq: Int, at second: Int64, idle: Int64? = nil, sessionIdle: Int64? = nil,
+            pending: Bool = false, shutdown: Bool = false, overflow: Bool = false, key: String? = nil
+        ) throws {
+            let at = ms + second * 1000
+            var value = document(id, key: key, seq: seq, heartbeat: at)
+            var root = try XCTUnwrap(value["root"] as? [String: Any])
+            root["work"] = NSNull()
+            if let idle {
+                root["idle"] = ms + idle * 1000
+                root["idleAborted"] = sessionIdle == nil
+            }
+            if let sessionIdle { root["sessionIdle"] = ms + sessionIdle * 1000 }
+            if shutdown { root["shutdown"] = at }
+            value["root"] = root
+            value["overflow"] = overflow
+            if pending { value["input"] = ["pending": 1, "since": ms + 3_000] as [String: Any] }
+            _ = try install(value, in: feed)
+        }
+
+        @discardableResult
+        func check(
+            _ running: Collector, at second: TimeInterval, expects status: SessionObserverActivity?,
+            openChild: Bool = false, usage: Bool = false, line: UInt = #line
+        ) throws -> SessionObserverOverlay? {
+            let now = start.addingTimeInterval(second)
+            let snapshot = running.runPass(now: now).snapshot
+            let row = try XCTUnwrap(snapshot.sessions.first(where: { $0.key == session }), line: line)
+            XCTAssertEqual(row.observer?.activity(now: now, freshness: 180), status, line: line)
+            XCTAssertEqual(row.observer?.usage != nil, usage, line: line)
+            XCTAssertNil(snapshot.sessions.first(where: { $0.key == other })?.observer,
+                         "the same saved title is not a session join", line: line)
+            XCTAssertEqual(row.mainStatus, .openShutdownNotObserved, line: line)
+            XCTAssertEqual(row.invocations.map(\.state), openChild ? [.open] : [], line: line)
+            XCTAssertEqual(snapshot.mainSessionsWithoutShutdownSinceLatestOpening, 2, line: line)
+            XCTAssertEqual(snapshot.openInvocations, openChild ? 1 : 0, line: line)
+            let totals = running.tokenUsage(period: .total, now: now)
+            XCTAssertEqual(totals.totals, saved.totals, line: line)
+            XCTAssertEqual(totals.cost.billedNanoAiu, saved.cost.billedNanoAiu, line: line)
+            XCTAssertEqual(try store.recordUsage().map(\.counts), savedRows, line: line)
+            return row.observer
+        }
+
+        try activity(1, at: 1)
+        let heartbeat = try XCTUnwrap(check(collector, at: 1, expects: .noCurrentActivity))
+        XCTAssertFalse(heartbeat.isCurrent(now: start.addingTimeInterval(32)))
+        try activity(2, at: 2, idle: 2)
+        try installUsage(usageDocument(id, seq: 2, heartbeat: ms + 2_000), in: feed)
+        try check(collector, at: 2, expects: .foregroundIdle(aborted: true), usage: true)
+
+        var child = event("subagent.started", ["toolCallId": "logged-child-call", "agentName": "reviewer"],
+                          timestamp: ISO8601DateFormatter().string(from: start.addingTimeInterval(3)))
+        child["agentId"] = "logged-synthetic-child"
+        try home.append(source, jsonLines([child]))
+        try check(collector, at: 3, expects: .working, openChild: true, usage: true)
+        try activity(3, at: 4, idle: 2, sessionIdle: 4)
+        try check(collector, at: 4, expects: .sessionIdle(aborted: false), openChild: true, usage: true)
+        try activity(4, at: 5, idle: 2, sessionIdle: 4, pending: true)
+        try check(collector, at: 5, expects: .inputRequested, openChild: true, usage: true)
+        try activity(5, at: 6, shutdown: true)
+        try check(collector, at: 6, expects: .shutdownRecorded, openChild: true, usage: true)
+        try Data("{".utf8).write(to: feed.appendingPathComponent("usage-\(writer).json"))
+        try check(collector, at: 7, expects: .shutdownRecorded, openChild: true)
+
+        try activity(6, at: 8, overflow: true)
+        try check(collector, at: 8, expects: nil, openChild: true)
+        try activity(7, at: 9, key: "different-synthetic-session")
+        try check(collector, at: 9, expects: nil, openChild: true)
+        try activity(8, at: 10, idle: 10)
+        try check(collector, at: 10, expects: .working, openChild: true)
+        collector.setNativeFeedEnabled(false)
+        try check(collector, at: 11, expects: nil, openChild: true)
+        collector.setNativeFeedEnabled(true)
+        try check(collector, at: 41, expects: nil, openChild: true)
+        let restarted = home.collector(persistent: true)
+        try check(restarted, at: 41, expects: nil, openChild: true)
+    }
+
     func testNodeWriterMatchesSwiftExactInodeSessionAndAgentDigestThroughCollector() throws {
         let home = try SyntheticHome()
         let other = "another-synthetic-session"
@@ -281,6 +640,10 @@ final class PetNativeFeedC1Tests: XCTestCase {
         w.observe({ type: 'assistant.turn_start', timestamp, data: { message: 'SECRET_CANARY' } });
         w.observe({ type: 'subagent.started', timestamp, agentId: actor,
           data: { toolCallId: 'private-test-call', agentName: 'test-reviewer' } });
+        w.observe({ type: 'assistant.usage', id: 'private-usage-event', timestamp, agentId: actor,
+          data: { inputTokens: 450, outputTokens: 20, cacheReadTokens: 80, reasoningTokens: 5,
+            model: 'PRIVATE_MODEL_CANARY', apiCallId: 'PRIVATE_CALL_CANARY' } });
+        w.observe({ type: 'session.usage_info', timestamp, data: { currentTokens: 3000, tokenLimit: 16000 } });
         if (!w.flush()) process.exitCode = 1;
         """
         let node = Process()
@@ -306,10 +669,22 @@ final class PetNativeFeedC1Tests: XCTestCase {
             XCTAssertFalse(text.contains(canary))
         }
         let liveAt = start.addingTimeInterval(1)
-        let live = collector.runPass(now: liveAt).snapshot.petActivity
+        let snapshot = collector.runPass(now: liveAt).snapshot
+        let live = snapshot.petActivity
         XCTAssertEqual(live.native.liveSessions, 1)
         XCTAssertEqual(live.summary(now: liveAt).leadingPose, .review)
         XCTAssertTrue(live.liveEvents.isEmpty, "a feed join is not a trusted journal append")
+        let preview = try XCTUnwrap(snapshot.sessions.first(where: { $0.key == session })?.observer?.usage)
+        XCTAssertEqual(preview.since, liveAt)
+        XCTAssertEqual(preview.calls, 1)
+        XCTAssertEqual(preview.input, 450)
+        XCTAssertEqual(preview.cacheRead, 80)
+        XCTAssertNil(preview.cacheWrite)
+        XCTAssertEqual(preview.output, 20)
+        XCTAssertEqual(preview.reasoning, 5)
+        XCTAssertEqual(preview.context?.currentTokens, 3_000)
+        XCTAssertEqual(preview.context?.tokenLimit, 16_000)
+        XCTAssertNil(snapshot.sessions.first(where: { $0.key == other })?.observer)
         let staleAt = start.addingTimeInterval(32)
         let fallback = collector.runPass(now: staleAt).snapshot.petActivity
         XCTAssertEqual(fallback.native.staleFeeds, 1)

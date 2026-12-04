@@ -126,10 +126,17 @@ final class MenuBarDailySpendTests: XCTestCase {
             ("Views/PanelView.swift", [("Pin popup", "固定弹窗")]),
             ("Views/CoverageAndSettingsViews.swift", [("Settings", "设置"), ("General", "通用"), ("Language", "语言")]),
             ("Views/VersionUpdatesSection.swift", [("Version & Updates", "版本与更新"), ("Check for Updates", "检查更新")]),
-            ("Views/SessionViews.swift", [("Mark as read", "标记为已读")]),
+            ("Views/SessionViews.swift", [("Mark as read", "标记为已读"), ("Top-level session", "顶层会话")]),
             ("Views/UsageViews.swift", [("Today · diagnostic sources", "今日 · 诊断来源")]),
             ("Views/AccountingViews.swift", [("No usage records retained yet.", "尚未保留任何用量记录。")]),
             ("Views/TokensTabView.swift", [("Models", "模型"), ("Tokens views", "Token 视图")]),
+            ("Views/TokensSubviews.swift", [
+                ("Live observer preview", "观察器实时预览"),
+                ("Context window (latest report)", "上下文窗口（最新报告）"),
+                ("No model calls counted since the observer connected.", "自观察器连接以来未计入任何模型调用。"),
+                ("Some observed calls could not be counted.", "部分观察到的调用无法计入。"),
+                ("No current usage preview: the latest report is no longer fresh.", "当前没有用量预览：最新报告已过期。"),
+            ]),
             ("Views/TokensDetailView.swift", [("Token breakdown", "Token 细分"), ("Coverage & source", "覆盖范围与来源")]),
             ("Pets/PetViews.swift", [("Pets", "宠物"), ("Show origin badges on the pets", "在宠物上显示来源标记")]),
             ("Pets/PetController.swift", [("Check", "检查")]),
@@ -149,6 +156,83 @@ final class MenuBarDailySpendTests: XCTestCase {
                 XCTAssertEqual(L(english), chinese, context)
             }
         }
+        let preview = try String(contentsOf: sources.appendingPathComponent("Views/TokensSubviews.swift"), encoding: .utf8)
+        let counted = "Since observer connected {0} · {1} counted"
+        XCTAssertTrue(preview.contains("L(\(String(reflecting: counted)),"))
+        XCTAssertFalse(preview.contains("Since observer connected {0} · {1} observed"))
+        XCTAssertFalse(preview.contains("No observer is connected right now."),
+                       "an expired usage report says nothing about the observer connection")
+        Localization.language = .english
+        XCTAssertEqual(L(counted, "a moment ago", "0 calls"), "Since observer connected a moment ago · 0 calls counted")
+        Localization.language = .simplifiedChinese
+        XCTAssertEqual(L(counted, "刚刚", "0 次"), "自观察器连接（刚刚）以来 · 已计入 0 次")
+    }
+
+    @MainActor
+    func testLiveUsageCardIncludesDroppedOnlyWarningRowsAndUsesEachSnapshotsDeadline() throws {
+        let connected = now.addingTimeInterval(-25)
+        func session(_ key: String, dropped: Bool, reportAge: TimeInterval = 20) -> SessionSnapshot {
+            SessionSnapshot(
+                key: key, firstEventAt: now, lastEventAt: now, records: 1,
+                latestSelectedModel: nil, models: [], shutdownRecords: 0, lastShutdownAt: nil,
+                invocations: [], perCallUsage: [], summaryUsage: [],
+                subagentSelfReportedTotal: TokenStat(), readState: .caughtUp,
+                observer: SessionObserverOverlay(
+                    heartbeatAt: now, marks: PetSessionActivityMarks(),
+                    usage: NativeUsagePreview(since: connected, calls: 0, dropped: dropped),
+                    usageHeartbeatAt: now.addingTimeInterval(-reportAge)
+                )
+            )
+        }
+        let dropped = session("synthetic-dropped-only", dropped: true)
+        let empty = session("synthetic-without-reports", dropped: false)
+        XCTAssertFalse(LiveObserverPreviewCard.hasPreview([empty]))
+        XCTAssertTrue(LiveObserverPreviewCard.hasPreview([dropped]))
+        let rows = LiveObserverPreviewCard.rows([empty, dropped], now: now)
+        XCTAssertEqual(rows.map(\.session.key), [dropped.key])
+        XCTAssertEqual(rows.first?.usage.dropped, true, "the only row must carry the warning condition")
+        XCTAssertEqual(rows.first?.usage.calls, 0)
+        XCTAssertNil(rows.first?.usage.input)
+
+        func entries(_ sessions: [SessionSnapshot]) -> [Date] {
+            Array(ObserverDeadlineSchedule(
+                period: 5, deadlines: sessions.compactMap { $0.observer?.usageValidUntil }
+            ).entries(from: now, mode: .normal).prefix(5))
+        }
+        let deadline = now.addingTimeInterval(10)
+        let first = entries([dropped])
+        let redraw = try XCTUnwrap(first.first(where: { $0 > deadline }))
+        XCTAssertEqual(redraw, deadline.addingTimeInterval(0.05))
+        XCTAssertEqual(LiveObserverPreviewCard.rows([dropped], now: deadline).count, 1)
+        XCTAssertEqual(dropped.observer?.isCurrent(now: redraw), true)
+        XCTAssertTrue(LiveObserverPreviewCard.rows([dropped], now: redraw).isEmpty,
+                      "a live activity heartbeat must not keep an expired usage row visible")
+
+        let updated = session(dropped.key, dropped: true, reportAge: 17)
+        let replacementTick = now.addingTimeInterval(13).addingTimeInterval(0.05)
+        let replacement = entries([updated])
+        XCTAssertEqual(replacement, [now, now.addingTimeInterval(5), deadline,
+                                     replacementTick, now.addingTimeInterval(15)])
+        XCTAssertEqual(LiveObserverPreviewCard.rows([updated], now: redraw).count, 1,
+                       "a replacement snapshot keeps the row past the old deadline")
+        XCTAssertTrue(LiveObserverPreviewCard.rows([updated], now: replacementTick).isEmpty)
+    }
+
+    func testObserverDeadlineScheduleOrdersExtraTicksAndSkipsPastAndDuplicateEntries() {
+        let atFive = now.addingTimeInterval(5)
+        let atSix = now.addingTimeInterval(6)
+        let earlyDeadline = now.addingTimeInterval(1.2)
+        let schedule = ObserverDeadlineSchedule(period: 5, deadlines: [
+            atSix.addingTimeInterval(-0.05), now.addingTimeInterval(-2), earlyDeadline,
+            atFive.addingTimeInterval(-0.05), earlyDeadline,
+        ])
+        XCTAssertEqual(Array(schedule.entries(from: now, mode: .normal).prefix(5)), [
+            now, earlyDeadline.addingTimeInterval(0.05), atFive, atSix, now.addingTimeInterval(10),
+        ], "past ticks disappear, deadlines interleave with the periodic cadence, and equal ticks occur once")
+        let resumed = now.addingTimeInterval(5.5)
+        XCTAssertEqual(Array(schedule.entries(from: resumed, mode: .lowFrequency).prefix(3)), [
+            resumed, atSix, resumed.addingTimeInterval(5),
+        ], "starting later must not replay old deadline ticks")
     }
 
     func testDisplayCalendarLocalizesMonthNamesWithoutChangingWeekOrDaySemantics() throws {

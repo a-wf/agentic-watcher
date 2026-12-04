@@ -20,7 +20,12 @@ struct SessionsSection: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             } else {
-                TimelineView(.periodic(from: .now, by: 5)) { context in
+                // The usual 5 s cadence, plus a redraw just after each
+                // observer overlay's own deadline, so no observer evidence
+                // stays visible past its validity.
+                TimelineView(ObserverDeadlineSchedule(
+                    period: 5, deadlines: snapshot.sessions.compactMap { $0.observer?.validUntil }
+                )) { context in
                     let groups = SessionSnapshot.grouped(snapshot.sessions, now: context.date)
                     LazyVStack(alignment: .leading, spacing: 8) {
                         SectionTitle(text: L("Open or recently updated"), trailing: "\(groups.openOrRecent.count)")
@@ -60,7 +65,8 @@ struct SessionsSection: View {
                 readFailures: $model.readFailures,
                 todayUsage: model.todayUsage(forSession: session.key, now: now),
                 accountingState: accountingState(now: now),
-                updatingBilling: model.displayedAccounting(now: now)?.lane.isUpdatingBilling ?? false
+                updatingBilling: model.displayedAccounting(now: now)?.lane.isUpdatingBilling ?? false,
+                observerFreshness: model.petEvidenceWindow.seconds
             )
         }
     }
@@ -110,6 +116,8 @@ struct SessionCard: View {
     let todayUsage: SessionTokenUsage?
     let accountingState: SessionAccountingState
     let updatingBilling: Bool
+    /// Evidence window for the separate observer line (the pet's setting).
+    var observerFreshness: TimeInterval? = nil
     @State private var showCompleted = false
     @State private var showReadFailures = false
     @State private var showDetails = false
@@ -123,7 +131,7 @@ struct SessionCard: View {
 
             if expanded {
                 VStack(alignment: .leading, spacing: 8) {
-                    MainSessionRow(session: session, isLast: true, now: now)
+                    MainSessionRow(session: session, isLast: true, now: now, observerFreshness: observerFreshness)
                     if session.invocations.isEmpty {
                         Text(session.records > 0 ? L("No sub-agent lifecycle records observed in this session.") : L("No records read yet."))
                             .font(.system(size: 10.5, design: .rounded))
@@ -260,6 +268,7 @@ struct SessionCard: View {
                 HStack(spacing: 6) {
                     subagentSummary
                     readStateChip
+                    observerChip
                     todayUsageSummary
                 }
                 if let model = session.latestSelectedModel ?? session.models.first?.model {
@@ -306,6 +315,16 @@ struct SessionCard: View {
                 .foregroundStyle(Theme.measured)
                 .lineLimit(1)
                 .help(L("Today's usage records for this session: {0} tokens, {1}, {2}", TokenFormat.grouped(usage.counts.displayedTokens), TokenFormat.calls(usage.counts.calls), TokenFormat.cost(usage.cost)))
+        }
+    }
+
+    /// Separate from the recorded status: a connected observer (fresh,
+    /// exactly matched feed) is never shown as running, working or done.
+    @ViewBuilder
+    private var observerChip: some View {
+        if let observer = session.observer, observer.isCurrent(now: now) {
+            Chip(text: L("Observer connected"), symbol: "dot.radiowaves.left.and.right", tint: Theme.textSecondary)
+                .help(ObserverOverlayText.connectionHelp(observer, now: now))
         }
     }
 
@@ -398,7 +417,9 @@ struct SessionCard: View {
     }
 
     private var accessibilitySummary: String {
-        L("Session {0}, name from {1}, ID {2}, last event {3}, {4}, {5} open, {6} active by follow-up evidence", session.resolvedTitle?.text ?? session.key, session.resolvedTitle.map { LD($0.source.displayName) } ?? L("session ID"), session.key, Format.relative(session.lastEventAt, now: now), Format.counted(session.invocations.count, "sub-agent"), session.openInvocations, session.followUpActiveInvocations)
+        let summary = L("Session {0}, name from {1}, ID {2}, last event {3}, {4}, {5} open, {6} active by follow-up evidence", session.resolvedTitle?.text ?? session.key, session.resolvedTitle.map { LD($0.source.displayName) } ?? L("session ID"), session.key, Format.relative(session.lastEventAt, now: now), Format.counted(session.invocations.count, "sub-agent"), session.openInvocations, session.followUpActiveInvocations)
+        guard let observer = session.observer, observer.isCurrent(now: now) else { return summary }
+        return summary + ", " + ObserverOverlayText.line(observer.activity(now: now, freshness: observerFreshness))
     }
 }
 
@@ -431,13 +452,19 @@ struct TreeConnector: View {
 /// else the first-message excerpt), `mainTaskExcerpt` (memory-only, ≤ 50
 /// scalars of the first eligible candidate `user.message`; never the full
 /// prompt), `firstEventAt` (not necessarily the session start), and
-/// `lastEventAt` (recorded activity, not a working-state signal).
+/// `lastEventAt` (recorded activity, not a working-state signal), and,
+/// only while a fresh feed matches the session exactly, the separate
+/// `observer` overlay (its own line; never changes the status chip).
+/// Labeled "Top-level session" (neutral: it can be a helper session that
+/// Copilot started itself); the actual title stays in the card header.
 /// No assignment or description text.
 struct MainSessionRow: View {
     let session: SessionSnapshot
     @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let isLast: Bool
     let now: Date
+    /// Evidence window for the separate observer line (the pet's setting).
+    var observerFreshness: TimeInterval? = nil
 
     private var status: MainSessionStatus { session.mainStatus }
 
@@ -454,6 +481,7 @@ struct MainSessionRow: View {
                     .font(.system(size: 10.5, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
                     .help(activityHelp)
+                observerLine
                 taskLine
                 notes
             }
@@ -461,6 +489,31 @@ struct MainSessionRow: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityText)
+    }
+
+    /// Current observer activity, only while a fresh feed matches this
+    /// session exactly; a separate line that never changes the recorded
+    /// status chip (nothing when stale, disconnected or absent).
+    @ViewBuilder
+    private var observerLine: some View {
+        if let observer = currentObserver {
+            let activity = observer.activity(now: now, freshness: observerFreshness)
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .imageScale(.small)
+                    .accessibilityHidden(true)
+                Text(verbatim: ObserverOverlayText.line(activity))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.system(size: 10.5, design: .rounded))
+            .foregroundStyle(activity.isActive ? Theme.open : Theme.textSecondary)
+            .help(ObserverOverlayText.activityHelp(observer, now: now))
+        }
+    }
+
+    private var currentObserver: SessionObserverOverlay? {
+        guard let observer = session.observer, observer.isCurrent(now: now) else { return nil }
+        return observer
     }
 
     /// First-message excerpt, unless it is already the displayed title.
@@ -510,7 +563,7 @@ struct MainSessionRow: View {
         HStack(spacing: 6) {
             Image(systemName: Theme.symbol(for: status))
                 .foregroundStyle(Theme.color(for: status))
-            Text(L("Main session"))
+            Text(L("Top-level session"))
                 .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                 .lineLimit(1)
             Spacer(minLength: 4)
@@ -603,13 +656,16 @@ struct MainSessionRow: View {
     }
 
     private var accessibilityText: String {
-        var parts = [L("Main session")]
+        var parts = [L("Top-level session")]
         if let title = session.resolvedTitle {
             parts.append(L("{0}, name from {1}", title.text, LD(title.source.displayName)))
         } else {
             parts.append(session.key)
         }
         parts.append(contentsOf: [LD(status.displayName), modelText, firstEventText, activityText, activityHelp])
+        if let observer = currentObserver {
+            parts.append(ObserverOverlayText.line(observer.activity(now: now, freshness: observerFreshness)))
+        }
         if let excerpt = session.distinctTaskExcerpt {
             parts.append(L("task: {0}", excerpt.text))
         } else if let unavailable = taskUnavailableText {
@@ -819,5 +875,57 @@ struct InvocationRow: View {
         if invocation.repeatedLifecycleRecords { notes.append(L("Repeated lifecycle records for this invocation")) }
         if invocation.state == .conflicting { notes.append(L("Both completed and failed records observed")) }
         return notes
+    }
+}
+
+/// Fixed copy for the separate native observer overlay (Sessions list).
+/// Heartbeat means only that an observer is connected: never process
+/// liveness, work or success.
+enum ObserverOverlayText {
+    static func line(_ activity: SessionObserverActivity) -> String {
+        L("Observer now: {0}", LD(activity.label))
+    }
+
+    static func connectionHelp(_ observer: SessionObserverOverlay, now: Date) -> String {
+        L("A Copilot CLI observer is writing a fresh feed for this exact session (last heartbeat {0}). This only means an observer is connected: it does not prove that Copilot is running, working or succeeded. The recorded status comes from session logs only.", Format.relative(observer.heartbeatAt, now: now))
+    }
+
+    static func activityHelp(_ observer: SessionObserverOverlay, now: Date) -> String {
+        L("Current activity from the connected observer together with newly read session-log records (as the pet shows it); separate from the recorded status, which it never changes. Main-agent idle does not mean sub-agents are quiet. Events before the observer connected or while it was disconnected are not seen. Last heartbeat {0}.", Format.relative(observer.heartbeatAt, now: now))
+    }
+}
+
+/// A periodic timeline (`period` seconds from the start) that also fires
+/// just after each deadline (`ObserverDeadlineSchedule.margin` later), so a
+/// view rechecks observer freshness exactly when it expires instead of up
+/// to one period later. Deadlines in the past are ignored; the sequence is
+/// lazy and the deadline list is bounded by the matched feeds.
+struct ObserverDeadlineSchedule: TimelineSchedule {
+    /// After the deadline, so the freshness check is already false.
+    static let margin: TimeInterval = 0.05
+
+    let period: TimeInterval
+    let deadlines: [Date]
+
+    func entries(from startDate: Date, mode: TimelineScheduleMode) -> Entries {
+        let upcoming = Set(deadlines.map { $0.addingTimeInterval(Self.margin) }).filter { $0 > startDate }.sorted()
+        return Entries(periodic: startDate, period: max(period, 0.5), deadlines: upcoming)
+    }
+
+    struct Entries: Sequence, IteratorProtocol {
+        var periodic: Date
+        let period: TimeInterval
+        let deadlines: [Date]
+        var index = 0
+
+        mutating func next() -> Date? {
+            if index < deadlines.count, deadlines[index] < periodic {
+                defer { index += 1 }
+                return deadlines[index]
+            }
+            if index < deadlines.count, deadlines[index] == periodic { index += 1 }
+            defer { periodic = periodic.addingTimeInterval(period) }
+            return periodic
+        }
     }
 }

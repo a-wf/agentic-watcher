@@ -33,12 +33,14 @@ enum CopilotObserverSettingsActionResult: Equatable {
     case folderChanged
 }
 
-/// Runs the bundled observer placement (`CopilotObserverDeployer`) off the
-/// main thread: once at launch (automatic setup) and on the Pets page's
-/// explicit actions. No polling and no prompts: a failed attempt is retried
-/// at the next launch or with "Try Again". Placement only places files; it
-/// never runs the extension or changes Copilot settings, so whether the
-/// observer is *connected* stays `PetObserverStatus`'s job (feed evidence).
+/// Runs the bundled observer placement and selection
+/// (`CopilotObserverDeployer`) off the main thread: once at launch and on the
+/// Pets page's explicit actions. Each pass records which app bundle the
+/// placed fixed entry loads in new Copilot sessions (or "paused" while
+/// automatic observer updates are off). No polling and no prompts: a failed
+/// attempt is retried at the next launch or with "Try Again". It never runs
+/// the extension or changes Copilot settings, so whether the observer is
+/// *connected* stays `PetObserverStatus`'s job (feed evidence).
 ///
 /// Separately, it reads (never writes) the Copilot folder's `settings.json`
 /// readiness after each placement pass and on "Check Again", and runs the
@@ -62,19 +64,23 @@ final class CopilotObserverDeploymentController: ObservableObject {
     private let deployer: CopilotObserverDeployer
     private let settings: CopilotObserverSettings
     private let confirmSettingsChange: @MainActor (CopilotObserverSettingsConfirmation) -> CopilotObserverSettingsConfirmationAnswer
+    private let confirmAdoption: @MainActor (CopilotObserverAdoptionOffer) -> Bool
     private var started = false
 
-    /// `settings` and `confirm` are test seams (disposable folders; a
-    /// scripted answer instead of the modal dialog).
+    /// `settings`, `confirm` and `confirmAdoption` are test seams
+    /// (disposable folders; scripted answers instead of the modal dialogs).
     init(
         deployer: CopilotObserverDeployer = .forThisApp(payloadDirectory: CopilotObserverDeploymentController.bundledPayload),
         settings: CopilotObserverSettings = CopilotObserverSettings(),
         confirm: @escaping @MainActor (CopilotObserverSettingsConfirmation) -> CopilotObserverSettingsConfirmationAnswer
-            = CopilotObserverDeploymentController.presentSettingsConfirmation
+            = CopilotObserverDeploymentController.presentSettingsConfirmation,
+        confirmAdoption: @escaping @MainActor (CopilotObserverAdoptionOffer) -> Bool
+            = CopilotObserverDeploymentController.presentAdoptionConfirmation
     ) {
         self.deployer = deployer
         self.settings = settings
         self.confirmSettingsChange = confirm
+        self.confirmAdoption = confirmAdoption
     }
 
     /// The payload of a packaged `.app` only; nil for `swift run` and other
@@ -85,8 +91,11 @@ final class CopilotObserverDeploymentController: ObservableObject {
         return resources.appendingPathComponent(CopilotObserverPayload.directoryName, isDirectory: true)
     }
 
-    /// Launch: one automatic evaluation (places the files only into a fresh
-    /// destination while automatic setup is on).
+    /// Launch: one automatic evaluation (records this app's bundled observer
+    /// as the one new sessions load, or "paused"; places the fixed entry only
+    /// into a fresh destination and replaces an unchanged managed older
+    /// entry or standalone copy, both only while automatic observer updates
+    /// are on).
     func start() {
         guard !started else { return }
         started = true
@@ -104,11 +113,57 @@ final class CopilotObserverDeploymentController: ObservableObject {
             let report = settings.inspect(homePath: result.homePath)
             await MainActor.run {
                 if result.homePath != self.status.homePath { self.settingsAction = nil }
-                self.status = result
+                var shown = result
+                shown.notice = Self.carriedNotice(result, previous: self.status)
+                self.status = shown
                 self.settingsReport = report
                 self.isWorking = false
             }
         }
+    }
+
+    /// Keeps an "updated"/"adopted" notice (with its restart advice) across
+    /// later passes that change nothing, while the same revision stays
+    /// installed in the same folder.
+    nonisolated static func carriedNotice(
+        _ result: CopilotObserverDeploymentStatus, previous: CopilotObserverDeploymentStatus
+    ) -> CopilotObserverDeploymentStatus.Notice? {
+        if let notice = result.notice { return notice }
+        guard let notice = previous.notice, notice != .adoptionOutdated,
+              result.state == .installed, previous.state == .installed,
+              result.homePath == previous.homePath, result.installedRevision == previous.installedRevision
+        else { return nil }
+        return notice
+    }
+
+    /// "Adopt This Copy…": explains exactly which one file is replaced (the
+    /// manual copy's `extension.mjs`, by the fixed entry), what stays and
+    /// what happens afterwards, then (only if confirmed) switches exactly the
+    /// offer shown. The deployer re-checks the folder, that file and the
+    /// listed entries under its lock and changes nothing if anything
+    /// differs. Cancel and Return do nothing; nothing is ever adopted
+    /// without this dialog.
+    func adoptCopy() {
+        guard !isWorking, let offer = status.adoptionOffer else { return }
+        guard confirmAdoption(offer) else { return }
+        // The dialog is modal: a pass may have finished meanwhile; the
+        // deployer still refuses if the folder no longer matches the offer.
+        guard !isWorking else { return }
+        perform(.adopt(offer))
+    }
+
+    /// The native adoption confirmation (Cancel is the default button).
+    static func presentAdoptionConfirmation(_ offer: CopilotObserverAdoptionOffer) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = L("Switch this observer copy to the fixed entry?")
+        alert.informativeText = offer.confirmationMessage
+        let adopt = alert.addButton(withTitle: L("Adopt"))
+        let cancel = alert.addButton(withTitle: L("Cancel"))
+        adopt.keyEquivalent = ""
+        cancel.keyEquivalent = "\r"
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     /// "Check Again": re-reads `settings.json` of the folder shown (read-only).
@@ -213,7 +268,9 @@ final class CopilotObserverDeploymentController: ObservableObject {
         perform(.chooseHome(url.path))
     }
 
-    /// Opens the private staging folder holding kept copies (`kept-…`).
+    /// Opens the private staging folder holding kept items (`replaced-…`,
+    /// `removed-…`, `kept-…`) in Finder, for the user to review and clean
+    /// up. The app itself never deletes them or moves them to the Trash.
     func showKeptCopies() {
         guard let folder = status.dataFolder else { return }
         NSWorkspace.shared.open(URL(fileURLWithPath: folder, isDirectory: true).appendingPathComponent("staging", isDirectory: true))
@@ -234,18 +291,18 @@ extension CopilotObserverDeploymentStatus {
         case .folderRefused: return L("Copilot folder not usable")
         case .installed: return L("Installed")
         case .newerInstalled: return L("Newer revision installed")
-        case .updateAvailable: return L("Update available")
+        case .updateAvailable: return installedIsStandalone ? L("Older standalone copy") : L("Update available")
         case .userManaged: return L("Your own copy is in place")
         case .modified: return L("Changed after installation")
         case .deletedByUser: return L("Deleted outside Agentic Watcher")
         case .removed: return L("Removed")
-        case .optedOut: return L("Automatic setup off")
+        case .optedOut: return L("Not installed (observer paused)")
         case .notInstalled: return L("Not installed")
         case .downgradeBlocked: return L("Newer revision was installed here")
         case .differentVolume: return L("Copilot folder on another volume")
         case .busy: return L("Busy")
         case .failed(.tooManyKept): return installedRevision == nil ? L("Setup paused") : L("Update paused")
-        case .failed: return L("Setup failed")
+        case .failed: return installedRevision == nil ? L("Setup failed") : L("Update failed")
         }
     }
 
@@ -253,6 +310,8 @@ extension CopilotObserverDeploymentStatus {
     var detail: String {
         let target = targetDisplay ?? "~/.copilot/extensions/agentic-watcher-observer"
         let home = homeDisplay ?? homePath ?? "~/.copilot"
+        let installed = installedRevision.map { "\($0)" } ?? "?"
+        let bundled = bundledRevision.map { "\($0)" } ?? "?"
         switch state {
         case .checking:
             return L("Checking the Copilot CLI extension folder…")
@@ -265,17 +324,29 @@ extension CopilotObserverDeploymentStatus {
         case .folderRefused(let problem):
             return L("{0} cannot be used ({1}). Nothing was placed, and Agentic Watcher does not fall back to another folder.", home, Self.text(problem))
         case .installed:
-            return L("The observer files are in {0}. Installed files are not a connection: Copilot loads them only when experimental features and extensions are on for this Copilot folder (some organizations disable extensions), in a new local session (Copilot CLI, or Copilot Desktop when its local sessions use the same folder), after any extension prompt is approved. The Observer line above reports live feeds on their own evidence and cannot tell which copy of the observer sent them. Agentic Watcher never runs the extension.", target)
+            var parts = [L("The fixed observer entry is in {0}. For each new Copilot session it loads the observer bundled with the Agentic Watcher app selected below, so app updates do not change this folder.", target)]
+            if adopted {
+                parts.append(L("Only its extension.mjs is managed; your other files there stay exactly as they are."))
+            }
+            parts.append(L("Installed files are not a connection: Copilot loads the entry only when experimental features and extensions are on for this Copilot folder (some organizations disable extensions), in a new local session, after any extension prompt is approved. The Observer line above reports live feeds on their own evidence and cannot tell which copy of the observer sent them. Agentic Watcher never runs the extension."))
+            return parts.joined(separator: " ")
         case .newerInstalled:
-            return L("Revision {0} in {1} is newer than this app's revision {2}; it is left unchanged (never downgraded).",
-                     installedRevision.map { "\($0)" } ?? "?", target, bundledRevision.map { "\($0)" } ?? "?")
+            return L("Entry revision {0} in {1} is newer than this app's entry revision {2}; it is left unchanged (never downgraded).", installed, target, bundled)
         case .updateAvailable:
-            return L("Revision {0} is installed in {1}; this app carries revision {2}. Nothing is replaced until you press Update, and the Copilot CLI may ask you to approve the extension again.",
-                     installedRevision.map { "\($0)" } ?? "?", target, bundledRevision.map { "\($0)" } ?? "?")
+            if installedIsStandalone {
+                if automaticSetup {
+                    return L("{0} holds an older standalone copy of the observer (revision {1}) placed by an earlier Agentic Watcher. It is switched to the fixed entry at the next launch (or press Update now); the replaced copy is kept once in Agentic Watcher's data folder, and the Copilot CLI may ask you to approve the extension again.", target, installed)
+                }
+                return L("{0} holds an older standalone copy of the observer (revision {1}) placed by an earlier Agentic Watcher. It runs on its own, so pausing does not stop it: press Update to switch it to the fixed entry (the replaced copy is kept once in Agentic Watcher's data folder), or Remove it.", target, installed)
+            }
+            if automaticSetup {
+                return L("Entry revision {0} is in {1}; this app carries entry revision {2}. It is replaced at the next launch (or press Update now); the replaced entry is kept in Agentic Watcher's data folder, and the Copilot CLI may ask you to approve the extension again.", installed, target, bundled)
+            }
+            return L("Entry revision {0} is in {1}; this app carries entry revision {2}. Nothing is replaced until you press Update, and the Copilot CLI may ask you to approve the extension again.", installed, target, bundled)
         case .userManaged:
-            return L("{0} already contains a copy that Agentic Watcher did not install. It is never changed, updated or removed by the app; remove or rename it yourself if you want the bundled observer.", target)
+            return L("{0} already contains a copy that Agentic Watcher did not install. Unless you let Agentic Watcher manage it, it is never changed, updated or removed by the app; remove or rename it yourself if you want the bundled observer.", target)
         case .modified:
-            return L("The copy in {0} changed after Agentic Watcher installed it (its files, owner or permissions), so the app leaves it exactly as it is and never updates or removes it.", target)
+            return L("The copy in {0} changed after Agentic Watcher installed or adopted it (its files, owner or permissions), so the app leaves it exactly as it is and never updates or removes it.", target)
         case .deletedByUser:
             return L("The copy in {0} was deleted outside Agentic Watcher, so it is not put back automatically. Press Install to restore it.", target)
         case .removed:
@@ -284,22 +355,49 @@ extension CopilotObserverDeploymentStatus {
             return L("Nothing is installed in {0}, so there is nothing to update or remove. Press Install to place the files once.", target)
         case .downgradeBlocked:
             return L("Revision {0} was placed in {1} before and is no longer there; this app carries the older revision {2}, so it never puts back older files. Use Agentic Watcher with revision {0} or newer, or copy the files yourself if you really want the older revision.",
-                     recordedRevision.map { "\($0)" } ?? "?", target, bundledRevision.map { "\($0)" } ?? "?")
+                     recordedRevision.map { "\($0)" } ?? "?", target, bundled)
         case .optedOut:
-            return L("Automatic setup is off, so nothing is placed in {0}. Press Install to place the files once.", target)
+            return L("Automatic observer updates are off, so the observer is paused and nothing is placed in {0}. Press Install to place the fixed entry once; it stays passive until you turn automatic observer updates back on.", target)
         case .differentVolume:
             return L("{0} is on a different volume from Agentic Watcher's data folder, so the files cannot be placed atomically and nothing was changed. Copy them manually if you want the observer.", home)
         case .busy:
             return L("Another Agentic Watcher process is changing the observer files. Press Try Again in a moment.")
         case .failed(.tooManyKept):
-            if let installed = installedRevision {
-                return L("Revision {0} stays installed in {1} and unchanged, but updates pause while too many kept folders wait in Agentic Watcher's data folder. Review them with Show Kept Copies, then press Try Again. Remove still works.", installed, target)
+            if let installedRevision {
+                return L("Revision {0} stays installed in {1} and unchanged, but updates (automatic ones included) pause while too many kept folders wait in Agentic Watcher's data folder: the limit is {2}. Review them with Show Kept Copies, which opens that folder in Finder, delete the old copies you no longer need yourself, then press Try Again. Agentic Watcher never deletes them or moves them to the Trash. Remove still works.", installedRevision, target, CopilotObserverDeployer.keptLimit)
             }
-            return L("Nothing was placed and no folder was created: too many kept folders wait in Agentic Watcher's data folder. Review them with Show Kept Copies, then press Try Again.")
+            return L("Nothing was placed and no folder was created: too many kept folders wait in Agentic Watcher's data folder (the limit is {0}). Review them with Show Kept Copies, which opens that folder in Finder, delete the ones you no longer need yourself, then press Try Again. Agentic Watcher never deletes them or moves them to the Trash.", CopilotObserverDeployer.keptLimit)
         case .failed(.records):
             return L("Agentic Watcher could not read or save its own setup records. If this happened while an action was running, that action may have been carried out partly or completely in the Copilot folder; nothing was deleted, and the Copilot folder, your choices and any kept copies in {0} stay as they are. Install, Update and Remove stay unavailable until the records can be saved. Do not delete that folder: press Try Again later, and if this persists check that it is readable and writable by you.", dataFolder ?? "CopilotObserver")
         case .failed(let failure):
+            if let installedRevision {
+                return L("The update of {0} to revision {1} could not be completed ({2}). Agentic Watcher left revision {3} there as it found it and tries again at the next launch, or press Try Again.",
+                         target, bundled, Self.text(failure), installedRevision)
+            }
             return L("The observer could not be placed ({0}). No partial copy is left in the Copilot folder; Agentic Watcher tries again at the next launch, or press Try Again.", Self.text(failure))
+        }
+    }
+
+    /// Which observer new Copilot sessions load (global, separate from the
+    /// folder above; paths are data). Never a connection.
+    var selectionLine: String? {
+        let own = observerRevision.map { "\($0)" } ?? "?"
+        switch selection {
+        case nil:
+            return nil
+        case .active?:
+            return L("Observer updates: on. New Copilot sessions load observer revision {0} from this app ({1}). After you replace, update or move the app, new sessions stay passive until you open it once.", own, payloadPath ?? "?")
+        case .paused?:
+            return L("Observer updates: off, so the observer is paused. New Copilot sessions load nothing, observers already running stop writing within about 5 seconds, and the pet uses session logs. Turning this back on applies to new sessions only. A copy of the observer you manage yourself is not affected.")
+        case .newerSelected(let revision, let path, let available)?:
+            if available {
+                return L("Observer updates: on. New Copilot sessions keep loading the newer observer revision {0} from {1}; this app (revision {2}) never selects an older revision.", revision, path ?? "?", own)
+            }
+            return L("Observer updates: on, but the newer observer revision {0} selected before ({1}) is no longer there or has changed, so new sessions stay passive and the pet uses session logs. Open that Agentic Watcher (or a newer one) again; this app (revision {2}) never selects an older revision.", revision, path ?? "?", own)
+        case .unsupportedLocation?:
+            return L("This copy of Agentic Watcher runs from a read-only location (a disk image or a quarantined download), so new sessions do not load its observer; any earlier selection stays. Move Agentic Watcher to a writable folder such as Applications and open it from there.")
+        case .failed?:
+            return L("The observer selection could not be saved, so new Copilot sessions keep the previous one. Press Try Again; if this persists, check Agentic Watcher's data folder.")
         }
     }
 
@@ -316,9 +414,29 @@ extension CopilotObserverDeploymentStatus {
     var keptLine: String? {
         switch keptCopies {
         case 0: return nil
-        case 1: return L("1 folder is kept whole in Agentic Watcher's data folder (a copy you removed or replaced, a copy that changed during an update or removal, or files from an unfinished setup). Agentic Watcher never deletes it; review or delete it yourself.")
-        default: return L("{0} folders are kept whole in Agentic Watcher's data folder (copies you removed or replaced, copies that changed during an update or removal, or files from unfinished setups). Agentic Watcher never deletes them; review or delete them yourself.", keptCopies)
+        case 1: return L("1 item is kept whole in Agentic Watcher's data folder: something you removed, an older copy or entry replaced once by the fixed entry, or something that changed during a change or was left unfinished. App updates do not add to these. Agentic Watcher never deletes it or moves it to the Trash; cleaning up is yours: Show Kept Copies opens the folder in Finder. New placements and replacements pause at {0} kept items.", CopilotObserverDeployer.keptLimit)
+        default: return L("{0} items are kept whole in Agentic Watcher's data folder: things you removed, older copies or entries replaced once by the fixed entry, or things that changed during a change or were left unfinished. App updates do not add to these. Agentic Watcher never deletes them or moves them to the Trash; cleaning up is yours: Show Kept Copies opens the folder in Finder, where you can delete the ones you no longer need. New placements and replacements pause at {1} kept items.", keptCopies, CopilotObserverDeployer.keptLimit)
         }
+    }
+
+    /// What the latest pass changed (or refused), with restart advice.
+    var noticeText: String? {
+        switch notice {
+        case nil: return nil
+        case .updated(let from)?:
+            let to = installedRevision.map { "\($0)" } ?? bundledRevision.map { "\($0)" } ?? "?"
+            return L("Replaced revision {0} with the fixed entry (revision {1}); the replaced copy is kept in Agentic Watcher's data folder. Copilot sessions that were already running keep the observer they loaded: start a new local session (or reopen Copilot Desktop or the Copilot CLI) to use it. Copilot may ask you to approve the extension again.", from, to)
+        case .adopted?:
+            return L("Your copy now uses the fixed entry: only its extension.mjs was replaced (the old file is kept in Agentic Watcher's data folder) and your other files are unchanged. Agentic Watcher updates no longer change that folder. Running Copilot sessions keep what they loaded until you start a new session; Copilot may ask you to approve the extension again.")
+        case .adoptionOutdated?:
+            return L("Nothing was adopted: the copy or its folder changed after you confirmed, so it no longer matches what you were shown. Nothing was changed; check the folder and try again.")
+        }
+    }
+
+    /// Shown with `.userManaged`/`.modified` when the copy can be switched.
+    var adoptionLine: String? {
+        guard adoptionOffer != nil else { return nil }
+        return L("Its extension.mjs is a released Agentic Watcher observer entry. Adopt This Copy… (asks first) replaces only that file with the fixed entry, so later Agentic Watcher updates no longer need to change this folder; everything else in it stays as it is.")
     }
 
     static func text(_ problem: CopilotObserverFolderProblem) -> String {
@@ -348,6 +466,27 @@ extension CopilotObserverDeploymentStatus {
         case .accountHome: return L("your home folder could not be determined")
         case .tooManyKept: return L("too many kept folders are waiting in Agentic Watcher's data folder; review them with Show Kept Copies")
         }
+    }
+}
+
+extension CopilotObserverAdoptionOffer {
+    /// The adoption dialog's informative text: the exact file replaced, what
+    /// stays untouched, what happens afterwards, and restart advice. Paths
+    /// and file names are data.
+    var confirmationMessage: String {
+        var lines = [L("Agentic Watcher will change exactly one file in this folder:"), targetPath + "/extension.mjs", ""]
+        lines.append(L("• extension.mjs (a released Agentic Watcher observer entry) is replaced by the fixed entry bundled with this app (entry revision {0}) in one atomic step. The replaced file is kept whole in Agentic Watcher's data folder (Show Kept Copies), never deleted.", revision))
+        if !preservedFiles.isEmpty {
+            lines.append(L("• Everything else stays exactly where and as it is: {0}.", preservedFiles.joined(separator: ", ")))
+        }
+        if !missingFiles.isEmpty {
+            lines.append(L("• Missing files ({0}) are not added.", missingFiles.joined(separator: ", ")))
+        }
+        lines.append(L("Nothing is changed if the folder or that file changed after this dialog opened. No Copilot setting is changed."))
+        lines.append("")
+        lines.append(L("Afterwards, while automatic observer updates are on, new Copilot sessions load the observer bundled with the selected Agentic Watcher app, so Agentic Watcher updates no longer change this folder; turning automatic observer updates off pauses it. Remove later moves only that entry out of the folder."))
+        lines.append(L("Copilot sessions that are already running keep the observer they loaded; start a new session to use the fixed entry. Copilot may ask you to approve the extension again."))
+        return lines.joined(separator: "\n")
     }
 }
 

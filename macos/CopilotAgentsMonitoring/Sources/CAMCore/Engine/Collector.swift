@@ -43,6 +43,12 @@ public final class Collector {
     private let nativeFeedDirectory: URL?
     /// Fresh, exactly matched native marks of the latest pass (memory only).
     private var petNative: [String: PetNativeSessionMarks] = [:]
+    /// Latest heartbeat and partial usage preview of those feeds (memory
+    /// only; never stored, never part of usage totals or billing).
+    private var petNativeHeartbeats: [String: Date] = [:]
+    private var petNativeOldestHeartbeats: [String: Date] = [:]
+    private var petNativeUsage: [String: NativeUsagePreview] = [:]
+    private var petNativeUsageHeartbeats: [String: Date] = [:]
     private var petNativeStatus = PetNativeFeedStatus.absent
     /// Highest (generation, seq) read per feed writer (memory only).
     private var petNativeProgress = PetNativeFeedProgress()
@@ -1548,11 +1554,19 @@ public final class Collector {
             progress: &petNativeProgress
         )
         petNative = read.sessions
+        petNativeHeartbeats = read.heartbeats
+        petNativeOldestHeartbeats = read.oldestHeartbeats
+        petNativeUsage = read.usage
+        petNativeUsageHeartbeats = read.usageHeartbeats
         petNativeStatus = read.status
     }
 
     private func clearNativeFeed() {
         petNative.removeAll()
+        petNativeHeartbeats.removeAll()
+        petNativeOldestHeartbeats.removeAll()
+        petNativeUsage.removeAll()
+        petNativeUsageHeartbeats.removeAll()
         petNativeStatus = .absent
     }
 
@@ -1640,6 +1654,24 @@ public final class Collector {
             .map { UsageLine(basis: $0.basis, sessionKey: $0.sessionKey.isEmpty ? nil : $0.sessionKey, model: $0.model.isEmpty ? nil : $0.model, totals: $0.totals) }
             .sorted { ($0.totals.facts, $0.id) > ($1.totals.facts, $1.id) }
 
+        let seeds = sessions.map {
+            PetActivityProjection.Seed(sessionKey: $0.key, lifecycle: $0.mainLifecycle)
+        }
+        // Separate observer overlay for exactly matched, fresh feeds only
+        // (memory only; recorded lifecycle and usage are untouched).
+        let observed = petActivity.nativeSessionMarks(now: now, seeds: seeds, native: petNative)
+        if !observed.isEmpty {
+            for index in sessions.indices {
+                let key = sessions[index].key
+                guard let marks = observed[key], let heartbeat = petNativeHeartbeats[key] else { continue }
+                sessions[index].observer = SessionObserverOverlay(
+                    heartbeatAt: heartbeat, marks: marks, usage: petNativeUsage[key],
+                    oldestHeartbeatAt: petNativeOldestHeartbeats[key],
+                    usageHeartbeatAt: petNativeUsageHeartbeats[key]
+                )
+            }
+        }
+
         var snapshot = MonitorSnapshot(
             generatedAt: now,
             passDuration: passDuration,
@@ -1659,12 +1691,11 @@ public final class Collector {
         if case .writeFailed = storeStatus { ingestionPaused = true } else { ingestionPaused = false }
         snapshot.petActivity = petActivity.frame(
             now: now,
-            seeds: sessions.map {
-                PetActivityProjection.Seed(sessionKey: $0.key, lifecycle: $0.mainLifecycle)
-            },
+            seeds: seeds,
             ingestionPaused: ingestionPaused,
             native: petNative, nativeStatus: petNativeStatus
         )
+
         petReactions.prune(now: now)
         snapshot.petActivity.reactions = petReactions.recent(now: now)
         petLiveEvents.prune(now: now)

@@ -2,81 +2,159 @@ import CryptoKit
 import Darwin
 import Foundation
 
-// Automatic placement of the bundled Copilot CLI observer extension.
+// The bundled Copilot CLI observer: a fixed entry placed once, and the
+// app-bundled implementation it loads.
 //
-// A packaged Agentic Watcher carries the canonical observer files
-// (`integrations/copilot-extension/agentic-watcher-observer/`, plus the
-// project LICENSE and a revision/SHA-256 manifest) in
-// `Contents/Resources/CopilotObserver/` (scripts/install-app.sh). On launch
-// the app copies them, once, to `<copilot home>/extensions/
-// agentic-watcher-observer/`, where the Copilot CLI looks for user
-// extensions. That is all it does: it never runs, loads or contacts the
-// extension, never changes Copilot CLI settings, experimental mode, folder
-// trust, extension-launch approval or enterprise policy, never uses the
-// network and never escalates privileges. Whether the CLI loads the files
-// stays entirely under the user's and Copilot's control, so "installed" is
-// never "connected" (that is `PetObserverStatus`, from the feed alone).
+// A packaged Agentic Watcher carries (scripts/observer-payload.sh) in
+// `Contents/Resources/CopilotObserver/`: the observer implementation
+// (`integrations/copilot-extension/agentic-watcher-observer/`), a small fixed
+// loader (`integrations/copilot-extension/agentic-watcher-loader/`, bundled
+// as `loader.mjs`), the project LICENSE and a manifest (implementation and
+// entry revisions, every file's SHA-256, the module order and the SHA-256s of
+// released standalone entries). This file does two separate things:
 //
-// Safety rules:
-// - Only the exact target folder is ever created, replaced or removed, and
-//   only a copy this app provably placed: a private receipt (Watcher's own
-//   data folder) records the destination, the directory identity
-//   (device:inode) and every file's SHA-256. A copy without a matching
-//   receipt -- manual, unknown, or even byte-identical -- is never touched;
-//   a managed copy that changed (files, owner, or group/other write
-//   permission on the folder or any file) is never touched either.
-// - A managed copy the user deleted is not put back automatically, and a
-//   newer revision never silently replaces the previously approved bytes:
-//   updates, restores and removal are explicit actions. Nothing downgrades:
-//   after a newer revision was placed, an older app never restores older
-//   bytes (not even with Install).
+// 1. Placement (per Copilot folder): the loader is placed once, with
+//    LICENSE, as `<copilot home>/extensions/agentic-watcher-observer/
+//    extension.mjs`, where the Copilot CLI looks for user extensions. The
+//    loader only changes with its own entry revision, so normal app updates
+//    never touch the Copilot folder and leave no copy behind.
+// 2. Selection (global): on every pass the app records, in its private data
+//    folder (`selection.json`), which bundle the loader may use: this app's
+//    own payload folder (canonical path), its implementation revision and
+//    the SHA-256 of the manifest bytes it verified (with every file they
+//    list), plus the highest revision ever selected. The loader reads the
+//    selection in each new Copilot session, re-verifies all bytes against
+//    that manifest hash, imports them from memory and otherwise stays
+//    passive (see the loader). "Automatic observer updates" off records
+//    "paused": new sessions load nothing, running observers stop writing
+//    within about 5 seconds (they re-read the selection), and the app falls
+//    back to session logs. Nothing hot-reloads: a newly selected bundle is
+//    used by new sessions only.
+//
+// Neither ever runs, loads or contacts the extension, changes Copilot CLI
+// settings, experimental mode, folder trust, extension-launch approval or
+// enterprise policy, uses the network or escalates privileges. Whether the
+// CLI loads the entry (and whether its sandbox lets it read the bundle and
+// the selection) stays entirely under the user's and Copilot's control, so
+// "installed" is never "connected" (that is `PetObserverStatus`, from the
+// feed alone).
+//
+// Selection rules (`select`):
+// - Never a downgrade: a bundle whose revision is below the highest one
+//   ever selected (kept in the selection and in the records) is never
+//   selected; the newer selection stays (the loader also refuses a selected
+//   revision below the recorded high-water mark).
+// - Only a payload this app verified completely (exact file set, manifest,
+//   every SHA-256) and only from a writable volume: a bundle on a read-only
+//   volume (a disk image, an App Translocation path) would disappear, so it
+//   is never selected. The same path at the same revision with other bytes
+//   (a replaced app) is refused by the loader until an app records it again.
+// - Trust is "the app the user opened, pinned to the exact bytes it
+//   verified": the selection and its folder are private to this user, the
+//   ad-hoc signature is not treated as identifying a publisher, and a
+//   process of this same user that can rewrite both the selection and the
+//   bundle is outside what this protects against.
+//
+// Placement safety rules:
+// - Only the exact target folder (or, in an adopted folder, only its
+//   `extension.mjs`) is ever created, replaced or moved, and only what this
+//   app provably placed or what the user explicitly let it replace: a
+//   private receipt records the destination, the folder identity
+//   (device:inode), every placed file's SHA-256 and exact permission bits.
+//   A copy without a matching receipt -- manual, unknown, even
+//   byte-identical -- is never touched without explicit consent; a managed
+//   copy that changed (files, owner, group/other write permission) is never
+//   touched.
+// - Adoption (migration of a manual copy, explicit one-time consent): a
+//   folder without a matching receipt whose `extension.mjs` is a released
+//   standalone observer entry (manifest `adoptable`) is offered. Confirming
+//   replaces only that one file with the loader, by one atomic swap with a
+//   staged file; the replaced `extension.mjs` is kept whole in the private
+//   staging folder (`replaced-…`), and every other entry of the folder (your
+//   tests, the old modules, anything else; a missing LICENSE stays missing)
+//   is left exactly where and as it is. The confirmation is bound to the
+//   folder and that file (identities, bytes, mode) and to the listed
+//   entries; anything different under the lock refuses it. From then on
+//   only `extension.mjs` is managed (Remove moves only it out), and only as
+//   the very file placed: its receipt records that file's durable identity
+//   (device:inode and birth time) besides bytes and mode, so a replacement
+//   -- even with identical bytes and mode -- counts as changed and is never
+//   removed, replaced or claimed. The receipt has no folder mode, so
+//   earlier builds, which require one, never treat that folder as theirs.
+// - A managed copy the user deleted is not put back automatically; restores
+//   and removal are explicit. Nothing downgrades: after a newer entry
+//   revision was placed, an older app never restores older bytes.
 // - Copilot folders are opened descriptor-relative without following a
 //   symlink at the Copilot home, `extensions` or target components; they
 //   must be real folders owned by this user and not writable by others.
 //   Preexisting folders are never created over, re-permissioned or repaired
 //   (only a missing `extensions` folder is created, `0700`).
 // - Files are written in a private staging folder inside Watcher's data
-//   folder (never where the CLI discovers extensions) and published with one
-//   atomic, non-overwriting rename (`RENAME_EXCL`); updates swap atomically
-//   (`RENAME_SWAP`) and removal moves the copy out first. A copy found
-//   changed after it was moved is put back (or, if that fails, kept in
-//   Watcher's data folder), never deleted. A replaced or removed copy is
-//   never deleted either: it stays whole in the private staging folder,
-//   retired as `removed-…` (verified unchanged) or kept as `kept-…`, for
-//   the user to review. Every such move is one atomic, non-overwriting
-//   rename through the staging folder's descriptor (no path-based call, no
-//   Trash), so a concurrent path swap cannot redirect it. The app deletes
-//   no stage entry at all -- not even an empty folder it created -- and
-//   never unlinks or moves an individual file. Every staging entry
-//   (including `removed-…`) is counted and shown; new placements and
-//   updates pause while `maxKept` entries wait (Remove stays available).
-// - Unchanged means the recorded folder identity, every file's SHA-256 and
-//   the exact permission bits of the folder and every file as placed;
-//   records without recorded modes (earlier builds) never match.
+//   folder and published with one atomic, non-overwriting rename
+//   (`RENAME_EXCL`); entry changes swap atomically (`RENAME_SWAP`), each
+//   checked right before (identity, bytes, mode) and after (both names hold
+//   the expected identities); a swap is undone only while our own staged
+//   item is the one published. Removal moves the copy (or, adopted, the
+//   entry file) out first. Nothing is ever deleted, unlinked or moved to the
+//   Trash: replaced and removed items stay whole in the private staging
+//   folder (`replaced-…`: the one-time switch of an older standalone copy to
+//   the fixed entry, an adopted copy's former entry, or an entry-revision
+//   change; `removed-…`: Remove; `kept-…`: anything unverified or
+//   unfinished), each moved with one non-overwriting rename through the
+//   staging folder's descriptor. Every staging entry is counted and shown;
+//   new placements and replacements pause while `maxKept` entries wait.
+// - Darwin has no identity-conditioned rename: between a check and its
+//   rename, another process of this user could substitute an entry (in the
+//   Copilot folder or in Watcher's private staging folder). The after-checks
+//   detect that and nothing is claimed; whatever moved is kept, never
+//   deleted. Two listings are never treated as an atomic proof.
 // - One cooperating process at a time (`flock` on a private lock file). An
 //   interrupted transaction is finished on the next run from its recorded
-//   intent (stage name, stage identity recorded before anything is written,
-//   staged and old snapshots); files are claimed only when their identity
-//   and every byte match, and a staged entry that is not provably this
-//   app's own is kept, never deleted.
+//   intent (stage name and identity recorded before anything is published);
+//   something is claimed only when its identity and every byte match, an
+//   interrupted folder update only if the displaced old copy is found
+//   unchanged. Intents for entry swaps use an operation earlier builds
+//   cannot decode, so while one is pending they refuse the records and
+//   change nothing. Records stay version 1 (earlier builds read them);
+//   records of the unreleased version 2 are refused (fail closed).
 
-/// The observer files bundled in a packaged app.
+/// The observer files bundled in a packaged app (verified, in memory).
 public struct CopilotObserverPayload: Sendable, Equatable {
     public static let directoryName = "CopilotObserver"
     static let manifestName = "manifest.json"
     static let manifestFormat = "agentic-watcher-observer-payload"
-    static let manifestVersion = 1
-    /// Exactly these files are bundled and placed.
-    static let fileNames: Set<String> = ["extension.mjs", "observer-core.mjs", "feed-writer.mjs", "LICENSE"]
+    static let manifestVersion = 2
+    static let loaderName = "loader.mjs"
+    static let licenseName = "LICENSE"
+    /// Exactly these files (plus the manifest) are bundled.
+    static let fileNames: Set<String> = ["LICENSE", "extension.mjs", "feed-writer.mjs", "loader.mjs", "observer-core.mjs"]
+    /// The implementation modules, in dependency order (the loader imports
+    /// them from memory; the last one exports `runObserver`).
+    static let moduleNames = ["observer-core.mjs", "feed-writer.mjs", "extension.mjs"]
+    /// What placement writes into the Copilot folder: placed name -> bundled name.
+    static let placedSources = [CopilotObserverDeployer.entryFileName: loaderName, licenseName: licenseName]
     static let maxFileBytes = 256 * 1_024
-    static let maxManifestBytes = 4 * 1_024
+    static let maxManifestBytes = 8 * 1_024
     static let maxRevision = 1_000_000
+    static let maxAdoptable = 16
 
-    /// One monotonically increasing package revision (scripts/observer-payload.sh).
+    /// Observer implementation revision (the selection never goes lower).
     public let revision: Int
-    /// File name -> SHA-256 (lowercase hex).
+    /// Revision of the fixed entry placed in Copilot folders (always > 1,
+    /// the full-copy revision of earlier builds).
+    public let entryRevision: Int
+    /// SHA-256 of the manifest bytes as verified (recorded in the selection).
+    let manifestHash: String
+    /// Placed files (`extension.mjs` = the loader, LICENSE): name -> SHA-256.
     let hashes: [String: String]
+    /// Placed files: name -> bytes.
     let contents: [String: Data]
+    /// SHA-256s of standalone observer entries a manual copy may hold.
+    let adoptableEntries: Set<String>
+    /// Canonical absolute path of the verified payload folder.
+    let location: String?
+    /// On a read-only volume (disk image, App Translocation): never selected.
+    let readOnlyLocation: Bool
 
     enum Problem: Error, Equatable {
         /// No payload folder (for example `swift run`).
@@ -89,11 +167,14 @@ public struct CopilotObserverPayload: Sendable, Equatable {
         let format: String
         let version: Int
         let revision: Int
+        let entryRevision: Int
         let files: [String: String]
+        let modules: [String]
+        let adoptable: [String]
     }
 
     /// Reads and verifies the payload folder: exactly the manifest plus the
-    /// four expected regular files (bounded), each matching its SHA-256.
+    /// expected regular files (bounded), each matching its SHA-256.
     static func load(directory: URL) -> Result<CopilotObserverPayload, Problem> {
         let parentFD: FileDescriptor
         switch SecureFS.openAnchorDirectory(directory.deletingLastPathComponent().path) {
@@ -114,17 +195,37 @@ public struct CopilotObserverPayload: Sendable, Equatable {
               let manifest = try? JSONDecoder().decode(Manifest.self, from: manifestData),
               manifest.format == manifestFormat, manifest.version == manifestVersion,
               (1...maxRevision).contains(manifest.revision),
+              (2...maxRevision).contains(manifest.entryRevision),
               Set(manifest.files.keys) == fileNames,
-              manifest.files.values.allSatisfy(isSHA256Hex)
+              manifest.files.values.allSatisfy(isSHA256Hex),
+              manifest.modules == moduleNames,
+              (1...maxAdoptable).contains(manifest.adoptable.count),
+              manifest.adoptable.allSatisfy(isSHA256Hex)
         else { return .failure(.invalid) }
-        var contents: [String: Data] = [:]
+        var bundled: [String: Data] = [:]
         for name in fileNames {
             guard let data = readRegularFile(in: folder, name: name, limit: maxFileBytes),
                   !data.isEmpty, sha256Hex(data) == manifest.files[name]
             else { return .failure(.invalid) }
-            contents[name] = data
+            bundled[name] = data
         }
-        return .success(CopilotObserverPayload(revision: manifest.revision, hashes: manifest.files, contents: contents))
+        var hashes: [String: String] = [:]
+        var contents: [String: Data] = [:]
+        for (placed, source) in placedSources {
+            guard let data = bundled[source], let hash = manifest.files[source] else { return .failure(.invalid) }
+            hashes[placed] = hash
+            contents[placed] = data
+        }
+        let location = CopilotObserverDeployer.canonicalPath(of: folder)
+        var volume = statfs()
+        let readOnly = fstatfs(folder.raw, &volume) != 0
+            || volume.f_flags & UInt32(MNT_RDONLY) != 0
+            || (location?.contains("/AppTranslocation/") ?? true)
+        return .success(CopilotObserverPayload(
+            revision: manifest.revision, entryRevision: manifest.entryRevision, manifestHash: sha256Hex(manifestData),
+            hashes: hashes, contents: contents, adoptableEntries: Set(manifest.adoptable),
+            location: location, readOnlyLocation: readOnly
+        ))
     }
 
     static func readRegularFile(in folder: FileDescriptor, name: String, limit: Int) -> Data? {
@@ -175,15 +276,60 @@ public enum CopilotObserverDeploymentFailure: String, Sendable, Equatable {
     /// Watcher's deployment records could not be read or saved.
     case records
     case fileSystem
-    /// A folder changed identity while the files were being placed.
+    /// A folder or file changed identity while the entry was being placed.
     case changedDuringSetup
     /// An interrupted earlier change could not be finished yet.
     case interruptedChange
     /// The account home folder is unknown.
     case accountHome
-    /// Too many kept folders are waiting in Watcher's data folder; new
+    /// Too many kept items are waiting in Watcher's data folder; new
     /// placements pause until the user reviews them (nothing is deleted).
     case tooManyKept
+}
+
+/// Which bundled observer new Copilot sessions load (global, recorded in
+/// Watcher's private data folder; see the file comment).
+public enum CopilotObserverSelection: Sendable, Equatable {
+    /// New sessions load this app's bundled observer.
+    case active
+    /// Automatic observer updates are off: the placed entry stays passive.
+    case paused
+    /// A higher revision selected before stays selected (never a
+    /// downgrade). `available`: its bundle is still there and verifies.
+    case newerSelected(revision: Int, path: String?, available: Bool)
+    /// This copy runs from a read-only location (disk image, App
+    /// Translocation) and is not selected; the previous selection stays.
+    case unsupportedLocation
+    /// The selection could not be saved; the previous one, if any, stays.
+    case failed
+}
+
+/// A one-time offer to switch a manual copy of the observer to the fixed
+/// entry (explicit consent). Only its `extension.mjs` -- a released
+/// standalone observer entry -- is replaced; every other entry stays exactly
+/// as it is. `.adopt` re-checks the folder, that file and the listed
+/// entries under the lock and changes nothing if anything differs.
+public struct CopilotObserverAdoptionOffer: Sendable, Equatable {
+    /// Receipt key (canonical Copilot home path).
+    public let homePath: String
+    /// The fixed-entry revision that would be placed.
+    public let revision: Int
+    /// The folder's other entries (sorted): never touched, now or later.
+    public let preservedFiles: [String]
+    /// Bundled files the folder lacks (`LICENSE`); adoption does not add them.
+    public let missingFiles: [String]
+    let homeIdentity: String
+    let extensionsIdentity: String
+    let folderIdentity: String
+    let entryIdentity: String
+    let entryBirth: Int64
+    let entryHash: String
+    let entryMode: Int
+
+    /// The target folder (absolute; data, never translated).
+    public var targetPath: String {
+        homePath + "/" + CopilotObserverDeployer.extensionsDirectoryName + "/" + CopilotObserverDeployer.extensionName
+    }
 }
 
 /// The placement state shown on the Pets page. Separate from
@@ -198,21 +344,23 @@ public struct CopilotObserverDeploymentStatus: Sendable, Equatable {
         /// The default `~/.copilot` does not exist (yet).
         case homeMissing
         case folderRefused(CopilotObserverFolderProblem)
-        /// A managed, unchanged copy of the bundled revision is in place.
+        /// The managed, unchanged fixed entry of the bundled revision.
         case installed
-        /// A managed, unchanged older revision is in place.
+        /// A managed, unchanged older entry (or an older standalone copy).
         case updateAvailable
-        /// A managed copy of a newer revision is in place (never downgraded).
+        /// A managed entry of a newer revision is in place (never downgraded).
         case newerInstalled
-        /// A copy this app did not place is there; it is never touched.
+        /// A copy this app did not place is there; it is never touched (an
+        /// `adoptionOffer` may let the user switch it, with consent).
         case userManaged
-        /// The managed copy changed after placement; it is never touched.
+        /// The managed copy changed after placement or adoption; it is never
+        /// touched.
         case modified
-        /// The managed copy was deleted outside the app (not put back).
+        /// The managed copy (or entry) was deleted outside the app.
         case deletedByUser
         /// Removed with the app's Remove action (not put back).
         case removed
-        /// Automatic setup is off and nothing is installed.
+        /// Automatic observer updates are off and nothing is installed.
         case optedOut
         /// Nothing is installed (reported for an explicit Update/Remove of a
         /// fresh destination, which never installs anything).
@@ -229,6 +377,7 @@ public struct CopilotObserverDeploymentStatus: Sendable, Equatable {
     }
 
     public var state: State
+    /// "Automatic observer updates": off pauses the observer.
     public var automaticSetup: Bool = true
     public var homeSource: CopilotObserverHomeSource?
     /// The Copilot home as resolved (absolute).
@@ -237,22 +386,52 @@ public struct CopilotObserverDeploymentStatus: Sendable, Equatable {
     public var homeDisplay: String?
     /// The Watcher-only folder choice, if any.
     public var chosenHome: String?
+    /// This app's fixed-entry revision.
     public var bundledRevision: Int?
-    /// The managed copy's revision, when one is in place.
+    /// The managed copy's (entry) revision, when one is in place.
     public var installedRevision: Int?
     /// For `.downgradeBlocked`: the newer revision recorded for this folder.
     public var recordedRevision: Int?
-    /// Every entry kept whole in Watcher's private staging folder: previous
-    /// copies retired by Update/Remove, copies that changed during them,
-    /// unfinished staged files and anything of unknown origin. Never deleted
-    /// by the app.
+    /// The managed copy is an adopted folder (only its entry is managed).
+    public var adopted: Bool = false
+    /// This app's observer implementation revision.
+    public var observerRevision: Int?
+    /// This app's verified payload folder (what it selects).
+    public var payloadPath: String?
+    /// Which observer new sessions load (nil: not evaluated).
+    public var selection: CopilotObserverSelection?
+    /// Every entry kept whole in Watcher's private staging folder. Never
+    /// deleted by the app.
     public var keptCopies: Int = 0
-    /// Watcher's private deployment data folder (records, kept copies).
+    /// Watcher's private deployment data folder (records, kept items).
     public var dataFolder: String?
+    /// For `.userManaged`/`.modified`: a manual copy of the observer that
+    /// may be switched to the fixed entry after explicit confirmation.
+    public var adoptionOffer: CopilotObserverAdoptionOffer?
+    /// What this run changed (or refused), for a one-line notice.
+    public var notice: Notice?
+
+    public enum Notice: Sendable, Equatable {
+        /// The managed copy was replaced by the bundled entry (this run).
+        case updated(from: Int)
+        /// A manual copy's entry was switched to the fixed entry (this run).
+        case adopted
+        /// Adoption was refused: the copy (or its folder) no longer matched
+        /// what was confirmed, so nothing was changed.
+        case adoptionOutdated
+    }
 
     public init(state: State) { self.state = state }
 
     public static let checking = CopilotObserverDeploymentStatus(state: .checking)
+
+    public var canAdopt: Bool { adoptionOffer != nil }
+
+    /// The managed copy is an older standalone copy (placed by an earlier
+    /// build): it observes on its own, so pausing does not apply to it.
+    public var installedIsStandalone: Bool {
+        !adopted && (installedRevision.map { $0 < CopilotObserverDeployer.firstEntryRevision } ?? false)
+    }
 
     /// The target folder for display.
     public var targetDisplay: String? {
@@ -269,10 +448,9 @@ public struct CopilotObserverDeploymentStatus: Sendable, Equatable {
 
     public var canUpdate: Bool { state == .updateAvailable }
 
-    /// Removal of a proven, unchanged managed copy only. An update paused by
-    /// the kept-folder limit still has that copy (`installedRevision` is set
-    /// only for a verified managed copy), so Remove stays available; the
-    /// removal itself re-verifies it.
+    /// Removal of a proven, unchanged managed copy only (the removal itself
+    /// re-verifies it). An update paused by the kept limit still has that
+    /// copy (`installedRevision` is set only for a verified managed copy).
     public var canRemove: Bool {
         switch state {
         case .installed, .updateAvailable, .newerInstalled: return true
@@ -289,46 +467,69 @@ public struct CopilotObserverDeploymentStatus: Sendable, Equatable {
     }
 }
 
-/// Places, updates and removes the bundled observer (see the file comment).
-/// Not thread-safe by itself: callers run one action at a time off the main
-/// thread; separate processes are serialized by the lock file.
+/// Places, updates and removes the fixed entry and records the selection
+/// (see the file comment). Not thread-safe by itself: callers run one action
+/// at a time off the main thread; separate processes are serialized by the
+/// lock file.
 public final class CopilotObserverDeployer: @unchecked Sendable {
     public static let extensionName = "agentic-watcher-observer"
+    /// The CLI's entry file name (the first one it looks for).
+    static let entryFileName = "extension.mjs"
+    /// An `extension.json` beside the entry would make the CLI start it
+    /// only on request (never for a pure observer); such folders are not
+    /// offered for adoption.
+    static let activationManifestName = "extension.json"
+    /// The first entry revision that is the fixed loader; managed copies of
+    /// lower revisions are standalone full copies of earlier builds.
+    static let firstEntryRevision = 3
     static let extensionsDirectoryName = "extensions"
     static let copilotDirectoryName = ".copilot"
     static let dataDirectoryName = "CopilotObserver"
     static let stagingDirectoryName = "staging"
     static let recordsName = "state.json"
     static let recordsTemporaryName = "state.json.tmp"
+    static let selectionName = "selection.json"
+    static let selectionTemporaryName = "selection.json.tmp"
+    static let selectionFormat = "agentic-watcher-observer-selection"
     static let lockName = "deploy.lock"
     static let stagePrefix = "stage-"
     static let keptPrefix = "kept-"
-    /// Verified, unchanged previous copies moved out by Update/Remove.
+    /// Verified, unchanged copies (or entries) moved out by Remove.
     static let retiredPrefix = "removed-"
-    static let maxRecordsBytes = 64 * 1_024
+    /// Verified items replaced by an entry change or an adoption.
+    static let replacedPrefix = "replaced-"
+    static let maxRecordsBytes = 256 * 1_024
+    static let maxSelectionBytes = 4 * 1_024
     static let maxReceipts = 16
     static let maxPathBytes = 1_024
     static let maxCopyEntries = 16
-    /// New placements/updates pause (`.failed(.tooManyKept)`) while this many
-    /// entries of any kind (`removed-…`, `kept-…`, unfinished or unknown)
-    /// wait in the staging folder, so leftovers stay bounded; nothing is
-    /// deleted, and Remove stays available.
+    /// Entries listed for an adoption offer (more: no offer).
+    static let maxListedEntries = 64
+    /// New placements and replacements pause (`.failed(.tooManyKept)`) while
+    /// this many entries of any kind wait in the staging folder, so leftovers
+    /// stay bounded; nothing is deleted, and Remove stays available.
     static let maxKept = 16
+    /// `maxKept`, for the UI's explanation of the pause.
+    public static var keptLimit: Int { maxKept }
 
     public enum Action: Sendable, Equatable {
-        /// Launch / "Try Again": places the files only into a fresh
-        /// destination (no receipt, nothing there) when automatic setup is on.
+        /// Launch / "Try Again": places the entry only into a fresh
+        /// destination and replaces an unchanged managed older entry, both
+        /// only while automatic observer updates are on.
         case automatic
         /// Explicit install or restore into an empty destination.
         case install
-        /// Explicit update of an unchanged managed older revision.
+        /// Explicit replacement of an unchanged managed older entry.
         case update
-        /// Explicit removal of an unchanged managed copy.
+        /// Explicit removal of an unchanged managed copy (adopted: its entry).
         case remove
-        /// Watcher-only opt-out/in of automatic setup (removes nothing).
+        /// Watcher-only "automatic observer updates" (off pauses the
+        /// observer; removes nothing).
         case setAutomaticSetup(Bool)
         /// Watcher-only Copilot folder choice (nil: default resolution).
         case chooseHome(String?)
+        /// Explicit, confirmed switch of exactly the offered manual copy.
+        case adopt(CopilotObserverAdoptionOffer)
     }
 
     let payloadDirectory: URL?
@@ -354,17 +555,18 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
 
     /// This app's deployer: `payloadDirectory` is the bundled payload (nil
     /// when the app is not a packaged bundle), Watcher's data folder is
-    /// `~/Library/Application Support/CopilotAgentsMonitoring`, the account
-    /// home comes from the user database and `COPILOT_HOME` only from this
+    /// `~/Library/Application Support/CopilotAgentsMonitoring` (the loader
+    /// derives the same path from the account database), the account home
+    /// comes from the user database and `COPILOT_HOME` only from this
     /// process's environment (shell startup files are never read).
     public static func forThisApp(payloadDirectory: URL?) -> CopilotObserverDeployer {
-        let base = try? FileManager.default.url(
-            for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false
-        )
         var account: String?
         if let entry = getpwuid(getuid()), let directory = entry.pointee.pw_dir {
             account = String(cString: directory)
         }
+        let base = try? FileManager.default.url(
+            for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false
+        )
         return CopilotObserverDeployer(
             payloadDirectory: payloadDirectory,
             appDataDirectory: base?.appendingPathComponent(AggregateStore.directoryName, isDirectory: true),
@@ -381,14 +583,16 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
         switch payloadDirectory.map({ CopilotObserverPayload.load(directory: $0) }) ?? .failure(.notBundled) {
         case .success(let loaded): payload = loaded
         case .failure(.notBundled):
-            // Unpackaged builds never touch any folder.
+            // Unpackaged builds never touch any folder or the selection.
             status.state = .notBundled
             return status
         case .failure(.invalid):
             status.state = .payloadInvalid
             return status
         }
-        status.bundledRevision = payload.revision
+        status.bundledRevision = payload.entryRevision
+        status.observerRevision = payload.revision
+        status.payloadPath = payload.location
         guard let store = Store.open(appData: appDataDirectory, uid: uid) else {
             status.state = .failed(.appData)
             return status
@@ -414,7 +618,12 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
     private func evaluate(
         _ action: Action, payload: CopilotObserverPayload, store: Store, status: inout CopilotObserverDeploymentStatus
     ) -> CopilotObserverDeploymentStatus.State {
-        guard var records = store.loadRecords() else { return .failed(.records) }
+        guard var records = store.loadRecords() else {
+            // Pausing is always safe: honored even when the records cannot
+            // be read (nothing else changes).
+            if action == .setAutomaticSetup(false) { status.selection = pauseSelection(store: store) }
+            return .failed(.records)
+        }
         let loaded = records
         switch action {
         case .setAutomaticSetup(let enabled):
@@ -429,9 +638,15 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
         default:
             break
         }
-        if records != loaded, !store.saveRecords(records) { return .failed(.records) }
+        if records != loaded, !store.saveRecords(records) {
+            if action == .setAutomaticSetup(false) { status.selection = pauseSelection(store: store) }
+            return .failed(.records)
+        }
         status.automaticSetup = records.automaticSetup
         status.chosenHome = records.chosenHome
+        // The selection is global (not per Copilot folder) and recorded
+        // before anything else, so pausing never waits for placement.
+        status.selection = select(payload: payload, records: &records, store: store)
         if records.pending != nil {
             guard recover(&records, store: store) else { return .failed(.interruptedChange) }
             guard store.saveRecords(records) else { return .failed(.records) }
@@ -460,47 +675,75 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
         }
         let copy = extensions.map { inspectCopy(in: $0, name: Self.extensionName) } ?? .absent
         let receipt = records.receipts[key]
+        var adopting: CopilotObserverAdoptionOffer?
+        if case .adopt(let offer) = action { adopting = offer }
         switch copy {
         case .failed:
             return .failed(.fileSystem)
         case .other:
+            if adopting != nil { status.notice = .adoptionOutdated }
             return receipt?.status == .installed ? .modified : .userManaged
         case .directory:
-            guard let receipt, receipt.status == .installed, Self.matches(copy, receipt.copy) else {
-                return receipt?.status == .installed ? .modified : .userManaged
-            }
-            status.installedRevision = receipt.copy.revision
             guard let extensions else { return .failed(.fileSystem) }
-            if action == .remove {
-                let result = remove(home: home, extensions: extensions, key: key, receipt: receipt, records: &records, store: store)
-                // Removed, or put back changed: no managed revision is in place.
-                if result == .removed || result == .modified { status.installedRevision = nil }
+            if let receipt, receipt.copy.isAdopted, Self.sameDirectory(copy, receipt.copy),
+               let result = evaluateAdopted(
+                   action, payload: payload, home: home, extensions: extensions, key: key, receipt: receipt,
+                   records: &records, store: store, status: &status
+               ) {
                 return result
             }
-            if receipt.copy.revision < payload.revision {
-                guard action == .update else { return .updateAvailable }
-                let result = update(
-                    payload: payload, home: home, extensions: extensions, key: key, receipt: receipt,
-                    records: &records, store: store
+            if let receipt, receipt.status == .installed, !receipt.copy.isAdopted, Self.matches(copy, receipt.copy) {
+                return evaluateManaged(
+                    action, payload: payload, home: home, extensions: extensions, key: key, receipt: receipt,
+                    records: &records, store: store, status: &status
                 )
-                if result == .installed { status.installedRevision = payload.revision }
-                if result == .modified { status.installedRevision = nil }
-                return result
             }
-            return receipt.copy.revision > payload.revision ? .newerInstalled : .installed
+            let unmanaged: CopilotObserverDeploymentStatus.State = receipt?.status == .installed ? .modified : .userManaged
+            // Read-only: offered (never applied) unless `.adopt` confirms
+            // exactly this offer.
+            let offer = adoptionOffer(payload: payload, home: home, extensions: extensions, key: key, receipt: receipt, records: records)
+            guard let adopting else {
+                status.adoptionOffer = offer
+                return unmanaged
+            }
+            guard let offer, offer == adopting else {
+                status.adoptionOffer = offer
+                status.notice = .adoptionOutdated
+                return unmanaged
+            }
+            let result = replaceEntry(
+                .adopt,
+                old: OldEntry(hash: offer.entryHash, mode: offer.entryMode, identity: offer.entryIdentity, birth: offer.entryBirth),
+                folderIdentity: offer.folderIdentity, home: home, extensions: extensions, key: key,
+                payload: payload, records: &records, store: store
+            )
+            switch result {
+            case .installed:
+                status.installedRevision = payload.entryRevision
+                status.adopted = true
+                status.notice = .adopted
+            case .failed(.changedDuringSetup), .userManaged:
+                status.notice = .adoptionOutdated
+            default:
+                break
+            }
+            return result
         case .absent:
-            if let receipt, receipt.copy.revision > payload.revision {
+            if adopting != nil { status.notice = .adoptionOutdated }
+            // Adoption, Update and Remove never install or restore anything.
+            let reportOnly = action == .update || action == .remove || adopting != nil
+            if let receipt, receipt.copy.revision > payload.entryRevision {
                 // A newer revision was placed here and is gone (deleted or
                 // removed): this older app never puts back older bytes,
                 // automatically or with Install. The newer receipt is kept.
                 status.recordedRevision = receipt.copy.revision
-                if receipt.status == .installed, action != .update, action != .remove {
+                if receipt.status == .installed, !reportOnly {
                     records.receipts[key]?.status = .deletedByUser
                     guard store.saveRecords(records) else { return .failed(.records) }
                 }
                 return .downgradeBlocked
             }
-            if action == .update || action == .remove {
+            if reportOnly {
                 // Nothing managed is in place: report only. Never installs,
                 // creates `extensions` or changes the records.
                 switch receipt?.status {
@@ -522,12 +765,216 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
             }
             guard explicit || records.automaticSetup else { return .optedOut }
             let result = install(payload: payload, home: home, extensions: extensions, key: key, records: &records, store: store)
-            if result == .installed { status.installedRevision = payload.revision }
+            if result == .installed { status.installedRevision = payload.entryRevision }
             return result
         }
     }
 
-    // MARK: Transactions
+    /// A managed copy this app placed whole (the fixed entry, or an older
+    /// standalone copy of an earlier build), unchanged.
+    private func evaluateManaged(
+        _ action: Action, payload: CopilotObserverPayload, home: Home, extensions: FileDescriptor, key: String,
+        receipt: Receipt, records: inout Records, store: Store, status: inout CopilotObserverDeploymentStatus
+    ) -> CopilotObserverDeploymentStatus.State {
+        status.installedRevision = receipt.copy.revision
+        if case .adopt = action { status.notice = .adoptionOutdated }
+        if action == .remove {
+            let result = remove(home: home, extensions: extensions, key: key, receipt: receipt, records: &records, store: store)
+            // Removed, or put back changed: no managed revision is in place.
+            if result == .removed || result == .modified { status.installedRevision = nil }
+            return result
+        }
+        if receipt.copy.revision < payload.entryRevision {
+            // Launch/Try Again replaces it only while automatic observer
+            // updates are on; otherwise only the explicit Update does. For
+            // the fixed entry this happens only when its own revision
+            // changes, never for an ordinary app update.
+            let automatic = action == .automatic && records.automaticSetup
+            guard action == .update || automatic else { return .updateAvailable }
+            let result = update(
+                payload: payload, home: home, extensions: extensions, key: key, receipt: receipt,
+                records: &records, store: store
+            )
+            if result == .installed {
+                status.installedRevision = payload.entryRevision
+                status.notice = .updated(from: receipt.copy.revision)
+            }
+            if result == .modified { status.installedRevision = nil }
+            return result
+        }
+        return receipt.copy.revision > payload.entryRevision ? .newerInstalled : .installed
+    }
+
+    /// An adopted folder (the user's), of which only `extension.mjs` is
+    /// managed. nil: not a managed adopted entry any more (the caller
+    /// handles the folder as unmanaged and may offer it again).
+    private func evaluateAdopted(
+        _ action: Action, payload: CopilotObserverPayload, home: Home, extensions: FileDescriptor, key: String,
+        receipt: Receipt, records: inout Records, store: Store, status: inout CopilotObserverDeploymentStatus
+    ) -> CopilotObserverDeploymentStatus.State? {
+        guard case .success(let folder) = SecureFS.openDirectory(in: extensions, name: Self.extensionName, fixedName: true),
+              Self.identity(of: folder).map(Self.identityText) == receipt.copy.identity,
+              let info = Self.info(of: folder), info.st_uid == uid, info.st_mode & 0o022 == 0
+        else { return nil }
+        switch entryFile(in: folder) {
+        case .failed:
+            return .failed(.fileSystem)
+        case .other:
+            return nil
+        case .absent:
+            // The managed entry is gone; the folder stays the user's.
+            let reportOnly = action == .update || action == .remove
+            if case .adopt = action { status.notice = .adoptionOutdated }
+            if receipt.copy.revision > payload.entryRevision {
+                status.recordedRevision = receipt.copy.revision
+                if receipt.status == .installed, !reportOnly {
+                    records.receipts[key]?.status = .deletedByUser
+                    guard store.saveRecords(records) else { return .failed(.records) }
+                }
+                return .downgradeBlocked
+            }
+            if action == .install {
+                // Explicit restore of the entry only (never over anything).
+                let result = replaceEntry(
+                    .install, old: nil, folderIdentity: receipt.copy.identity, home: home, extensions: extensions,
+                    key: key, payload: payload, records: &records, store: store
+                )
+                if result == .installed {
+                    status.installedRevision = payload.entryRevision
+                    status.adopted = true
+                }
+                return result
+            }
+            switch receipt.status {
+            case .installed:
+                if reportOnly { return .deletedByUser }
+                // Deleted outside the app: remembered, never put back automatically.
+                records.receipts[key]?.status = .deletedByUser
+                return store.saveRecords(records) ? .deletedByUser : .failed(.records)
+            case .deletedByUser: return .deletedByUser
+            case .removed: return .removed
+            }
+        case .file(let found):
+            // Ownership is the very file this app placed (durable identity:
+            // device:inode and birth time), not its content: a replacement,
+            // even with the same bytes and mode, is the user's and is never
+            // removed, replaced or claimed (reported as changed). A receipt
+            // without a recorded entry identity never matches.
+            guard receipt.status == .installed,
+                  let entryIdentity = receipt.copy.entryIdentity, let entryBirth = receipt.copy.entryBirth,
+                  found.identity == entryIdentity, found.birth == entryBirth,
+                  found.hash == receipt.copy.files[Self.entryFileName],
+                  found.mode == receipt.copy.fileModes?[Self.entryFileName]
+            else { return nil }
+            status.installedRevision = receipt.copy.revision
+            status.adopted = true
+            if case .adopt = action { status.notice = .adoptionOutdated }
+            if action == .remove {
+                let result = removeEntry(found, folder: folder, home: home, extensions: extensions, key: key, records: &records, store: store)
+                if result == .removed { status.installedRevision = nil }
+                return result
+            }
+            if receipt.copy.revision < payload.entryRevision {
+                let automatic = action == .automatic && records.automaticSetup
+                guard action == .update || automatic else { return .updateAvailable }
+                let result = replaceEntry(
+                    .update, old: OldEntry(hash: found.hash, mode: found.mode, identity: found.identity, birth: found.birth),
+                    folderIdentity: receipt.copy.identity, home: home, extensions: extensions, key: key,
+                    payload: payload, records: &records, store: store
+                )
+                if result == .installed {
+                    status.installedRevision = payload.entryRevision
+                    status.notice = .updated(from: receipt.copy.revision)
+                }
+                return result
+            }
+            return receipt.copy.revision > payload.entryRevision ? .newerInstalled : .installed
+        }
+    }
+
+    // MARK: Selection
+
+    /// Records which bundle new sessions load (see the file comment):
+    /// paused while automatic observer updates are off, otherwise this
+    /// app's verified payload unless a higher revision was selected before
+    /// (kept) or this copy runs from a read-only location (previous kept).
+    private func select(
+        payload: CopilotObserverPayload, records: inout Records, store: Store
+    ) -> CopilotObserverSelection {
+        let existing: Selection?
+        switch store.loadSelection() {
+        case .absent, .invalid:
+            // An unreadable selection is rewritten below; the records keep
+            // the high-water mark too.
+            existing = nil
+        case .loaded(let selection):
+            existing = selection
+        }
+        let highest = max(existing?.highest ?? 0, records.highestRevision ?? 0)
+        var next: Selection
+        let result: CopilotObserverSelection
+        if !records.automaticSetup {
+            next = existing ?? Selection(state: .paused)
+            next.state = .paused
+            next.highest = highest
+            result = .paused
+        } else if payload.revision < highest {
+            next = existing ?? Selection(state: .active)
+            next.state = .active
+            next.highest = highest
+            var available = false
+            if let path = next.payload,
+               case .success(let other) = CopilotObserverPayload.load(directory: URL(fileURLWithPath: path, isDirectory: true)) {
+                // As the loader sees it: the same canonical (link-free)
+                // path, manifest and revision.
+                available = other.location == path && other.manifestHash == next.manifest && other.revision == next.revision
+            }
+            result = .newerSelected(revision: highest, path: next.payload, available: available)
+        } else if let location = payload.location, !payload.readOnlyLocation {
+            next = Selection(
+                state: .active, payload: location, revision: payload.revision, manifest: payload.manifestHash,
+                highest: max(highest, payload.revision)
+            )
+            result = .active
+        } else {
+            next = existing ?? Selection(state: .active)
+            next.state = .active
+            next.highest = highest
+            result = .unsupportedLocation
+        }
+        // Never leaves a selected revision below the high-water mark (the
+        // loader would refuse it anyway): such a selection selects nothing.
+        if let selected = next.revision, selected < next.highest {
+            next.payload = nil
+            next.revision = nil
+            next.manifest = nil
+            if result == .active { return .failed }
+        }
+        guard next.isValid else { return .failed }
+        if next != existing {
+            guard store.saveSelection(next) else { return .failed }
+        }
+        if records.highestRevision != next.highest, next.highest > 0 {
+            records.highestRevision = next.highest
+            // The selection already holds it; a failed save is retried on the next pass.
+            _ = store.saveRecords(records)
+        }
+        return result
+    }
+
+    /// Records "paused" without anything else (keeps the rest as found).
+    private func pauseSelection(store: Store) -> CopilotObserverSelection {
+        var next: Selection
+        if case .loaded(let existing) = store.loadSelection() {
+            next = existing
+        } else {
+            next = Selection(state: .paused)
+        }
+        next.state = .paused
+        return store.saveSelection(next) ? .paused : .failed
+    }
+
+    // MARK: Folder transactions
 
     private func install(
         payload: CopilotObserverPayload, home: Home, extensions existing: FileDescriptor?, key: String,
@@ -576,6 +1023,11 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
         return store.saveRecords(records) ? .installed : .failed(.records)
     }
 
+    /// Replaces an unchanged managed copy placed whole (the fixed entry of
+    /// an older entry revision, or an earlier build's standalone copy) by
+    /// one atomic swap. The displaced old copy is retired whole as
+    /// `replaced-…` (a one-time event per entry revision, never per app
+    /// update).
     private func update(
         payload: CopilotObserverPayload, home: Home, extensions: FileDescriptor, key: String, receipt: Receipt,
         records: inout Records, store: Store
@@ -591,31 +1043,44 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
               Self.matches(inspectCopy(in: extensions, name: Self.extensionName), receipt.copy)
         else { return abandon(records: &records, store: store, result: .failed(.changedDuringSetup)) }
         if renameatx_np(store.staging.raw, stage, extensions.raw, Self.extensionName, UInt32(RENAME_SWAP)) != 0 {
-            let result: CopilotObserverDeploymentStatus.State = errno == EXDEV ? .differentVolume : .failed(.fileSystem)
+            let code = errno
+            let result: CopilotObserverDeploymentStatus.State = code == EXDEV ? .differentVolume : .failed(.fileSystem)
             return abandon(records: &records, store: store, result: result)
         }
-        // The stage name now holds what was at the target a moment ago.
-        if Self.matches(inspectCopy(in: store.staging, name: stage), receipt.copy) {
-            // Unchanged old copy: retired whole in the private staging folder, else kept.
+        // Both sides are checked: the stage name must now hold the old copy
+        // and the target (named path chain re-checked, not only the held
+        // descriptors) exactly the staged copy.
+        let displacedUnchanged = Self.matches(inspectCopy(in: store.staging, name: stage), receipt.copy)
+        let publishedExact = stillInPlace(home: home, extensions: extensions)
+            && Self.matches(inspectCopy(in: extensions, name: Self.extensionName), staged)
+        if displacedUnchanged && publishedExact {
             settleStage(records.pending, mayBePublished: true, store: store)
             records.receipts[key] = Receipt(status: .installed, copy: staged)
             records.pending = nil
             return store.saveRecords(records) ? .installed : .failed(.records)
         }
-        // It changed in the meantime: swap it back untouched.
-        if renameatx_np(store.staging.raw, stage, extensions.raw, Self.extensionName, UInt32(RENAME_SWAP)) == 0 {
-            // The stage again holds our briefly published copy: retired only
-            // if it still matches exactly, otherwise kept.
-            settleStage(records.pending, mayBePublished: true, store: store)
+        guard let pending = records.pending else { return .failed(.records) }
+        // Something changed in the meantime: swap back, but only while our
+        // own staged copy is what the target holds (never moves anything
+        // else out of the Copilot folder). A same-user process renaming
+        // entries inside Watcher's private staging folder at this instant
+        // could still substitute what goes back (not claimed either way).
+        if case .success(let published) = SecureFS.statEntry(in: extensions, name: Self.extensionName, fixedName: true),
+           Self.identityText(published.identity) == staged.identity,
+           renameatx_np(store.staging.raw, stage, extensions.raw, Self.extensionName, UInt32(RENAME_SWAP)) == 0 {
+            settleStage(pending, mayBePublished: true, store: store)
             records.pending = nil
             _ = store.saveRecords(records)
-            return .modified
+            // The old copy is back at the target as it was found.
+            return displacedUnchanged ? .failed(.changedDuringSetup) : .modified
         }
-        // Could not swap back: our new copy stays published; theirs is kept.
-        store.keep(stage)
-        records.receipts[key] = Receipt(status: .installed, copy: staged)
+        // Could not swap back: whatever was displaced is kept; nothing is
+        // claimed, so the target (which no longer matches the receipt) is
+        // never touched.
+        settleStage(pending, mayBePublished: false, store: store)
         records.pending = nil
-        return store.saveRecords(records) ? .installed : .failed(.records)
+        guard store.saveRecords(records) else { return .failed(.records) }
+        return .modified
     }
 
     private func remove(
@@ -640,7 +1105,7 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
             return store.saveRecords(records) ? result : .failed(.records)
         }
         if Self.matches(inspectCopy(in: store.staging, name: stage), receipt.copy) {
-            // Out of the CLI's folder: retired whole in the private staging folder, else kept.
+            // Out of the CLI's folder: retired whole in the private staging folder.
             settleStage(records.pending, mayBePublished: true, store: store)
             records.receipts[key]?.status = .removed
             records.pending = nil
@@ -658,10 +1123,10 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
     }
 
     /// Records the intent, creates the private stage, records its identity,
-    /// writes the payload and records the result -- each step saved before
-    /// the next, so recovery always knows which folder is ours and whether
-    /// it could have been published. nil: failed (`records.pending` is nil
-    /// if even the intent could not be saved).
+    /// writes the placed files and records the result -- each step saved
+    /// before the next, so recovery always knows which folder is ours and
+    /// whether it could have been published. nil: failed
+    /// (`records.pending` is nil if even the intent could not be saved).
     private func prepareStage(
         _ operation: Pending.Operation, key: String, old: Snapshot?, payload: CopilotObserverPayload,
         records: inout Records, store: Store
@@ -685,7 +1150,8 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
     private func abandon(
         records: inout Records, store: Store, result: CopilotObserverDeploymentStatus.State
     ) -> CopilotObserverDeploymentStatus.State {
-        settleStage(records.pending, mayBePublished: false, store: store)
+        guard let pending = records.pending else { return result }
+        settleStage(pending, mayBePublished: false, store: store)
         records.pending = nil
         // If this save fails the next run's recovery finds no published copy
         // and claims nothing.
@@ -693,54 +1159,206 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
         return result
     }
 
-    /// Disposes of whatever is at the recorded stage name (used for aborted
-    /// attempts and by startup recovery alike). Every move is one atomic,
+    /// Disposes of whatever is at the recorded stage name (aborted attempts
+    /// and startup recovery alike). Every move is one atomic,
     /// non-overwriting rename inside the private staging folder through its
-    /// descriptor (no path is resolved, nothing leaves the folder); no file
-    /// is ever unlinked or moved individually:
+    /// descriptor; nothing is ever unlinked:
     /// - the old managed folder (recorded identity), or our own stage that
-    ///   may have been published, is retired as `removed-…` only if
-    ///   identity, every byte and the exact recorded modes still match;
-    /// - everything else (our own unpublished or changed stage, even an empty
-    ///   one; a foreign folder swapped in; an unknown or unrecorded identity)
-    ///   is kept whole as `kept-…`. Nothing is ever deleted (no `rmdir`:
-    ///   an identity check before a path-based delete could not exclude a
-    ///   concurrently substituted folder).
+    ///   may have been published, is retired (`removed-…` for Remove,
+    ///   `replaced-…` otherwise) only if identity, every byte and the exact
+    ///   recorded modes still match;
+    /// - everything else (our own unpublished or changed stage, even an
+    ///   empty one; a foreign folder swapped in; an unknown identity) is
+    ///   kept whole as `kept-…`.
     /// If a rename fails the entry simply stays where it is; every entry in
     /// the staging folder is counted and shown (`Store.leftoverCount`).
-    private func settleStage(_ pending: Pending?, mayBePublished: Bool, store: Store) {
-        guard let pending else { return }
+    @discardableResult
+    private func settleStage(_ pending: Pending?, mayBePublished: Bool, store: Store) -> String? {
+        guard let pending else { return nil }
         let name = pending.stage
+        let retired = pending.operation == .remove ? Self.retiredPrefix : Self.replacedPrefix
         let lookup = inspectCopy(in: store.staging, name: name)
         switch lookup {
         case .absent:
-            return
+            return nil
         case .failed, .other:
-            store.keep(name)
-            return
+            return store.keep(name)
         case .directory(let identity, _):
             let text = Self.identityText(identity)
             if let old = pending.old, text == old.identity {
-                if Self.matches(lookup, old) { store.retire(name) } else { store.keep(name) }
-            } else if let own = pending.stageIdentity, text == own,
-                      mayBePublished, let new = pending.new, Self.matches(lookup, new) {
-                // Our possibly published copy, unchanged.
-                store.retire(name)
-            } else {
-                // Anything else, even empty: kept whole.
-                store.keep(name)
+                return Self.matches(lookup, old) ? store.relocate(name, prefix: retired) : store.keep(name)
             }
+            if let own = pending.stageIdentity, text == own, mayBePublished, let new = pending.new, Self.matches(lookup, new) {
+                // Our possibly published copy, unchanged.
+                return store.relocate(name, prefix: retired)
+            }
+            return store.keep(name)
         }
     }
 
-    /// Finishes an interrupted transaction. Claims a copy only when its
-    /// identity and every byte match what this app staged; staged leftovers
-    /// are settled by `settleStage` (nothing unproven is ever deleted).
-    /// Returns false (intent kept for a later run) when the destination or
-    /// stage cannot be read now.
+    // MARK: Entry transactions (adopted folders)
+
+    struct OldEntry {
+        var hash: String
+        var mode: Int
+        /// The exact file confirmed (adoption) or recorded (update): its
+        /// "device:inode" and birth time. nil: whatever matches now.
+        var identity: String?
+        var birth: Int64?
+    }
+
+    /// Places the loader as `extension.mjs` in the existing folder
+    /// `folderIdentity` (an adopted folder), touching nothing else in it.
+    /// With `old`: one atomic swap with a staged file, only if the entry is
+    /// still exactly `old`; the displaced entry ends up in the staging
+    /// folder, retired as `replaced-…` once both names are verified.
+    /// Without `old`: one atomic, non-overwriting publish into a missing
+    /// entry. On success the folder is recorded as adopted (only its entry
+    /// is managed).
+    private func replaceEntry(
+        _ kind: EntryChange.Kind, old: OldEntry?, folderIdentity: String, home: Home, extensions: FileDescriptor,
+        key: String, payload: CopilotObserverPayload, records: inout Records, store: Store
+    ) -> CopilotObserverDeploymentStatus.State {
+        guard Self.device(of: extensions) == store.stagingDevice else { return .differentVolume }
+        guard records.receipts[key] != nil || records.receipts.count < Self.maxReceipts else { return .failed(.records) }
+        guard store.leftoverCount() < Self.maxKept else { return .failed(.tooManyKept) }
+        guard let data = payload.contents[Self.entryFileName], let hash = payload.hashes[Self.entryFileName] else {
+            return .failed(.fileSystem)
+        }
+        // Intent first: a crash from here on is finished from the records.
+        let stage = Self.newName(Self.stagePrefix)
+        records.pending = Pending(
+            operation: .replaceEntry, destination: key, stage: stage, stageIdentity: nil, new: nil, old: nil,
+            entry: EntryChange(kind: kind, folder: folderIdentity, revision: payload.entryRevision, newHash: hash, oldHash: old?.hash)
+        )
+        guard store.saveRecords(records) else {
+            records.pending = nil
+            return .failed(.records)
+        }
+        guard let staged = store.createStageFile(stage, data: data) else {
+            return abandonEntry(records: &records, store: store, result: .failed(.fileSystem))
+        }
+        let stagedText = Self.identityText(staged.identity)
+        records.pending?.stageIdentity = stagedText
+        records.pending?.entry?.newMode = staged.mode
+        records.pending?.entry?.newBirth = staged.birth
+        guard store.saveRecords(records) else { return abandonEntry(records: &records, store: store, result: .failed(.records)) }
+        // Right before the change: the same folders, and (with `old`) the
+        // very entry checked.
+        guard stillInPlace(home: home, extensions: extensions),
+              case .success(let folder) = SecureFS.openDirectory(in: extensions, name: Self.extensionName, fixedName: true),
+              Self.identity(of: folder).map(Self.identityText) == folderIdentity,
+              let info = Self.info(of: folder), info.st_uid == uid, info.st_mode & 0o022 == 0
+        else { return abandonEntry(records: &records, store: store, result: .failed(.changedDuringSetup)) }
+        guard let old else {
+            if renameatx_np(store.staging.raw, stage, folder.raw, Self.entryFileName, UInt32(RENAME_EXCL)) != 0 {
+                let code = errno
+                let result: CopilotObserverDeploymentStatus.State =
+                    code == EEXIST ? .userManaged : (code == EXDEV ? .differentVolume : .failed(.fileSystem))
+                return abandonEntry(records: &records, store: store, result: result)
+            }
+            records.pending = nil
+            guard entryIdentity(in: folder, name: Self.entryFileName) == stagedText else {
+                // Replaced right after publication: never claimed.
+                _ = store.saveRecords(records)
+                return .userManaged
+            }
+            records.receipts[key] = Receipt(
+                status: .installed,
+                copy: Snapshot.adoptedEntry(
+                    folder: folderIdentity, revision: payload.entryRevision, hash: hash, mode: staged.mode,
+                    entry: stagedText, birth: staged.birth
+                )
+            )
+            return store.saveRecords(records) ? .installed : .failed(.records)
+        }
+        guard case .file(let found) = entryFile(in: folder), found.hash == old.hash, found.mode == old.mode,
+              old.identity.map({ $0 == found.identity }) ?? true, old.birth.map({ $0 == found.birth }) ?? true
+        else { return abandonEntry(records: &records, store: store, result: .failed(.changedDuringSetup)) }
+        records.pending?.entry?.oldIdentity = found.identity
+        guard store.saveRecords(records) else { return abandonEntry(records: &records, store: store, result: .failed(.records)) }
+        if renameatx_np(store.staging.raw, stage, folder.raw, Self.entryFileName, UInt32(RENAME_SWAP)) != 0 {
+            let code = errno
+            return abandonEntry(records: &records, store: store, result: code == EXDEV ? .differentVolume : .failed(.fileSystem))
+        }
+        let published = entryIdentity(in: folder, name: Self.entryFileName)
+        let displaced = entryIdentity(in: store.staging, name: stage)
+        if published == stagedText, displaced == found.identity {
+            records.receipts[key] = Receipt(
+                status: .installed,
+                copy: Snapshot.adoptedEntry(
+                    folder: folderIdentity, revision: payload.entryRevision, hash: hash, mode: staged.mode,
+                    entry: stagedText, birth: staged.birth
+                )
+            )
+            // The replaced entry, verified: kept whole, never deleted.
+            store.relocate(stage, prefix: Self.replacedPrefix)
+            records.pending = nil
+            return store.saveRecords(records) ? .installed : .failed(.records)
+        }
+        // Something changed at the instant of the swap: undone only while our
+        // own staged file is the one published (nothing else is ever moved
+        // back); then whatever is at the stage name is kept whole.
+        if published == stagedText {
+            _ = renameatx_np(store.staging.raw, stage, folder.raw, Self.entryFileName, UInt32(RENAME_SWAP))
+        }
+        return abandonEntry(records: &records, store: store, result: .failed(.changedDuringSetup))
+    }
+
+    /// Keeps whatever is at the recorded stage name whole and clears the
+    /// intent (an entry change that did not happen or was undone).
+    private func abandonEntry(
+        records: inout Records, store: Store, result: CopilotObserverDeploymentStatus.State
+    ) -> CopilotObserverDeploymentStatus.State {
+        guard let pending = records.pending else { return result }
+        if case .failure(.notFound) = SecureFS.statEntry(in: store.staging, name: pending.stage) {
+            // Nothing there.
+        } else {
+            store.keep(pending.stage)
+        }
+        records.pending = nil
+        _ = store.saveRecords(records)
+        return result
+    }
+
+    /// Remove for an adopted folder: moves only the managed entry out (one
+    /// non-overwriting rename into the staging folder, retired as
+    /// `removed-…`); the folder and everything else in it stay. A crash
+    /// right after the move leaves the entry missing, which the next run
+    /// reports as deleted (never put back automatically).
+    private func removeEntry(
+        _ found: EntryFile, folder: FileDescriptor, home: Home, extensions: FileDescriptor, key: String,
+        records: inout Records, store: Store
+    ) -> CopilotObserverDeploymentStatus.State {
+        guard Self.device(of: extensions) == store.stagingDevice else { return .differentVolume }
+        guard stillInPlace(home: home, extensions: extensions) else { return .failed(.changedDuringSetup) }
+        let target = Self.newName(Self.retiredPrefix)
+        guard renameatx_np(folder.raw, Self.entryFileName, store.staging.raw, target, UInt32(RENAME_EXCL)) == 0 else {
+            return errno == EXDEV ? .differentVolume : .failed(.fileSystem)
+        }
+        if entryIdentity(in: store.staging, name: target) == found.identity {
+            records.receipts[key]?.status = .removed
+            return store.saveRecords(records) ? .removed : .failed(.records)
+        }
+        // Replaced between the check and the move: put back what was moved
+        // (never over anything), otherwise keep it whole.
+        if renameatx_np(store.staging.raw, target, folder.raw, Self.entryFileName, UInt32(RENAME_EXCL)) != 0 {
+            store.keep(target)
+        }
+        return .failed(.changedDuringSetup)
+    }
+
+    // MARK: Recovery
+
+    /// Finishes an interrupted transaction. Claims a copy (or entry) only
+    /// when its identity and every byte match what this app staged; staged
+    /// leftovers are retired or kept, never deleted. Returns false (intent
+    /// kept for a later run) when the destination or stage cannot be read
+    /// now.
     private func recover(_ records: inout Records, store: Store) -> Bool {
         guard let pending = records.pending else { return true }
         let target: CopyLookup
+        var targetExtensions: FileDescriptor?
         switch openHome(path: pending.destination) {
         case .missing:
             target = .absent
@@ -751,7 +1369,9 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
         case .opened(let home):
             switch openExtensions(in: home.fd) {
             case .absent: target = .absent
-            case .opened(let extensions): target = inspectCopy(in: extensions, name: Self.extensionName)
+            case .opened(let extensions):
+                targetExtensions = extensions
+                target = inspectCopy(in: extensions, name: Self.extensionName)
             case .refused(.extensionsUnreadable): return false
             case .refused: target = .other
             }
@@ -759,20 +1379,77 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
         if case .failed = target { return false }
         if case .failed = inspectCopy(in: store.staging, name: pending.stage) { return false }
         switch pending.operation {
-        case .install, .update:
+        case .replaceEntry:
+            recoverEntry(pending, extensions: targetExtensions, records: &records, store: store)
+        case .install:
+            // Published with a non-overwriting rename: nothing displaced.
             if let new = pending.new, Self.matches(target, new) {
                 records.receipts[pending.destination] = Receipt(status: .installed, copy: new)
             }
+            settleStage(pending, mayBePublished: true, store: store)
+        case .update:
+            // Published by a swap: claimed only if the stage name now holds
+            // the old folder (recorded identity) exactly as recorded. A
+            // changed old folder is swapped back (the user's own folder,
+            // proven by identity, while our copy is what the target holds);
+            // a foreign folder, or nothing, at the stage name proves nothing,
+            // so nothing is claimed or moved (the target then never matches
+            // the receipt and is never touched) and that entry is kept.
+            if let new = pending.new, Self.matches(target, new) {
+                let stageLookup = inspectCopy(in: store.staging, name: pending.stage)
+                let displacedIsOld = pending.old.map { Self.sameDirectory(stageLookup, $0) } ?? false
+                if displacedIsOld, let old = pending.old, Self.matches(stageLookup, old) {
+                    records.receipts[pending.destination] = Receipt(status: .installed, copy: new)
+                } else if displacedIsOld, let extensions = targetExtensions,
+                          case .success(let published) = SecureFS.statEntry(in: extensions, name: Self.extensionName, fixedName: true),
+                          Self.identityText(published.identity) == new.identity {
+                    _ = renameatx_np(store.staging.raw, pending.stage, extensions.raw, Self.extensionName, UInt32(RENAME_SWAP))
+                }
+            }
+            settleStage(pending, mayBePublished: true, store: store)
         case .remove:
             if case .absent = target, let old = pending.old,
                records.receipts[pending.destination]?.copy == old {
                 records.receipts[pending.destination]?.status = .removed
             }
+            settleStage(pending, mayBePublished: true, store: store)
         }
-        // After a crash our stage may have been published (and swapped back).
-        settleStage(pending, mayBePublished: true, store: store)
         records.pending = nil
         return true
+    }
+
+    /// Finishes an interrupted entry change: claimed only if the folder
+    /// (recorded identity) holds our staged file (recorded identity) as its
+    /// entry; the displaced entry is retired only if it is the very one
+    /// checked before the swap, anything else at the stage name is kept.
+    private func recoverEntry(_ pending: Pending, extensions: FileDescriptor?, records: inout Records, store: Store) {
+        guard let entry = pending.entry else { return }
+        var published: String?
+        if let extensions,
+           case .success(let folder) = SecureFS.openDirectory(in: extensions, name: Self.extensionName, fixedName: true),
+           Self.identity(of: folder).map(Self.identityText) == entry.folder {
+            published = entryIdentity(in: folder, name: Self.entryFileName)
+        }
+        let atStage = entryIdentity(in: store.staging, name: pending.stage)
+        var stageIsOld = false
+        if let own = pending.stageIdentity, published == own, let mode = entry.newMode, let birth = entry.newBirth {
+            records.receipts[pending.destination] = Receipt(
+                status: .installed,
+                copy: Snapshot.adoptedEntry(
+                    folder: entry.folder, revision: entry.revision, hash: entry.newHash, mode: mode, entry: own, birth: birth
+                )
+            )
+            stageIsOld = atStage != nil && atStage == entry.oldIdentity
+        }
+        switch SecureFS.statEntry(in: store.staging, name: pending.stage) {
+        case .failure(.notFound): break
+        default:
+            if stageIsOld {
+                store.relocate(pending.stage, prefix: Self.replacedPrefix)
+            } else {
+                store.keep(pending.stage)
+            }
+        }
     }
 
     /// True while the Copilot home path still names the opened folder and
@@ -932,11 +1609,17 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
 
     static func permissionBits(_ info: stat) -> Int { Int(info.st_mode & 0o7777) }
 
-    /// Identity, every byte and the exact recorded permissions. A snapshot
-    /// without recorded modes (written by an earlier build) never matches:
-    /// such a copy is treated as changed and never modified.
+    /// Birth time in nanoseconds (kept by a rename, never by a replacement).
+    static func birthTime(_ info: stat) -> Int64 {
+        Int64(info.st_birthtimespec.tv_sec) &* 1_000_000_000 &+ Int64(info.st_birthtimespec.tv_nsec)
+    }
+
+    /// Identity, every byte and the exact recorded permissions of a copy
+    /// placed whole. A snapshot without recorded modes (an earlier build, or
+    /// an adopted folder's receipt) never matches.
     static func matches(_ lookup: CopyLookup, _ copy: Snapshot) -> Bool {
-        guard case .directory(let identity, let found) = lookup, let contents = found,
+        guard !copy.isAdopted,
+              case .directory(let identity, let found) = lookup, let contents = found,
               let directoryMode = copy.directoryMode, let fileModes = copy.fileModes
         else { return false }
         return identityText(identity) == copy.identity && contents.files == copy.files
@@ -948,6 +1631,83 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
         return identityText(identity) == copy.identity
     }
 
+    // MARK: Entry files and adoption
+
+    struct EntryFile: Equatable {
+        /// "device:inode".
+        var identity: String
+        /// Birth time (nanoseconds): with the identity, a durable identity
+        /// that a replacement (even with the same bytes and mode) never has.
+        var birth: Int64
+        var hash: String
+        var mode: Int
+    }
+
+    enum EntryLookup: Equatable {
+        case absent
+        case failed
+        /// Not a single-link regular file owned by this user and not
+        /// writable by others (or too large).
+        case other
+        case file(EntryFile)
+    }
+
+    /// The folder's `extension.mjs`, read once through one no-follow
+    /// descriptor.
+    private func entryFile(in folder: FileDescriptor) -> EntryLookup {
+        switch SecureFS.openRegularFile(in: folder, name: Self.entryFileName) {
+        case .failure(.notFound): return .absent
+        case .failure(.permissionDenied), .failure(.readFailed): return .failed
+        case .failure: return .other
+        case .success(let opened):
+            guard let info = Self.info(of: opened.0), info.st_uid == uid, info.st_mode & 0o022 == 0,
+                  let data = Self.readAll(opened.0, limit: CopilotObserverPayload.maxFileBytes)
+            else { return .other }
+            return .file(EntryFile(
+                identity: Self.identityText(opened.1.identity), birth: Self.birthTime(info),
+                hash: CopilotObserverPayload.sha256Hex(data),
+                mode: Self.permissionBits(info)
+            ))
+        }
+    }
+
+    /// "device:inode" of a regular file at `name` (not followed), else nil.
+    private func entryIdentity(in folder: FileDescriptor, name: String) -> String? {
+        guard case .success(let info) = SecureFS.statEntry(in: folder, name: name), info.isRegular else { return nil }
+        return Self.identityText(info.identity)
+    }
+
+    /// The adoption offer for an unmanaged folder, or nil (read-only).
+    /// Conservative: a real folder owned by this user and not writable by
+    /// others whose `extension.mjs` is a single-link regular file with the
+    /// same properties and the bytes of a released standalone observer entry
+    /// (manifest `adoptable`), no `extension.json` beside it, a complete
+    /// listing of at most `maxListedEntries` entries, and no newer entry
+    /// revision recorded for this folder.
+    private func adoptionOffer(
+        payload: CopilotObserverPayload, home: Home, extensions: FileDescriptor, key: String,
+        receipt: Receipt?, records: Records
+    ) -> CopilotObserverAdoptionOffer? {
+        if let receipt, receipt.copy.revision > payload.entryRevision { return nil }
+        guard records.receipts[key] != nil || records.receipts.count < Self.maxReceipts,
+              let homeIdentity = Self.identity(of: home.fd), let extensionsIdentity = Self.identity(of: extensions),
+              case .success(let folder) = SecureFS.openDirectory(in: extensions, name: Self.extensionName, fixedName: true),
+              let info = Self.info(of: folder), info.st_uid == uid, info.st_mode & 0o022 == 0,
+              case .file(let entry) = entryFile(in: folder), payload.adoptableEntries.contains(entry.hash),
+              case .failure(.notFound) = SecureFS.statEntry(in: folder, name: Self.activationManifestName)
+        else { return nil }
+        let listing = SecureFS.listNames(in: folder, limit: Self.maxListedEntries)
+        guard !listing.failed, !listing.truncated else { return nil }
+        let others = listing.names.filter { $0 != Self.entryFileName }.sorted()
+        return CopilotObserverAdoptionOffer(
+            homePath: key, revision: payload.entryRevision, preservedFiles: others,
+            missingFiles: others.contains(CopilotObserverPayload.licenseName) ? [] : [CopilotObserverPayload.licenseName],
+            homeIdentity: Self.identityText(homeIdentity), extensionsIdentity: Self.identityText(extensionsIdentity),
+            folderIdentity: Self.identityText(FileStat(info).identity), entryIdentity: entry.identity, entryBirth: entry.birth,
+            entryHash: entry.hash, entryMode: entry.mode
+        )
+    }
+
     // MARK: Records (Watcher's private data folder only)
 
     struct Snapshot: Codable, Equatable {
@@ -957,9 +1717,30 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
         /// File name -> SHA-256.
         var files: [String: String]
         /// Exact permission bits of the folder and of each file as placed
-        /// (nil only in records of an earlier build: never matches).
+        /// (nil folder mode: an earlier build's record, or an adopted
+        /// folder -- then never matched as a whole folder, by any build).
         var directoryMode: Int?
         var fileModes: [String: Int]?
+        /// An adopted folder: the user's own folder, of which only
+        /// `extension.mjs` (the only entry of `files`) is managed.
+        var adopted: Bool? = nil
+        /// Adopted folders: the durable identity of the very entry file this
+        /// app placed ("device:inode" and birth time, nanoseconds). Required
+        /// for the entry to count as managed (nil never matches).
+        var entryIdentity: String? = nil
+        var entryBirth: Int64? = nil
+
+        var isAdopted: Bool { adopted == true }
+
+        static func adoptedEntry(
+            folder: String, revision: Int, hash: String, mode: Int, entry: String, birth: Int64
+        ) -> Snapshot {
+            Snapshot(
+                identity: folder, revision: revision, files: [CopilotObserverDeployer.entryFileName: hash],
+                directoryMode: nil, fileModes: [CopilotObserverDeployer.entryFileName: mode], adopted: true,
+                entryIdentity: entry, entryBirth: birth
+            )
+        }
 
         var isValid: Bool {
             CopilotObserverDeployer.isIdentityText(identity)
@@ -970,6 +1751,10 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
                 && (fileModes.map { modes in
                     Set(modes.keys) == Set(files.keys) && modes.values.allSatisfy { (0...0o7777).contains($0) }
                 } ?? true)
+                && (!isAdopted
+                    || (Set(files.keys) == [CopilotObserverDeployer.entryFileName] && directoryMode == nil && fileModes != nil))
+                && (entryIdentity.map(CopilotObserverDeployer.isIdentityText) ?? true)
+                && (entryIdentity == nil) == (entryBirth == nil)
         }
 
         static let maxFiles = 8
@@ -986,11 +1771,48 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
         var copy: Snapshot
     }
 
+    /// An entry change in an adopted (or to-be-adopted) folder.
+    struct EntryChange: Codable, Equatable {
+        enum Kind: String, Codable {
+            /// A manual copy's entry is switched (explicit consent).
+            case adopt
+            /// A missing entry is restored (explicit Install).
+            case install
+            /// The managed entry is replaced by a newer entry revision.
+            case update
+        }
+
+        var kind: Kind
+        /// "device:inode" of the folder.
+        var folder: String
+        var revision: Int
+        var newHash: String
+        /// Permission bits of the staged file (set once it is written).
+        var newMode: Int? = nil
+        /// Birth time of the staged file (set with `newMode`).
+        var newBirth: Int64? = nil
+        var oldHash: String? = nil
+        /// "device:inode" of the entry checked right before the swap.
+        var oldIdentity: String? = nil
+
+        var isValid: Bool {
+            CopilotObserverDeployer.isIdentityText(folder)
+                && (1...CopilotObserverPayload.maxRevision).contains(revision)
+                && CopilotObserverPayload.isSHA256Hex(newHash)
+                && (newMode.map { (0...0o7777).contains($0) } ?? true)
+                && (oldHash.map(CopilotObserverPayload.isSHA256Hex) ?? true)
+                && (oldIdentity.map(CopilotObserverDeployer.isIdentityText) ?? true)
+        }
+    }
+
     struct Pending: Codable, Equatable {
         enum Operation: String, Codable {
             case install
             case update
             case remove
+            /// Unknown to earlier builds: while it is pending they cannot
+            /// decode the records and change nothing (fail closed).
+            case replaceEntry
         }
 
         var operation: Operation
@@ -998,29 +1820,40 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
         var destination: String
         /// Entry name in the private staging folder.
         var stage: String
-        /// "device:inode" of the stage folder this app created (recorded
-        /// before anything is written into it); nil until then.
+        /// "device:inode" of the stage this app created (recorded before
+        /// anything is written into it, or before it can be published).
         var stageIdentity: String?
         /// The staged copy; set only once fully written, and always before
         /// it can be published.
         var new: Snapshot?
         /// The managed copy being replaced or removed.
         var old: Snapshot?
+        /// `.replaceEntry` only.
+        var entry: EntryChange? = nil
 
         var isValid: Bool {
             CopilotObserverDeployer.isAcceptableKey(destination)
                 && CopilotObserverDeployer.isStageName(stage)
                 && (stageIdentity.map(CopilotObserverDeployer.isIdentityText) ?? true)
                 && (new?.isValid ?? true) && (old?.isValid ?? true)
+                && (operation == .replaceEntry) == (entry != nil)
+                && (entry?.isValid ?? true)
         }
     }
 
     struct Records: Codable, Equatable {
+        /// Always 1: earlier builds read these records (new fields are
+        /// optional and ignored by them). The unreleased version 2 is
+        /// refused (fail closed).
         var version = 1
+        /// "Automatic observer updates" (off: the observer is paused).
         var automaticSetup = true
         var chosenHome: String?
         var receipts: [String: Receipt] = [:]
         var pending: Pending?
+        /// Highest implementation revision ever selected (also in the
+        /// selection); never selected lower.
+        var highestRevision: Int? = nil
 
         var isValid: Bool {
             version == 1
@@ -1028,7 +1861,43 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
                 && receipts.count <= CopilotObserverDeployer.maxReceipts
                 && receipts.allSatisfy { CopilotObserverDeployer.isAcceptableKey($0.key) && $0.value.copy.isValid }
                 && (pending?.isValid ?? true)
+                && (highestRevision.map { (1...CopilotObserverPayload.maxRevision).contains($0) } ?? true)
         }
+    }
+
+    /// What the loader reads (`selection.json`; see the loader for the exact
+    /// checks it applies).
+    struct Selection: Codable, Equatable {
+        enum State: String, Codable {
+            case active
+            case paused
+        }
+
+        var format = CopilotObserverDeployer.selectionFormat
+        var version = 1
+        var state: State
+        /// Canonical absolute path of the selected payload folder.
+        var payload: String? = nil
+        var revision: Int? = nil
+        /// SHA-256 of that payload's manifest bytes as verified.
+        var manifest: String? = nil
+        /// Highest implementation revision ever selected (0: none yet).
+        var highest = 0
+
+        var isValid: Bool {
+            format == CopilotObserverDeployer.selectionFormat && version == 1
+                && (0...CopilotObserverPayload.maxRevision).contains(highest)
+                && (payload == nil) == (revision == nil) && (payload == nil) == (manifest == nil)
+                && (payload.map { CopilotObserverDeployer.split($0) != nil } ?? true)
+                && (revision.map { (1...CopilotObserverPayload.maxRevision).contains($0) && $0 >= highest } ?? true)
+                && (manifest.map(CopilotObserverPayload.isSHA256Hex) ?? true)
+        }
+    }
+
+    enum SelectionLoad {
+        case absent
+        case invalid
+        case loaded(Selection)
     }
 
     enum LockResult {
@@ -1038,8 +1907,8 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
     }
 
     /// Watcher's private deployment folder:
-    /// `<app data>/CopilotObserver/` (`0700`) with `state.json` (`0600`),
-    /// `deploy.lock` and `staging/` (`0700`).
+    /// `<app data>/CopilotObserver/` (`0700`) with `state.json` and
+    /// `selection.json` (`0600`), `deploy.lock` and `staging/` (`0700`).
     final class Store {
         let directory: FileDescriptor
         let staging: FileDescriptor
@@ -1113,14 +1982,49 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
             }
         }
 
-        /// Written to a private temporary file, `fsync`ed and renamed.
         func saveRecords(_ records: Records) -> Bool {
+            var records = records
+            records.version = 1
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
             guard records.isValid, let data = try? encoder.encode(records),
                   data.count <= CopilotObserverDeployer.maxRecordsBytes
             else { return false }
-            let temporary = CopilotObserverDeployer.recordsTemporaryName
+            return replaceFile(
+                CopilotObserverDeployer.recordsName, temporary: CopilotObserverDeployer.recordsTemporaryName, data: data
+            )
+        }
+
+        func loadSelection() -> SelectionLoad {
+            switch SecureFS.openRegularFile(in: directory, name: CopilotObserverDeployer.selectionName) {
+            case .failure(.notFound):
+                return .absent
+            case .failure:
+                return .invalid
+            case .success(let opened):
+                guard let info = CopilotObserverDeployer.info(of: opened.0), info.st_uid == uid,
+                      let data = CopilotObserverDeployer.readAll(opened.0, limit: CopilotObserverDeployer.maxSelectionBytes),
+                      let selection = try? JSONDecoder().decode(Selection.self, from: data),
+                      selection.isValid
+                else { return .invalid }
+                return .loaded(selection)
+            }
+        }
+
+        func saveSelection(_ selection: Selection) -> Bool {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            guard selection.isValid, let data = try? encoder.encode(selection),
+                  data.count <= CopilotObserverDeployer.maxSelectionBytes
+            else { return false }
+            return replaceFile(
+                CopilotObserverDeployer.selectionName, temporary: CopilotObserverDeployer.selectionTemporaryName, data: data
+            )
+        }
+
+        /// Written to a private (`0600`) temporary file, `fsync`ed and
+        /// renamed over `name` (readers see the old or the new file whole).
+        private func replaceFile(_ name: String, temporary: String, data: Data) -> Bool {
             unlinkat(directory.raw, temporary, 0)
             let raw = openat(directory.raw, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard raw >= 0 else { return false }
@@ -1128,9 +2032,7 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
                 let fd = FileDescriptor(raw)
                 return CopilotObserverDeployer.writeAll(fd.raw, data) && fsync(fd.raw) == 0
             }()
-            guard written,
-                  renameat(directory.raw, temporary, directory.raw, CopilotObserverDeployer.recordsName) == 0
-            else {
+            guard written, renameat(directory.raw, temporary, directory.raw, name) == 0 else {
                 unlinkat(directory.raw, temporary, 0)
                 return false
             }
@@ -1146,7 +2048,21 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
             return CopilotObserverDeployer.identity(of: folder)
         }
 
-        /// Writes the payload into the stage folder created as `identity`.
+        /// Creates a new private (`0600`) stage file holding `data`; returns
+        /// its identity and permission bits. A partly written file stays
+        /// (kept by the caller, never deleted).
+        func createStageFile(_ name: String, data: Data) -> (identity: FileIdentity, mode: Int, birth: Int64)? {
+            let raw = openat(staging.raw, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard raw >= 0 else { return nil }
+            let fd = FileDescriptor(raw)
+            guard CopilotObserverDeployer.writeAll(fd.raw, data), fsync(fd.raw) == 0,
+                  let info = CopilotObserverDeployer.info(of: fd)
+            else { return nil }
+            fsync(staging.raw)
+            return (FileStat(info).identity, CopilotObserverDeployer.permissionBits(info), CopilotObserverDeployer.birthTime(info))
+        }
+
+        /// Writes the placed files into the stage folder created as `identity`.
         func fillStage(_ name: String, identity: FileIdentity, payload: CopilotObserverPayload) -> Snapshot? {
             guard case .success(let folder) = SecureFS.openDirectory(in: staging, name: name),
                   CopilotObserverDeployer.identity(of: folder) == identity
@@ -1164,29 +2080,31 @@ public final class CopilotObserverDeployer: @unchecked Sendable {
             }
             guard fsync(folder.raw) == 0, let folderInfo = CopilotObserverDeployer.info(of: folder) else { return nil }
             return Snapshot(
-                identity: CopilotObserverDeployer.identityText(identity), revision: payload.revision, files: payload.hashes,
+                identity: CopilotObserverDeployer.identityText(identity), revision: payload.entryRevision, files: payload.hashes,
                 directoryMode: CopilotObserverDeployer.permissionBits(folderInfo), fileModes: fileModes
             )
         }
 
-        /// Retires a verified, unchanged previous copy as `removed-…`.
-        func retire(_ name: String) { relocate(name, prefix: CopilotObserverDeployer.retiredPrefix) }
-
-        /// Keeps an entry whole under a `kept-` name.
-        func keep(_ name: String) { relocate(name, prefix: CopilotObserverDeployer.keptPrefix) }
+        /// Keeps an entry whole under a `kept-` name (returned; the old name
+        /// if the rename failed).
+        @discardableResult
+        func keep(_ name: String) -> String { relocate(name, prefix: CopilotObserverDeployer.keptPrefix) }
 
         /// One atomic, non-overwriting rename within the staging folder,
-        /// through its descriptor. On failure the entry stays where it is
-        /// (still counted by `leftoverCount`). The app never deletes these.
-        private func relocate(_ name: String, prefix: String) {
-            _ = renameatx_np(staging.raw, name, staging.raw, CopilotObserverDeployer.newName(prefix), UInt32(RENAME_EXCL))
+        /// through its descriptor, to a fresh `prefix` name. On failure the
+        /// entry stays where it is (still counted by `leftoverCount`). The
+        /// app never deletes these.
+        @discardableResult
+        func relocate(_ name: String, prefix: String) -> String {
+            let target = CopilotObserverDeployer.newName(prefix)
+            return renameatx_np(staging.raw, name, staging.raw, target, UInt32(RENAME_EXCL)) == 0 ? target : name
         }
 
         /// Every entry in the staging folder is a leftover kept for the
-        /// user (retired copies, kept copies, unfinished or orphaned stages,
-        /// names from earlier builds); all of them are shown and count toward
-        /// `maxKept`, with no distinction by name. A listing that fails or is
-        /// truncated counts as 64 (at the limit).
+        /// user (replaced, removed or kept items, unfinished or orphaned
+        /// stages, names from earlier builds); all of them are shown and
+        /// count toward `maxKept`, with no distinction by name. A listing
+        /// that fails or is truncated counts as 64 (at the limit).
         func leftoverCount() -> Int {
             let listing = SecureFS.listNames(in: staging, limit: 64)
             guard !listing.failed, !listing.truncated else { return 64 }

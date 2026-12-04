@@ -8,23 +8,61 @@
 // Privacy: the SDK hands this process full event payloads in memory. This
 // module reads only the allowlisted fields below (`READ_FIELDS`), keeps raw
 // request/tool-call IDs in memory only for exact joins, and produces only
-// fixed enums, booleans, integer epoch milliseconds and 128-bit SHA-256
-// digests. No prompt, message, question text or schema, answer, command,
-// argument, result, code, file path, name or raw ID is ever written.
+// fixed enums, booleans, integer epoch milliseconds, 128-bit SHA-256
+// digests and (usage document only) bounded unsigned token counts. No prompt, message,
+// question text or schema, answer, command, argument, result, code, file
+// path, name, model/provider, cost, raw ID (including `apiCallId`) or
+// payload is ever written.
+//
+// Two documents per observer: the activity document (`document()`, format
+// `agentic-watcher-native-feed` version 1, byte-for-byte the schema every
+// Agentic Watcher version reads) and a separate, optional usage document
+// (`usageDocument()`, format `agentic-watcher-native-usage`, its own file).
+// Older apps never look at the usage file, so they keep their activity;
+// newer apps read it only for a writer whose activity document they
+// accepted, and a bad usage file never affects activity.
 //
 // No I/O here (unit-testable with plain `node --test`); `extension.mjs`
-// joins the session and writes the document.
+// joins the session and writes the documents.
 
 import { createHash } from 'node:crypto';
 
 export const FORMAT = 'agentic-watcher-native-feed';
 export const VERSION = 1;
+/** The separate partial usage preview document (`usage-<writer>.json`). */
+export const USAGE_FORMAT = 'agentic-watcher-native-usage';
+export const USAGE_VERSION = 1;
 export const DIGEST_DOMAIN = 'agentic-watcher-native-v1';
 export const MAX_CHILDREN = 32;
 export const MAX_PENDING_INPUT = 16;
 export const MAX_ASK_CALLS = 32;
 /** Marks older than this are omitted (the app refuses marks older than 30 days). */
 export const MAX_MARK_AGE_MS = 25 * 86_400_000;
+/** Most `assistant.usage` calls counted per connection (then dropped). */
+export const MAX_USAGE_CALLS = 1_000_000;
+/** Largest per-call token value accepted (else that value is unknown). */
+export const MAX_CALL_TOKENS = 1_000_000_000;
+/** Largest running sum per token field (a call that would exceed it is dropped). */
+export const MAX_TOTAL_TOKENS = 1_000_000_000_000;
+/** Largest context-window value accepted (`session.usage_info`). */
+export const MAX_CONTEXT_TOKENS = 1_000_000_000;
+/**
+ * Usage events dated earlier than the connection by more than this are not
+ * counted (they precede the observation window).
+ */
+export const CONNECT_SKEW_MS = 5_000;
+/**
+ * Usage events dated later than the observer's clock by more than this are
+ * implausible (same bound as the app's future skew) and never counted.
+ */
+export const MAX_FUTURE_SKEW_MS = 120_000;
+/**
+ * Fixed capacity of the counted-event identity set (memory only, 64-bit
+ * digests, never evicted). Once it is full no further call can be proven
+ * unique, so no further call is counted (each is dropped instead): the
+ * preview never counts one event twice. This also bounds `calls`.
+ */
+export const MAX_USAGE_EVENT_IDS = 8_192;
 
 /** Exact agent names with a pose (same list as `PetAgentRole.exactNames`). */
 const ROLE_BY_NAME = new Map([
@@ -35,12 +73,16 @@ const ROLE_BY_NAME = new Map([
 ]);
 
 /** The only event types handled; every other event is ignored unread. */
+/** Events that feed only the usage preview (never activity). */
+export const USAGE_TYPES = new Set(['assistant.usage', 'session.usage_info']);
+
 export const HANDLED_TYPES = new Set([
   'session.start', 'session.resume', 'session.shutdown',
   'assistant.turn_start', 'tool.execution_start', 'tool.execution_complete',
   'subagent.started', 'subagent.completed', 'subagent.failed',
   'assistant.idle', 'session.idle',
   'elicitation.requested', 'elicitation.completed', 'human_response.recorded',
+  'assistant.usage', 'session.usage_info',
 ]);
 // `assistant.turn_end` is deliberately not handled: it ends one model turn,
 // not the foreground loop, and is never idle or success. Permission events
@@ -61,7 +103,22 @@ export const READ_FIELDS = Object.freeze({
   'elicitation.requested': Object.freeze(['requestId', 'toolCallId', 'mode', 'elicitationSource']),
   'elicitation.completed': Object.freeze(['requestId']),
   'human_response.recorded': Object.freeze(['requestId']),
+  // Numeric token counts only: never `model`, `apiCallId`, `cost`,
+  // `copilotUsage`, quota snapshots or any other field.
+  'assistant.usage': Object.freeze([
+    'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens',
+  ]),
+  'session.usage_info': Object.freeze(['currentTokens', 'tokenLimit']),
 });
+
+/** Document key → `assistant.usage` field (input includes cache; reasoning is part of output). */
+const USAGE_FIELDS = Object.freeze([
+  ['input', 'inputTokens'],
+  ['output', 'outputTokens'],
+  ['cacheRead', 'cacheReadTokens'],
+  ['cacheWrite', 'cacheWriteTokens'],
+  ['reasoning', 'reasoningTokens'],
+]);
 
 /** First 16 bytes of SHA-256 over the NUL-joined UTF-8 parts, lowercase hex. */
 export function digest(parts) {
@@ -126,6 +183,142 @@ function later(a, b) {
   return Math.max(a, b);
 }
 
+/** An unsigned safe integer within `max`, else null (unknown, never zero). */
+function count(value, max) {
+  return Number.isSafeInteger(value) && value >= 0 && value <= max ? value : null;
+}
+
+/**
+ * Partial, memory-only usage preview for one connection: cumulative sums of
+ * the `assistant.usage` calls this observer saw since it connected, and the
+ * latest root `session.usage_info` context window. Events before the
+ * connection or while it was not listening are never seen, so the preview
+ * is never complete; it is not billing and never a cost.
+ * - A field is null (unknown) once any counted call lacked a valid value
+ *   for it; it is never filled with zero.
+ * - A call is *dropped* (not counted; `dropped` true) when it is undated,
+ *   dated implausibly far in the future, unattributable, has no usable
+ *   event identity, has no valid token value, or would exceed a bound.
+ *   Every counted field therefore covers exactly the same `calls`.
+ * - Every counted event's envelope `id` is remembered (memory only, as a
+ *   digest, never written or evicted) for the whole connection, so a
+ *   repeated delivery of it is ignored: never counted twice, never
+ *   "dropped". When that fixed-capacity set (`MAX_USAGE_EVENT_IDS`) is
+ *   full, uniqueness of a new event can no longer be established, so every
+ *   further new call is dropped (not counted; `dropped` true) until the
+ *   observer process ends (a new observer starts a new preview).
+ * - A context report dated implausibly far in the future makes the
+ *   context unknown without moving the latest-report time.
+ * - Subset fields (cache read/write of input, reasoning of output) that
+ *   contradict their whole in one call are unknown for that call.
+ */
+export class UsagePreview {
+  /** `connectedAt` null: a disabled preview (counts nothing, publishes nothing). */
+  constructor(connectedAt, now = () => Date.now()) {
+    this.connectedAt = Number.isSafeInteger(connectedAt) ? connectedAt : null;
+    this.now = now;
+    /** digests of every counted event identity (memory only; fixed capacity, never evicted) */
+    this.seen = new Set();
+    this.calls = 0;
+    this.dropped = false;
+    /** document key → running sum, or null once unknown */
+    this.sums = Object.fromEntries(USAGE_FIELDS.map(([key]) => [key, 0]));
+    /** { current, limit, at } or null (none yet, or the latest was malformed) */
+    this.context = null;
+    this.contextAt = null;
+  }
+
+  inWindow(at) {
+    return this.connectedAt === null || at >= this.connectedAt - CONNECT_SKEW_MS;
+  }
+
+  /** Dated implausibly far ahead of this process's clock. */
+  inFuture(at) {
+    const now = this.now();
+    return !Number.isFinite(now) || at > now + MAX_FUTURE_SKEW_MS;
+  }
+
+  /**
+   * One `assistant.usage` (`values`: allowlisted raw fields; `eventId`: the
+   * envelope `id`, digested at once and never written); returns whether
+   * the preview changed.
+   */
+  noteCall(at, attributable, values, eventId) {
+    if (this.connectedAt === null) return false;
+    if (at !== null && !this.inWindow(at)) return false;
+    if (at === null || this.inFuture(at) || !attributable || !isIdentifier(eventId)) return this.drop();
+    // 64 bits suffice: a collision can only make a distinct call look like
+    // a repeat (an undercount), never count one call twice.
+    const identity = digest([DIGEST_DOMAIN, 'usage-event', eventId]).slice(0, 16);
+    // A repeated delivery of a counted event changes nothing.
+    if (this.seen.has(identity)) return false;
+    // Full identity set: a new call can no longer be proven unique.
+    if (this.seen.size >= MAX_USAGE_EVENT_IDS || this.calls >= MAX_USAGE_CALLS) return this.drop();
+    const call = {};
+    for (const [key, raw] of USAGE_FIELDS) call[key] = count(values[raw], MAX_CALL_TOKENS);
+    if (USAGE_FIELDS.every(([key]) => call[key] === null)) return this.drop();
+    if (call.input !== null && (call.cacheRead ?? 0) + (call.cacheWrite ?? 0) > call.input) {
+      call.cacheRead = null;
+      call.cacheWrite = null;
+    }
+    if (call.output !== null && call.reasoning !== null && call.reasoning > call.output) call.reasoning = null;
+    for (const [key] of USAGE_FIELDS) {
+      const sum = this.sums[key];
+      if (sum !== null && call[key] !== null && sum + call[key] > MAX_TOTAL_TOKENS) return this.drop();
+    }
+    for (const [key] of USAGE_FIELDS) {
+      const sum = this.sums[key];
+      this.sums[key] = sum === null || call[key] === null ? null : sum + call[key];
+    }
+    this.calls += 1;
+    this.seen.add(identity);
+    return true;
+  }
+
+  drop() {
+    const changed = !this.dropped;
+    this.dropped = true;
+    return changed;
+  }
+
+  /** One root `session.usage_info`; the latest report wins (malformed → unknown). */
+  noteContext(at, current, limit) {
+    if (this.connectedAt === null) return false;
+    if (at !== null && !this.inWindow(at)) return false;
+    if (at !== null && this.inFuture(at)) {
+      // Implausible time: the current size is unknown, and the time must
+      // not hold back later valid reports.
+      const changed = this.context !== null;
+      this.context = null;
+      return changed;
+    }
+    if (at !== null && this.contextAt !== null && at < this.contextAt) return false;
+    const valid = at !== null
+      ? { current: count(current, MAX_CONTEXT_TOKENS), limit: count(limit, MAX_CONTEXT_TOKENS), at }
+      : null;
+    const next = valid !== null && valid.current !== null && valid.limit !== null && valid.limit > 0 ? valid : null;
+    if (at !== null) this.contextAt = at;
+    const changed = JSON.stringify(next) !== JSON.stringify(this.context);
+    this.context = next;
+    return changed;
+  }
+
+  /** The bounded `usage` document value (null: no preview for this connection). */
+  document(floor, heartbeatAt) {
+    if (this.connectedAt === null || this.connectedAt < floor || this.connectedAt > heartbeatAt) return null;
+    const known = this.calls > 0;
+    const value = {
+      since: this.connectedAt,
+      calls: this.calls,
+      dropped: this.dropped,
+    };
+    for (const [key] of USAGE_FIELDS) value[key] = known ? this.sums[key] : null;
+    const context = this.context !== null && this.context.at >= floor ? this.context : null;
+    value.context = context === null ? null : { current: context.current, limit: context.limit, at: context.at };
+    return value;
+  }
+}
+
 /**
  * Reads one allowlisted `data` field. Throws on a field outside the list,
  * so a future edit cannot silently widen what is read.
@@ -137,9 +330,16 @@ function field(type, data, key) {
 
 /** Memory-only observer state for one joined session. */
 export class ObserverState {
-  constructor(sessionId) {
+  /**
+   * @param connectedAt integer epoch ms when the observer joined (the start
+   *   of the usage preview window); without it no usage preview is kept.
+   * @param now this process's clock (implausible future usage times).
+   */
+  constructor(sessionId, { connectedAt = null, now = () => Date.now() } = {}) {
     if (!isIdentifier(sessionId)) throw new Error('invalid session');
     this.sessionId = sessionId;
+    this.clock = now;
+    this.usage = new UsagePreview(connectedAt, now);
     this.root = { opening: null, work: null, idle: null, sessionIdle: null, shutdown: null, idleAborted: false };
     this.latestIdle = null;
     /** agent digest → { role, work, end } (least recently updated first) */
@@ -165,6 +365,9 @@ export class ObserverState {
     if (typeof type !== 'string' || !HANDLED_TYPES.has(type)) return false;
     const attribution = event.agentId;
     const isRoot = attribution === undefined || attribution === null;
+    if (type === 'assistant.usage' || type === 'session.usage_info') {
+      return this.observeUsage(type, event, isRoot || isIdentifier(attribution), isRoot);
+    }
     if (!isRoot && !isIdentifier(attribution)) return false;
     const agent = isRoot ? null : agentDigest(this.sessionId, attribution);
     // Exact provenance for joins: this session (one state per joined
@@ -285,6 +488,38 @@ export class ObserverState {
     }
   }
 
+  /**
+   * Usage metadata only (never lifecycle, input or actor state). Sub-agent
+   * calls count like root calls (the preview may include them); only the
+   * root's context window is kept.
+   */
+  observeUsage(type, event, attributable, isRoot) {
+    const at = parseTime(event.timestamp);
+    const data = event.data !== null && typeof event.data === 'object' ? event.data : {};
+    if (type === 'assistant.usage') {
+      const values = {};
+      for (const key of READ_FIELDS[type]) values[key] = field(type, data, key);
+      // The envelope `id` is used only for repeat detection (digested at
+      // once; never written).
+      return this.usage.noteCall(at, attributable, values, event.id);
+    }
+    if (!isRoot) return false;
+    return this.usage.noteContext(at, field(type, data, 'currentTokens'), field(type, data, 'tokenLimit'));
+  }
+
+  /**
+   * Disables the usage preview for the rest of this observer process (the
+   * root it belongs to could no longer be established): everything
+   * accumulated is discarded, nothing is counted or published again (no
+   * usage document). Activity is unaffected. Idempotent; returns whether
+   * the preview was enabled before.
+   */
+  disableUsage() {
+    const wasEnabled = this.usage.connectedAt !== null;
+    this.usage = new UsagePreview(null, this.clock);
+    return wasEnabled;
+  }
+
   noteIdle(at, aborted) {
     if (this.latestIdle === null || at >= this.latestIdle) {
       this.latestIdle = at;
@@ -333,7 +568,19 @@ export class ObserverState {
     this.children.delete(victim);
   }
 
-  /** The feed document (schema: `PetNativeFeed.swift`). */
+  /**
+   * The separate usage document (schema: `PetNativeFeed.swift`), or null
+   * when this connection has no preview (then no usage file is kept). It
+   * repeats the activity document's writer, generation, home and session
+   * so the app joins the two exactly; it carries no activity.
+   */
+  usageDocument({ writer, generation, seq, heartbeatAt, home, session }) {
+    const usage = this.usage.document(heartbeatAt - MAX_MARK_AGE_MS, heartbeatAt);
+    if (usage === null) return null;
+    return { format: USAGE_FORMAT, version: USAGE_VERSION, writer, generation, seq, heartbeatAt, home, session, usage };
+  }
+
+  /** The activity document (schema: `PetNativeFeed.swift`; unchanged version 1). */
   document({ writer, generation, seq, heartbeatAt, connected, home, session }) {
     const floor = heartbeatAt - MAX_MARK_AGE_MS;
     const mark = (value) => (value !== null && value >= floor ? value : null);

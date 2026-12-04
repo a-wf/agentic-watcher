@@ -269,6 +269,13 @@ public struct SessionSnapshot: Identifiable, Sendable {
     /// Root start/resume/shutdown evidence (schema v7). Only consulted when
     /// shutdown records exist; see `mainStatus`.
     public var mainLifecycle: MainSessionLifecycle = .notRecorded
+    /// Native observer overlay of the latest pass (memory only): present
+    /// only while a fresh, validated feed matched this session exactly.
+    /// Separate from the recorded lifecycle: it never changes `mainStatus`,
+    /// invocation states, usage totals or anything stored. `nil` (stale,
+    /// disconnected, refused, overflowed, unmatched, off or absent feed)
+    /// means the session shows log evidence only.
+    public var observer: SessionObserverOverlay? = nil
 
     public var openInvocations: Int { invocations.filter { $0.state == .open }.count }
     /// Terminal invocations currently active by follow-up evidence.

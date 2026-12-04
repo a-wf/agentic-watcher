@@ -52,6 +52,36 @@ import Foundation
 //   sub-agent's end or a session start/resume/shutdown — never by idle);
 //   `since` must be set when > 0. `overflow` is true while an evicted
 //   working actor or an unrecorded question makes the document incomplete.
+// Optional usage preview: a separate file per writer,
+// `usage-<same 32 hex>.json` (same directory, ownership, mode, single-link
+// and no-follow rules; at most `maxUsageFileBytes`), opened by exact name
+// only for a writer whose activity document above was accepted, fresh and
+// matched this pass. Apps that predate it never read it, so a newer
+// observer keeps their activity unchanged. Schema (version 1; every key
+// required, no other key, no duplicate keys):
+//   { "format": "agentic-watcher-native-usage", "version": 1,
+//     "writer": hex, "generation": int>=1, "seq": int>=1, "heartbeatAt": ms,
+//     "home": hex, "session": hex,
+//     "usage": { "since": ms, "calls": 0...1_000_000, "dropped": bool,
+//                "input": n|null, "output": n|null, "cacheRead": n|null,
+//                "cacheWrite": n|null, "reasoning": n|null,   (n: 0...10^12)
+//                "context": null | { "current": 0...10^9, "limit": 1...10^9, "at": ms } } }
+// - `writer` (and the file name), `generation`, `home` and `session` must
+//   equal the accepted activity document's, and `seq` must not be ahead of
+//   it (the writer publishes activity first, so a usage file newer than the
+//   activity read this pass is not yet authorized by it); `heartbeatAt` must
+//   be fresh on its own; (generation, seq) has its own anti-rollback record
+//   per writer, updated only after every other check passed.
+// - It is a partial preview only (`NativeUsagePreview`): cumulative
+//   `assistant.usage` token counts the writer saw since it connected
+//   (`usage.since`) and the latest root `session.usage_info` context
+//   window. Anything missing, malformed, oversize, stale, rolled back,
+//   mismatched, out of bounds or inconsistent (cache read + write above
+//   input, reasoning above output, any count with `calls` 0) only drops the
+//   preview (an invalid `context` only drops the context); it never affects
+//   activity, status counts or the pet. Never stored, never added to
+//   usage-record totals or billing, and never summed across writers (a new
+//   observer starts a new preview).
 
 /// Anonymous status of the optional native feed (counts only).
 public struct PetNativeFeedStatus: Sendable, Equatable {
@@ -323,28 +353,46 @@ struct PetNativeFeedProgress {
     }
 
     private var writers: [String: Entry] = [:]
+    /// The same record for the writers' separate usage documents (its own
+    /// positions; never mixed with activity documents).
+    private var usageWriters: [String: Entry] = [:]
 
     var count: Int { writers.count }
+    var usageCount: Int { usageWriters.count }
 
     /// Accepts the document's position unless it is lower than one already
     /// read for its writer (a rollback), or the same position with other
     /// bytes (a rewrite). A refused document leaves the record unchanged.
     mutating func accept(writer: String, generation: Int64, seq: Int64, content: String, now: Date) -> Bool {
+        Self.accept(&writers, writer: writer, generation: generation, seq: seq, content: content, now: now)
+    }
+
+    /// `accept` for a writer's usage document (separate record).
+    mutating func acceptUsage(writer: String, generation: Int64, seq: Int64, content: String, now: Date) -> Bool {
+        Self.accept(&usageWriters, writer: writer, generation: generation, seq: seq, content: content, now: now)
+    }
+
+    private static func accept(
+        _ writers: inout [String: Entry], writer: String, generation: Int64, seq: Int64, content: String, now: Date
+    ) -> Bool {
         if let entry = writers[writer] {
             if generation < entry.generation || (generation == entry.generation && seq < entry.seq) { return false }
             if generation == entry.generation, seq == entry.seq, content != entry.content { return false }
         }
         writers[writer] = Entry(generation: generation, seq: seq, content: content, seenAt: now)
-        if writers.count > Self.capacity {
+        if writers.count > capacity {
             let keep = writers.sorted { lhs, rhs in
                 lhs.value.seenAt != rhs.value.seenAt ? lhs.value.seenAt > rhs.value.seenAt : lhs.key < rhs.key
-            }.prefix(Self.capacity)
+            }.prefix(capacity)
             writers = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
         }
         return true
     }
 
-    mutating func removeAll() { writers.removeAll() }
+    mutating func removeAll() {
+        writers.removeAll()
+        usageWriters.removeAll()
+    }
 }
 
 /// One parsed, validated document (before freshness and matching).
@@ -361,9 +409,30 @@ struct PetNativeFeedDocument: Equatable {
     let marks: PetNativeSessionMarks
 }
 
+/// One parsed, validated usage preview document (before joining).
+struct PetNativeUsageDocument: Equatable {
+    /// Digest of the exact bytes (rewrite detection only).
+    let content: String
+    let writer: String
+    let generation: Int64
+    let seq: Int64
+    let heartbeatAt: Date
+    let home: String
+    let session: String
+    let usage: NativeUsagePreview
+}
+
 public enum PetNativeFeed {
     static let format = "agentic-watcher-native-feed"
     static let version = 1
+    static let usageFormat = "agentic-watcher-native-usage"
+    static let usageVersion = 1
+    static let maxUsageFileBytes = 4 * 1_024
+    static let maxUsageCalls: Int64 = 1_000_000
+    static let maxUsageTokens: Int64 = 1_000_000_000_000
+    static let maxContextTokens: Int64 = 1_000_000_000
+    /// The writer counts usage dated at most this long before it connected.
+    static let usageConnectSkew: TimeInterval = 5
     static let directoryName = "NativeFeed"
     static let maxFileBytes = 16 * 1_024
     static let maxFiles = 32
@@ -424,6 +493,19 @@ public enum PetNativeFeed {
         var status: PetNativeFeedStatus
         /// Fresh, matched marks by session key.
         var sessions: [String: PetNativeSessionMarks]
+        /// Latest heartbeat of the fresh, matched feeds by session key.
+        var heartbeats: [String: Date] = [:]
+        /// Oldest heartbeat among the feeds contributing to that session's
+        /// marks (the merged marks are current only while every one of them
+        /// is fresh).
+        var oldestHeartbeats: [String: Date] = [:]
+        /// Partial usage preview by session key: of the matched feeds that
+        /// carry one, the most recently connected writer's (never summed
+        /// across writers).
+        var usage: [String: NativeUsagePreview] = [:]
+        /// The heartbeat of the usage document each preview came from (its
+        /// own freshness).
+        var usageHeartbeats: [String: Date] = [:]
     }
 
     /// Reads and validates the feed directory. `rootIdentity` is the
@@ -482,6 +564,7 @@ public enum PetNativeFeed {
         let home = homeDigest(rootIdentity)
         var sessionsByDigest: [String: String] = [:]
         for key in sessionKeys { sessionsByDigest[sessionDigest(rootIdentity, sessionKey: key)] = key }
+        var usageSources: [String: (since: Date, heartbeat: Date, writer: String)] = [:]
         for candidate in candidates {
             let document: PetNativeFeedDocument
             switch load(name: candidate.name, in: dir, now: now) {
@@ -514,6 +597,21 @@ public enum PetNativeFeed {
             } else {
                 result.sessions[key] = document.marks
             }
+            result.heartbeats[key] = PetSessionActivityMarks.later(result.heartbeats[key], document.heartbeatAt)
+            result.oldestHeartbeats[key] = min(result.oldestHeartbeats[key] ?? document.heartbeatAt, document.heartbeatAt)
+            // Optional usage preview: only after the activity document was
+            // fully accepted; its own failures change nothing above.
+            if let sample = usagePreview(for: document, in: dir, now: now, progress: &progress) {
+                let usage = sample.preview
+                let candidate = (since: usage.since, heartbeat: sample.heartbeatAt, writer: document.writer)
+                if let current = usageSources[key],
+                   (current.since, current.heartbeat, current.writer) >= (candidate.since, candidate.heartbeat, candidate.writer) {
+                    continue
+                }
+                usageSources[key] = candidate
+                result.usage[key] = usage
+                result.usageHeartbeats[key] = sample.heartbeatAt
+            }
         }
         result.status.liveSessions = result.sessions.count
         return result
@@ -531,6 +629,18 @@ public enum PetNativeFeed {
     }
 
     private static func load(name: String, in dir: FileDescriptor, now: Date) -> Swift.Result<PetNativeFeedDocument, PetNativeFeedRejection> {
+        switch readPrivateFile(name: name, in: dir, maxBytes: maxFileBytes) {
+        case .failure(let rejection): return .failure(rejection)
+        case .success(let data): return parse(data, now: now)
+        }
+    }
+
+    /// Reads one feed-directory file by exact name: regular, single link,
+    /// no symlink, owned by this user, mode exactly `0600`, at most
+    /// `maxBytes`.
+    private static func readPrivateFile(
+        name: String, in dir: FileDescriptor, maxBytes: Int
+    ) -> Swift.Result<Data, PetNativeFeedRejection> {
         let fd: FileDescriptor
         switch SecureFS.openRegularFile(in: dir, name: name) {
         case .success(let opened): fd = opened.0
@@ -540,18 +650,46 @@ public enum PetNativeFeed {
         guard fstat(fd.raw, &info) == 0, info.st_uid == getuid(), info.st_mode & 0o777 == 0o600 else {
             return .failure(.untrusted)
         }
-        guard info.st_size >= 0, info.st_size <= Int64(maxFileBytes) else { return .failure(.oversize) }
+        guard info.st_size >= 0, info.st_size <= Int64(maxBytes) else { return .failure(.oversize) }
         var data = Data()
         let chunk = 4_096
         var buffer = [UInt8](repeating: 0, count: chunk)
-        while data.count <= maxFileBytes {
+        while data.count <= maxBytes {
             let count = Darwin.read(fd.raw, &buffer, chunk)
             if count < 0 { return .failure(.malformed) }
             if count == 0 { break }
             data.append(contentsOf: buffer.prefix(count))
         }
-        guard data.count <= maxFileBytes else { return .failure(.oversize) }
-        return parse(data, now: now)
+        guard data.count <= maxBytes else { return .failure(.oversize) }
+        return .success(data)
+    }
+
+    /// The usage preview of one accepted, fresh, matched activity document:
+    /// its writer's `usage-<writer>.json`, joined exactly (writer,
+    /// generation, home, session), not ahead of that activity document
+    /// (`seq`), fresh on its own and not rolled back. Every check runs
+    /// before the anti-rollback record is updated, so a refused file
+    /// (stale, future, mismatched, ahead) never blocks later valid ones.
+    /// nil for anything else; never counted in the feed status.
+    private static func usagePreview(
+        for document: PetNativeFeedDocument, in dir: FileDescriptor, now: Date,
+        progress: inout PetNativeFeedProgress
+    ) -> (preview: NativeUsagePreview, heartbeatAt: Date)? {
+        guard case .success(let data) = readPrivateFile(
+            name: "usage-\(document.writer).json", in: dir, maxBytes: maxUsageFileBytes
+        ), case .success(let usage) = parseUsageDocument(data, now: now),
+              usage.writer == document.writer, usage.generation == document.generation,
+              usage.home == document.home, usage.session == document.session,
+              usage.seq <= document.seq
+        else { return nil }
+        let age = now.timeIntervalSince(usage.heartbeatAt)
+        guard age <= freshness, usage.heartbeatAt <= now.addingTimeInterval(PetActivityObserver.maxFutureSkew),
+              progress.acceptUsage(
+                  writer: usage.writer, generation: usage.generation, seq: usage.seq,
+                  content: usage.content, now: now
+              )
+        else { return nil }
+        return (usage.usage, usage.heartbeatAt)
     }
 
     /// Strict schema validation (see the file comment); internal for tests.
@@ -610,6 +748,87 @@ public enum PetNativeFeed {
             heartbeatAt: Date(timeIntervalSince1970: TimeInterval(heartbeat) / 1_000),
             connected: connected, home: home, session: session, marks: marks
         ))
+    }
+
+    /// Strict validation of a usage preview document (see the file
+    /// comment); internal for tests. Joining and freshness are checked by
+    /// `usagePreview(for:in:now:progress:)`.
+    static func parseUsageDocument(_ data: Data, now: Date) -> Swift.Result<PetNativeUsageDocument, PetNativeFeedRejection> {
+        guard data.count <= maxUsageFileBytes else { return .failure(.oversize) }
+        guard !StrictJSON.hasDuplicateKeys(data),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(object.keys) == ["format", "version", "writer", "generation", "seq", "heartbeatAt", "home",
+                                   "session", "usage"],
+              object["format"] as? String == usageFormat,
+              integer(object["version"]) == Int64(usageVersion),
+              let writer = object["writer"] as? String, isDigest(writer),
+              let generation = integer(object["generation"]), generation >= 1,
+              let seq = integer(object["seq"]), seq >= 1,
+              let heartbeat = integer(object["heartbeatAt"]),
+              let home = object["home"] as? String, isDigest(home),
+              let session = object["session"] as? String, isDigest(session)
+        else { return .failure(.malformed) }
+        let heartbeatAt = Date(timeIntervalSince1970: TimeInterval(heartbeat) / 1_000)
+        guard let usage = parseUsage(object["usage"], heartbeatAt: heartbeatAt, now: now) else {
+            return .failure(.malformed)
+        }
+        let content = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return .success(PetNativeUsageDocument(
+            content: content, writer: writer, generation: generation, seq: seq, heartbeatAt: heartbeatAt,
+            home: home, session: session, usage: usage
+        ))
+    }
+
+    /// The `usage` object of a usage document: nil when malformed, out of
+    /// bounds or inconsistent.
+    static func parseUsage(_ value: Any?, heartbeatAt: Date, now: Date) -> NativeUsagePreview? {
+        guard let object = value as? [String: Any],
+              Set(object.keys) == ["since", "calls", "dropped", "input", "output", "cacheRead", "cacheWrite",
+                                   "reasoning", "context"],
+              let sinceMs = integer(object["since"]),
+              let calls = integer(object["calls"]), (0...maxUsageCalls).contains(calls),
+              let dropped = boolean(object["dropped"])
+        else { return nil }
+        let since = Date(timeIntervalSince1970: TimeInterval(sinceMs) / 1_000)
+        guard since <= heartbeatAt, since <= now.addingTimeInterval(PetActivityObserver.maxFutureSkew),
+              now.timeIntervalSince(since) <= maxMarkAge else { return nil }
+        /// `.some(nil)`: JSON null (unknown); nil: invalid.
+        func tokens(_ value: Any?) -> Int64?? {
+            if value is NSNull { return .some(nil) }
+            guard let count = integer(value), (0...maxUsageTokens).contains(count) else { return nil }
+            return .some(count)
+        }
+        guard let input = tokens(object["input"]), let output = tokens(object["output"]),
+              let cacheRead = tokens(object["cacheRead"]), let cacheWrite = tokens(object["cacheWrite"]),
+              let reasoning = tokens(object["reasoning"])
+        else { return nil }
+        let fields = [input, output, cacheRead, cacheWrite, reasoning]
+        // No calls: nothing is known (never a zero).
+        if calls == 0, fields.contains(where: { $0 != nil }) { return nil }
+        // Breakdowns never exceed their whole (input includes cache;
+        // reasoning is part of output).
+        if let input, (cacheRead ?? 0) + (cacheWrite ?? 0) > input { return nil }
+        if let output, let reasoning, reasoning > output { return nil }
+        return NativeUsagePreview(
+            since: since, calls: calls, dropped: dropped, input: input, output: output,
+            cacheRead: cacheRead, cacheWrite: cacheWrite, reasoning: reasoning,
+            context: parseContext(object["context"], since: since, now: now)
+        )
+    }
+
+    /// The preview's context window: nil when null, malformed, out of
+    /// bounds or out of time range (unknown; the counts stay usable).
+    private static func parseContext(_ value: Any?, since: Date, now: Date) -> NativeUsagePreview.ContextWindow? {
+        guard let window = value as? [String: Any], Set(window.keys) == ["current", "limit", "at"],
+              let current = integer(window["current"]), (0...maxContextTokens).contains(current),
+              let limit = integer(window["limit"]), (1...maxContextTokens).contains(limit),
+              let atMs = integer(window["at"])
+        else { return nil }
+        let at = Date(timeIntervalSince1970: TimeInterval(atMs) / 1_000)
+        guard at >= since.addingTimeInterval(-usageConnectSkew),
+              at <= now.addingTimeInterval(PetActivityObserver.maxFutureSkew),
+              now.timeIntervalSince(at) <= maxMarkAge else { return nil }
+        return NativeUsagePreview.ContextWindow(currentTokens: current, tokenLimit: limit, reportedAt: at)
     }
 
     /// A JSON integer (not a boolean, not fractional) within ±2^53.

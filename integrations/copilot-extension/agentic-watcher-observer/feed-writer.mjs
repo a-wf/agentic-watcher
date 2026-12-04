@@ -1,8 +1,11 @@
 // Agentic Watcher native observer — local feed file writer.
 //
-// Writes one private, bounded document per observer process into the
-// Agentic Watcher data directory (`NativeFeed/feed-<writer>.json`, mode
-// 0600, directory 0700) and removes it when the observer stops. Only
+// Writes one private, bounded activity document per observer process into
+// the Agentic Watcher data directory (`NativeFeed/feed-<writer>.json`, mode
+// 0600, directory 0700) and, beside it, an optional partial usage preview
+// (`NativeFeed/usage-<writer>.json`, same protections; ignored by older
+// apps, which read `feed-*.json` only), and removes both when the observer
+// stops. Only
 // built-in Node modules; no network, server, socket, shell or child
 // process. Every path and clock is injectable for tests.
 
@@ -11,7 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { ObserverState, homeDigest, homeIdentity, sessionDigest } from './observer-core.mjs';
+import { ObserverState, USAGE_TYPES, homeDigest, homeIdentity, sessionDigest } from './observer-core.mjs';
 
 export const FEED_DIRECTORY_NAME = 'NativeFeed';
 export const MAX_FILE_BYTES = 16 * 1024;
@@ -21,8 +24,15 @@ export const WRITE_DELAY_MS = 250;
 export const STALE_FEED_MS = 60 * 60_000;
 export const STALE_TEMP_MS = 5 * 60_000;
 const MAX_LISTED = 256;
-const FEED_NAME = /^feed-[0-9a-f]{32}\.json$/;
-const TEMP_NAME = /^\.tmp-[0-9a-f]{32}-[0-9]{1,16}$/;
+/** The usage document is small; anything larger is not written. */
+export const MAX_USAGE_FILE_BYTES = 4 * 1024;
+const FEED_NAME = /^(?:feed|usage)-[0-9a-f]{32}\.json$/;
+const TEMP_NAME = /^\.tmp-[0-9a-f]{32}-u?[0-9]{1,16}$/;
+/** File kinds: activity (`feed-`) and the optional usage preview (`usage-`). */
+const KINDS = Object.freeze({
+  feed: Object.freeze({ prefix: 'feed', temp: '', maxBytes: MAX_FILE_BYTES }),
+  usage: Object.freeze({ prefix: 'usage', temp: 'u', maxBytes: MAX_USAGE_FILE_BYTES }),
+});
 
 /**
  * The app's data directory (`~/Library/Application Support/
@@ -108,16 +118,19 @@ export function prepareFeedDirectory(appDataDirectory, uid = process.getuid()) {
 }
 
 /**
- * Atomically replaces `feed-<writer>.json` (exclusive no-follow temporary
- * file, then rename). With `verified` (from `verifyFeedDirectory`) the
- * directory identity is checked again right before publishing; a swap
- * meanwhile abandons the write.
+ * Atomically replaces `feed-<writer>.json` (or, with `kind` `'usage'`,
+ * `usage-<writer>.json`) (exclusive no-follow temporary file, then rename).
+ * With `verified` (from `verifyFeedDirectory`) the directory identity is
+ * checked again right before publishing; a swap meanwhile abandons the
+ * write.
  */
-export function writeFeedFile(feedDirectory, writer, seq, document, verified = null, recheck = () => true) {
+export function writeFeedFile(feedDirectory, writer, seq, document, verified = null, recheck = () => true, kind = 'feed') {
+  const spec = KINDS[kind];
+  if (spec === undefined) return false;
   const text = JSON.stringify(document);
-  if (Buffer.byteLength(text, 'utf8') > MAX_FILE_BYTES) return false;
-  const temp = path.join(feedDirectory, `.tmp-${writer}-${seq}`);
-  const target = path.join(feedDirectory, `feed-${writer}.json`);
+  if (Buffer.byteLength(text, 'utf8') > spec.maxBytes) return false;
+  const temp = path.join(feedDirectory, `.tmp-${writer}-${spec.temp}${seq}`);
+  const target = path.join(feedDirectory, `${spec.prefix}-${writer}.json`);
   let fd = null;
   try {
     const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW;
@@ -140,11 +153,14 @@ export function writeFeedFile(feedDirectory, writer, seq, document, verified = n
 }
 
 /**
- * Removes this writer's own feed file (a regular file only). Callers verify
- * the directory first (`verifyFeedDirectory`).
+ * Removes this writer's own feed file (or, with `kind` `'usage'`, its usage
+ * file; a regular file only). Callers verify the directory first
+ * (`verifyFeedDirectory`).
  */
-export function removeFeedFile(feedDirectory, writer) {
-  const target = path.join(feedDirectory, `feed-${writer}.json`);
+export function removeFeedFile(feedDirectory, writer, kind = 'feed') {
+  const spec = KINDS[kind];
+  if (spec === undefined) return;
+  const target = path.join(feedDirectory, `${spec.prefix}-${writer}.json`);
   try {
     if (fs.lstatSync(target).isFile()) fs.unlinkSync(target);
   } catch { /* already gone */ }
@@ -187,7 +203,20 @@ export class FeedWriter {
     writer = randomBytes(16).toString('hex'),
     timers = true,
   }) {
-    this.state = new ObserverState(sessionId);
+    // The usage preview window starts when this observer joined: events
+    // before it (or while it is not listening) are never seen.
+    this.state = new ObserverState(sessionId, { connectedAt: Math.trunc(now()), now });
+    /**
+     * The `session-state` identity the usage preview belongs to, bound when
+     * this observer joined. It is checked again right before every usage
+     * event is processed and on every write; a missing directory or any
+     * other identity (even if the original one comes back later) disables
+     * the preview for the rest of this process (`disableUsage`): which root
+     * a call belonged to can then no longer be established, so nothing is
+     * guessed, re-attributed or restarted. Activity is unaffected.
+     */
+    this.usageIdentity = readHomeIdentity(sessionStateDirectory);
+    if (this.usageIdentity === null) this.state.disableUsage();
     this.sessionId = sessionId;
     this.appDataDirectory = appDataDirectory;
     this.sessionStateDirectory = sessionStateDirectory;
@@ -219,7 +248,11 @@ export class FeedWriter {
     if (this.closed) return;
     let changed = false;
     try {
-      changed = this.state.observe(event);
+      // Root check at processing time, before a usage event can count.
+      if (event !== null && typeof event === 'object' && USAGE_TYPES.has(event.type)) {
+        changed = this.checkUsageRoot(readHomeIdentity(this.sessionStateDirectory));
+      }
+      changed = this.state.observe(event) || changed;
     } catch {
       return;
     }
@@ -234,10 +267,26 @@ export class FeedWriter {
     }
   }
 
+  /**
+   * Disables the usage preview unless `identity` is the bound root;
+   * returns whether that changed anything (then the usage file is removed
+   * by the next write).
+   */
+  checkUsageRoot(identity) {
+    if (identity !== null && identity === this.usageIdentity) return false;
+    this.usageIdentity = null;
+    return this.state.disableUsage();
+  }
+
   /** Writes the current document (heartbeat); returns whether it was written. */
   flush() {
     if (this.closed) return false;
     try {
+      // The usage preview's root is checked on every flush first, even when
+      // nothing can be written below (memory only; a missing or other root
+      // disables the preview for good).
+      const identity = readHomeIdentity(this.sessionStateDirectory);
+      this.checkUsageRoot(identity);
       // Re-validated on every write: a path checked earlier may have been
       // replaced (e.g. by a symlink); then nothing is written anywhere.
       this.feedDirectory = prepareFeedDirectory(this.appDataDirectory, this.uid);
@@ -246,26 +295,40 @@ export class FeedWriter {
         this.feedDirectory = null;
         return false;
       }
-      const identity = readHomeIdentity(this.sessionStateDirectory);
       if (identity === null) {
         // Nothing could be matched: an old document must not stay fresh.
         removeFeedFile(verified.path, this.writer);
+        removeFeedFile(verified.path, this.writer, 'usage');
         return false;
       }
       this.seq += 1;
-      const document = this.state.document({
+      const header = {
         writer: this.writer,
         generation: this.generation,
         seq: this.seq,
         heartbeatAt: Math.trunc(this.now()),
-        connected: true,
         home: homeDigest(identity),
         session: sessionDigest(identity, this.sessionId),
-      });
-      return writeFeedFile(
-        verified.path, this.writer, this.seq, document, verified,
-        () => stillSameDirectory(verified, this.appDataDirectory, this.uid),
+      };
+      const recheck = () => stillSameDirectory(verified, this.appDataDirectory, this.uid);
+      // Activity first, in the unchanged version 1 document every app reads.
+      const written = writeFeedFile(
+        verified.path, this.writer, this.seq, this.state.document({ ...header, connected: true }), verified, recheck,
       );
+      // Then the optional usage preview in its own file; its outcome never
+      // affects the activity write. Without a preview (or when the activity
+      // write failed) no usage file is left behind.
+      let usage = null;
+      try {
+        usage = written ? this.state.usageDocument(header) : null;
+      } catch {
+        usage = null;
+      }
+      if (usage === null || !writeFeedFile(verified.path, this.writer, this.seq, usage, verified, recheck, 'usage')) {
+        // Cleanup only inside the directory that still verifies now.
+        if (recheck()) removeFeedFile(verified.path, this.writer, 'usage');
+      }
+      return written;
     } catch {
       return false;
     }
@@ -281,7 +344,10 @@ export class FeedWriter {
     this.heartbeat = null;
     // Cleanup only inside a directory that verifies now (never created).
     const verified = verifyFeedDirectory(this.appDataDirectory, this.uid);
-    if (verified !== null) removeFeedFile(verified.path, this.writer);
+    if (verified !== null) {
+      removeFeedFile(verified.path, this.writer);
+      removeFeedFile(verified.path, this.writer, 'usage');
+    }
     this.feedDirectory = null;
   }
 }

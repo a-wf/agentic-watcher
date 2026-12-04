@@ -6,10 +6,14 @@ import SwiftUI
 /// the latest pass (`PetObserverStatus`: off, setup needed, waiting,
 /// connected for N sessions, disconnected or refused — each falling back to
 /// session logs), plus setup steps. Separately, the extension's *placement*
-/// (`CopilotObserverDeploymentStatus`): a packaged app copies the bundled
-/// observer into the Copilot CLI's user extension folder once, with explicit
-/// update/remove/restore actions, an opt-out and a Watcher-only folder
-/// choice. Placed files are never reported as connected. The shared setup
+/// (`CopilotObserverDeploymentStatus`): a packaged app places a fixed loader
+/// entry in the Copilot CLI's user extension folder once and records which
+/// app bundle it loads in new sessions (so app updates never change that
+/// folder), with explicit update/remove/restore actions, a consent-gated
+/// "Adopt This Copy…" that switches a manual copy's entry, kept-item review
+/// in Finder, the "Automatic observer updates" switch (off pauses the
+/// observer) and a Watcher-only folder choice. Placed files are never
+/// reported as connected. The shared setup
 /// checklist (`ObserverSupportSetupView`, also in the Getting Started & Help
 /// window) adds the read-only `settings.json` readiness and the explicit,
 /// consent-gated "Enable Observer Support…" action; nothing else here changes
@@ -95,6 +99,32 @@ struct PetObserverSection: View {
                     .foregroundStyle(Theme.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if let adoption = placement.adoptionLine {
+                Text(verbatim: adoption)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Theme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let selection = placement.selectionLine {
+                Text(verbatim: selection)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Theme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            if let notice = placement.noticeText {
+                Label {
+                    Text(verbatim: notice)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                } icon: {
+                    Image(systemName: placement.notice == .adoptionOutdated ? "exclamationmark.circle" : "arrow.clockwise.circle")
+                        .foregroundStyle(placement.notice == .adoptionOutdated ? Theme.warning : Theme.success)
+                        .accessibilityHidden(true)
+                }
+                .font(.system(size: 10.5))
+                .foregroundStyle(Theme.textSecondary)
+            }
             HStack(spacing: 10) {
                 if placement.canInstall {
                     Button(L("Install")) { deployment.perform(.install) }
@@ -102,17 +132,22 @@ struct PetObserverSection: View {
                 }
                 if placement.canUpdate {
                     Button(L("Update")) { deployment.perform(.update) }
-                        .help(L("Replaces the unchanged copy Agentic Watcher installed with this app's newer revision; the old copy is kept whole in Agentic Watcher's data folder. The Copilot CLI may ask you to approve the extension again."))
+                        .help(L("Replaces the unchanged copy Agentic Watcher manages with this app's fixed entry (in an adopted folder, only its extension.mjs); the replaced copy is kept whole in Agentic Watcher's data folder. The Copilot CLI may ask you to approve the extension again."))
+                }
+                if placement.canAdopt {
+                    Button(L("Adopt This Copy…")) { deployment.adoptCopy() }
+                        .help(L("Asks first. Replaces only this copy's extension.mjs with the fixed entry (the old file is kept in Agentic Watcher's data folder); your other files stay as they are."))
                 }
                 if placement.canRemove {
                     Button(L("Remove")) { deployment.perform(.remove) }
-                        .help(L("Moves only the unchanged copy Agentic Watcher installed out of the Copilot CLI folder into Agentic Watcher's data folder, where it is kept whole. It is not put back automatically."))
+                        .help(L("Moves only what Agentic Watcher manages out of the Copilot CLI folder into Agentic Watcher's data folder, where it is kept whole: the copy it placed or, in an adopted folder, only its extension.mjs. It is not put back automatically."))
                 }
                 if placement.canRetry {
                     Button(L("Try Again")) { deployment.perform(.automatic) }
                 }
                 if placement.keptCopies > 0 {
                     Button(L("Show Kept Copies")) { deployment.showKeptCopies() }
+                        .help(L("Opens the folder of kept copies in Finder so you can review them and delete the ones you no longer need. Agentic Watcher never deletes them or moves them to the Trash."))
                 }
                 if working {
                     ProgressView().controlSize(.small)
@@ -132,15 +167,15 @@ struct PetObserverSection: View {
             .buttonStyle(.borderless)
             .font(.system(size: 11))
             .disabled(working || placement.state == .notBundled)
-            Toggle(L("Set up the observer extension automatically"), isOn: Binding(
+            Toggle(L("Automatic observer updates"), isOn: Binding(
                 get: { deployment.status.automaticSetup },
                 set: { deployment.perform(.setAutomaticSetup($0)) }
             ))
             .toggleStyle(.checkbox)
             .font(.system(size: 11))
             .disabled(working || placement.state == .notBundled)
-            .help(L("On by default. At launch, places the bundled observer only if nothing is in its folder yet. Off stops further automatic setup; it does not remove an installed copy."))
-            .accessibilityHint(L("Turning this off stops automatic placement of the observer files. Use Remove to delete an installed copy."))
+            .help(L("On by default. Places the fixed observer entry once if nothing is in its folder, and lets new Copilot sessions load the observer bundled with this app, so app updates take effect without changing the Copilot folder. Off pauses the observer: new sessions load nothing, running observers stop writing within about 5 seconds, and the pet uses session logs. Nothing is removed."))
+            .accessibilityHint(L("Turning this off pauses the observer and the pet falls back to session logs; turning it on again applies to new Copilot sessions. Use Remove to move the entry out of the Copilot folder."))
             DisclosureGroup(isExpanded: $showsFolderHelp) {
                 step(L("Agentic Watcher uses the folder chosen here, otherwise COPILOT_HOME when this app can see it, otherwise ~/.copilot. A COPILOT_HOME set only in your shell profile is invisible to an app opened from Finder, and Agentic Watcher never reads shell files: choose that folder here instead."))
                 step(L("The chosen folder is used only to place the extension and for its settings.json (read, and changed only when you confirm Enable Observer Support…). Session monitoring still reads ~/.copilot only, so sessions of another Copilot folder show as connected elsewhere and keep using what Agentic Watcher can see."))

@@ -29,13 +29,15 @@ struct GettingStartedHelpView: View {
                     L("To see something, start a local Copilot session, then press Scan now. Older logs are read back only within the backfill window; sources that could not be read completely are listed under Sources & coverage on the Agents page.")
                 ])
                 section(L("Reading sessions"), [
-                    L("Each observed log has one root \"Main session\". A root can be an auxiliary helper session started by Copilot itself, so two roots are not necessarily two of your tasks or two charges."),
-                    L("Sub-agent rows appear only where their lifecycle was observed in the logs. Activity and log state are not proof that a process is still running, and idle or completed does not mean the work succeeded.")
+                    L("Each observed log has one \"Top-level session\" row (the first row of an expanded session). It can be an auxiliary helper session started by Copilot itself, so two of them are not necessarily two of your tasks or two charges, and sessions are never grouped by title or time."),
+                    L("Sub-agent rows appear only where their lifecycle was observed in the logs. Activity and log state are not proof that a process is still running, and idle or completed does not mean the work succeeded."),
+                    L("While the native observer is connected to a session, its card also shows \"Observer now\": the current activity it reports, separate from the recorded status. A connected observer does not prove that Copilot is running, working or succeeded.")
                 ])
                 section(L("Tokens and cost"), [
                     L("Today, month and history show the billed amounts Copilot logged, and fallback estimates (bundled or refreshed list prices) where no billed amount was logged; each is labelled."),
                     L("Usage that is not logged locally (for example some image, tool or background usage) can be missing. This is not an invoice and not your current account quota."),
-                    L("The native observer uses no model and no tokens: it only receives Copilot events and writes small metadata files. The pets' optional local expression accents are decorative.")
+                    L("The native observer uses no model and no tokens: it only receives Copilot events and writes small metadata files. The pets' optional local expression accents are decorative."),
+                    L("The Tokens tab can also show a separate live observer preview: only the model calls an observer saw for a session since it connected (partial; never part of totals or billing, and no cost).")
                 ])
                 section(L("Settings"), [
                     L("General settings are at the bottom of the Agents page (Settings, expand it); the gear on the Tokens page opens them too. They include the language (English or 中文), what the menu bar shows and icon-only mode, plus read limits, the polling fallback, the backfill window and history retention."),

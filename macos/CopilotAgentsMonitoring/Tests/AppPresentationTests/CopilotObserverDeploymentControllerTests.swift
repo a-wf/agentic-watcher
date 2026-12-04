@@ -74,6 +74,115 @@ final class CopilotObserverDeploymentControllerTests: XCTestCase {
     }
 
     @MainActor
+    func testAdoptionConsentAndPauseSelectionSurviveAppUpdatesWithoutTouchingUserFiles() async throws {
+        let root = try localRoot()
+        let cli = root.appendingPathComponent("cli-home")
+        let data = root.appendingPathComponent("watcher-data")
+        let payload = root.appendingPathComponent("revision-1")
+        let upgrade = root.appendingPathComponent("revision-2")
+        let target = cli.appendingPathComponent("extensions/agentic-watcher-observer")
+        let entry = target.appendingPathComponent("extension.mjs")
+        let selection = data.appendingPathComponent("CopilotObserver/selection.json")
+        let staging = data.appendingPathComponent("CopilotObserver/staging")
+        for folder in [cli, payload, upgrade, target.deletingLastPathComponent(), target] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        }
+        try writePayload(in: payload)
+        try writePayload(in: upgrade, revision: 2, entryRevision: 3)
+        let original = try Data(contentsOf: payload.appendingPathComponent("extension.mjs"))
+        try original.write(to: entry)
+        let extras = ["feed-writer.test.mjs", "observer-core.test.mjs"].map { target.appendingPathComponent($0) }
+        for file in extras { try Data(file.lastPathComponent.utf8).write(to: file) }
+        let extraInodes = try extras.map(inode(at:))
+        var offers: [CopilotObserverAdoptionOffer] = []
+        let controller = makeController(root: root, data: data, payload: payload, cli: cli, confirmAdoption: {
+            offers.append($0)
+            if offers.count == 1 { return false }
+            if offers.count == 2 {
+                do {
+                    try FileManager.default.moveItem(at: entry, to: root.appendingPathComponent("old-entry"))
+                    try original.write(to: entry)
+                } catch {
+                    XCTFail("Could not replace the entry in the temporary fixture: \(error)")
+                    return false
+                }
+            }
+            return true
+        })
+        controller.start()
+        try await finish(controller)
+        let announced = try XCTUnwrap(controller.status.adoptionOffer)
+        XCTAssertEqual(controller.status.state, .userManaged)
+        XCTAssertEqual(offers, [])
+        controller.adoptCopy()
+        XCTAssertFalse(controller.isWorking)
+        XCTAssertEqual(offers, [announced])
+        controller.adoptCopy()
+        try await finish(controller)
+        XCTAssertEqual(offers, [announced, announced])
+        XCTAssertEqual(controller.status.state, .userManaged)
+        XCTAssertEqual(controller.status.notice, .adoptionOutdated)
+        XCTAssertEqual(try Data(contentsOf: entry), original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: staging.path), [])
+
+        let refreshed = try XCTUnwrap(controller.status.adoptionOffer)
+        XCTAssertNotEqual(refreshed, announced)
+        controller.adoptCopy()
+        try await finish(controller)
+        XCTAssertEqual(offers, [announced, announced, refreshed])
+        XCTAssertEqual(controller.status.notice, .adopted)
+        XCTAssertTrue(controller.status.adopted)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent("LICENSE").path))
+        let fixed = try inode(at: entry)
+        let kept = try FileManager.default.contentsOfDirectory(atPath: staging.path)
+        XCTAssertEqual(kept.count, 1)
+        XCTAssertEqual(try Data(contentsOf: staging.appendingPathComponent(try XCTUnwrap(kept.first))), original)
+        controller.adoptCopy()
+        XCTAssertEqual(offers.count, 3, "Already-managed copies do not prompt again")
+        controller.perform(.automatic)
+        try await finish(controller)
+        XCTAssertEqual(controller.status.notice, .adopted, "Rechecking must not hide new-session advice")
+
+        let previous = Localization.language
+        defer { Localization.language = previous }
+        Localization.language = .english
+        let consent = refreshed.confirmationMessage
+        for disclosure in [target.path + "/extension.mjs", "feed-writer.test.mjs", "observer-core.test.mjs",
+                           "Missing files (LICENSE) are not added", "never deleted", "No Copilot setting is changed",
+                           "start a new session", "approve the extension again"] {
+            XCTAssertTrue(consent.contains(disclosure), disclosure)
+        }
+        XCTAssertTrue(try XCTUnwrap(controller.status.noticeText).contains("Running Copilot sessions keep what they loaded"))
+        controller.perform(.setAutomaticSetup(false))
+        try await finish(controller)
+        XCTAssertEqual(controller.status.selection, .paused)
+        let paused = try Data(contentsOf: selection)
+        let nextLaunch = makeController(root: root, data: data, payload: upgrade, cli: cli)
+        nextLaunch.start()
+        try await finish(nextLaunch)
+        XCTAssertEqual(nextLaunch.status.selection, .paused)
+        XCTAssertEqual(try Data(contentsOf: selection), paused)
+        let english = try XCTUnwrap(nextLaunch.status.selectionLine)
+        for text in ["New Copilot sessions load nothing", "within about 5 seconds", "uses session logs", "new sessions only"] {
+            XCTAssertTrue(english.contains(text), text)
+        }
+        Localization.language = .simplifiedChinese
+        XCTAssertTrue(try XCTUnwrap(nextLaunch.status.selectionLine).contains("宠物改用会话日志"))
+
+        nextLaunch.perform(.setAutomaticSetup(true))
+        try await finish(nextLaunch)
+        XCTAssertEqual(nextLaunch.status.selection, .active)
+        XCTAssertEqual(nextLaunch.status.observerRevision, 2)
+        XCTAssertEqual(nextLaunch.status.installedRevision, 3)
+        XCTAssertNil(nextLaunch.status.notice, "An app-only upgrade does not replace the Copilot entry")
+        XCTAssertEqual(try inode(at: entry), fixed)
+        XCTAssertEqual(try extras.map(inode(at:)), extraInodes)
+        for file in extras { XCTAssertEqual(try Data(contentsOf: file), Data(file.lastPathComponent.utf8)) }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: staging.path), kept)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: data.appendingPathComponent("NativeFeed").path))
+    }
+
+    @MainActor
     func testEnablingRequiresConsentAndQuitConfirmationAndDoesNotConnect() async throws {
         let root = try localRoot()
         let cli = root.appendingPathComponent("cli-home")
@@ -396,18 +505,54 @@ final class CopilotObserverDeploymentControllerTests: XCTestCase {
         XCTAssertTrue(status.detail.contains("too many kept folders"))
         XCTAssertNotNil(status.detail.range(of: "[Rr]eview them with Show Kept Copies", options: .regularExpression))
         let english = try XCTUnwrap(status.keptLine)
-        XCTAssertTrue(english.contains("16 folders are kept whole"))
-        XCTAssertTrue(english.contains("copies you removed or replaced"))
+        XCTAssertTrue(english.contains("16 items are kept whole"))
+        XCTAssertTrue(english.contains("copies or entries replaced once"))
         XCTAssertTrue(english.contains("never deletes them"))
-        XCTAssertTrue(english.contains("files from unfinished setups"))
+        XCTAssertTrue(english.contains("left unfinished"))
 
         Localization.language = .simplifiedChinese
         XCTAssertTrue(status.detail.contains("请使用“显示保留的副本”查看它们"))
         let chinese = try XCTUnwrap(status.keptLine)
-        XCTAssertTrue(chinese.contains("16 个文件夹被完整保留"))
-        XCTAssertTrue(chinese.contains("你移除或替换的副本"))
+        XCTAssertTrue(chinese.contains("16 项被完整保留"))
+        XCTAssertTrue(chinese.contains("一次性替换的较旧副本或入口"))
         XCTAssertTrue(chinese.contains("从不删除"))
-        XCTAssertTrue(chinese.contains("未完成设置留下的文件"))
+        XCTAssertTrue(chinese.contains("未完成的内容"))
+
+        // Make room for a first placement, then put the reviewed fixture
+        // back and test the other branch of the message on a real update.
+        let staged = staging.appendingPathComponent("removed-0")
+        let reviewed = root.appendingPathComponent("reviewed")
+        try FileManager.default.moveItem(at: staged, to: reviewed)
+        controller.perform(.automatic)
+        try await finish(controller)
+        XCTAssertEqual(controller.status.state, .installed)
+        try FileManager.default.moveItem(at: reviewed, to: staged)
+        let upgrade = root.appendingPathComponent("revision-2")
+        try FileManager.default.createDirectory(at: upgrade, withIntermediateDirectories: false)
+        try writePayload(in: upgrade, revision: 2)
+        let nextLaunch = makeController(root: root, data: data, payload: upgrade, cli: cli)
+        nextLaunch.start()
+        try await finish(nextLaunch)
+        let blocked = nextLaunch.status
+        XCTAssertEqual(blocked.state, .failed(.tooManyKept))
+        XCTAssertEqual(blocked.keptCopies, 16)
+        XCTAssertEqual(blocked.installedRevision, 3)
+        XCTAssertTrue(blocked.canRetry && blocked.canRemove)
+        XCTAssertTrue(blocked.detail.contains("修订版 3"))
+        XCTAssertTrue(blocked.detail.contains("包括自动更新"))
+        XCTAssertTrue(blocked.detail.contains("“重试”"))
+        Localization.language = .english
+        for guidance in ["Revision 3 stays installed", "automatic ones included", "limit is 16",
+                         "Review them with Show Kept Copies", "press Try Again", "never deletes them", "Remove still works"] {
+            XCTAssertTrue(blocked.detail.contains(guidance), guidance)
+        }
+
+        try FileManager.default.moveItem(at: staged, to: reviewed)
+        nextLaunch.perform(.automatic)
+        try await finish(nextLaunch)
+        XCTAssertEqual(nextLaunch.status.installedRevision, 4)
+        XCTAssertEqual(nextLaunch.status.notice, .updated(from: 3))
+        XCTAssertEqual(nextLaunch.status.keptCopies, 16)
     }
 
     private func inode(at url: URL) throws -> NSNumber {
@@ -457,8 +602,8 @@ final class CopilotObserverDeploymentControllerTests: XCTestCase {
         XCTAssertEqual(placed.title, "已安装")
         let chinese = placed.detail
         XCTAssertTrue(chinese.contains(display), "Paths interpolate unchanged in Chinese")
-        XCTAssertTrue(chinese.contains("已安装的文件并不等于已连接"))
-        XCTAssertTrue(chinese.contains("无法判断是哪一份观察器副本发送的"))
+        XCTAssertTrue(chinese.contains("已安装的文件并不表示已连接"))
+        XCTAssertTrue(chinese.contains("无法分辨是哪一份观察器副本发送的"))
         XCTAssertNotEqual(chinese, english)
         XCTAssertEqual(placed.sourceLine, "Copilot 文件夹：~/cli-home（来自 COPILOT_HOME）")
     }
@@ -466,6 +611,10 @@ final class CopilotObserverDeploymentControllerTests: XCTestCase {
     @MainActor
     private func makeController(
         root: URL, data: URL, payload: URL?, cli: URL?,
+        confirmAdoption: @escaping @MainActor (CopilotObserverAdoptionOffer) -> Bool = { _ in
+            XCTFail("Unexpected use of adoption confirmation")
+            return false
+        },
         confirm: @escaping @MainActor (CopilotObserverSettingsConfirmation) -> CopilotObserverSettingsConfirmationAnswer = { _ in
             XCTFail("Unexpected use of settings confirmation")
             return .cancelled
@@ -473,7 +622,7 @@ final class CopilotObserverDeploymentControllerTests: XCTestCase {
     ) -> CopilotObserverDeploymentController {
         CopilotObserverDeploymentController(deployer: .init(
             payloadDirectory: payload, appDataDirectory: data, accountHome: root.path, environmentHome: cli?.path
-        ), confirm: confirm)
+        ), confirm: confirm, confirmAdoption: confirmAdoption)
     }
 
     @MainActor
@@ -499,15 +648,18 @@ final class CopilotObserverDeploymentControllerTests: XCTestCase {
         return root
     }
 
-    private func writePayload(in payload: URL) throws {
+    private func writePayload(in payload: URL, revision: Int = 1, entryRevision: Int? = nil) throws {
+        let fixed = entryRevision ?? revision + 2
         var hashes: [String: String] = [:]
-        for name in ["extension.mjs", "observer-core.mjs", "feed-writer.mjs", "LICENSE"] {
-            let bytes = Data("synthetic: \(name)".utf8)
+        for name in ["extension.mjs", "observer-core.mjs", "feed-writer.mjs", "LICENSE", "loader.mjs"] {
+            let bytes = Data("synthetic revision \(name == "loader.mjs" ? fixed : revision): \(name)".utf8)
             hashes[name] = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
             try bytes.write(to: payload.appendingPathComponent(name))
         }
         try JSONSerialization.data(withJSONObject: [
-            "format": "agentic-watcher-observer-payload", "version": 1, "revision": 1, "files": hashes,
-        ]).write(to: payload.appendingPathComponent("manifest.json"))
+            "format": "agentic-watcher-observer-payload", "version": 2, "revision": revision, "entryRevision": fixed,
+            "files": hashes, "modules": ["observer-core.mjs", "feed-writer.mjs", "extension.mjs"],
+            "adoptable": [try XCTUnwrap(hashes["extension.mjs"])],
+        ], options: [.sortedKeys]).write(to: payload.appendingPathComponent("manifest.json"))
     }
 }

@@ -120,6 +120,13 @@ struct TokensTabView: View {
                         }
                     }
                 }
+                // Separate, partial live preview from the native observer
+                // (memory only): never part of the usage-record totals,
+                // billing or history above, and independent of their state.
+                if destination == nil, model.tokensView == .home || model.tokensView == .sessions,
+                   let sessions = model.snapshot?.sessions, LiveObserverPreviewCard.hasPreview(sessions) {
+                    LiveObserverPreviewCard(sessions: sessions)
+                }
                 // Outside the usage/loading/no-data states: prices can be
                 // refreshed whatever the data state. Cost views only.
                 if destination == nil, model.tokensView == .home || model.tokensView == .models {

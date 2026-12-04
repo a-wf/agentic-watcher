@@ -494,7 +494,44 @@ public struct PetActivityProjection: Sendable {
         native: [String: PetNativeSessionMarks] = [:], nativeStatus: PetNativeFeedStatus = .absent
     ) -> PetActivityFrame {
         let cutoff = now.addingTimeInterval(-Self.retention)
-        var merged = sessions
+        let merged = merged(now: now, seeds: seeds, native: native)
+        let recent = merged.values
+            .filter { $0.nativeLive || ($0.newest ?? .distantPast) >= cutoff }
+            .sorted { lhs, rhs in
+                if lhs.nativeLive != rhs.nativeLive { return lhs.nativeLive }
+                return (lhs.newest ?? .distantPast) > (rhs.newest ?? .distantPast)
+            }
+            .prefix(Self.maxFrameSessions)
+            .map(Self.anonymized)
+        return PetActivityFrame(sessions: Array(recent), ingestionPaused: ingestionPaused, native: nativeStatus)
+    }
+
+    /// The same fused marks as `frame` (log evidence, stored seeds and the
+    /// fresh native feed), but only for the sessions a fresh native feed
+    /// matched exactly this pass, keyed by session (child actors anonymous,
+    /// as in `frame`). Memory only; for the Sessions list's separate
+    /// "observer" line, never for recorded lifecycle.
+    func nativeSessionMarks(
+        now: Date, seeds: [Seed], native: [String: PetNativeSessionMarks]
+    ) -> [String: PetSessionActivityMarks] {
+        guard !native.isEmpty else { return [:] }
+        let liveSeeds = seeds.filter { native[$0.sessionKey] != nil }
+        return merged(now: now, seeds: liveSeeds, native: native, onlyNative: true).mapValues(Self.anonymized)
+    }
+
+    /// Anonymous ordinal keys only (no agent digest leaves the collector).
+    private static func anonymized(_ marks: PetSessionActivityMarks) -> PetSessionActivityMarks {
+        var anonymous = marks
+        anonymous.children = [:]
+        for (index, actor) in marks.childActors.enumerated() { anonymous.children[String(index)] = actor }
+        return anonymous
+    }
+
+    private func merged(
+        now: Date, seeds: [Seed], native: [String: PetNativeSessionMarks], onlyNative: Bool = false
+    ) -> [String: PetSessionActivityMarks] {
+        let cutoff = now.addingTimeInterval(-Self.retention)
+        var merged = onlyNative ? sessions.filter { native[$0.key] != nil } : sessions
         for seed in seeds {
             var marks = merged[seed.sessionKey] ?? PetSessionActivityMarks()
             let lifecycle = seed.lifecycle
@@ -516,21 +553,7 @@ public struct PetActivityProjection: Sendable {
             feed.apply(to: &marks)
             merged[key] = marks
         }
-        let recent = merged.values
-            .filter { $0.nativeLive || ($0.newest ?? .distantPast) >= cutoff }
-            .sorted { lhs, rhs in
-                if lhs.nativeLive != rhs.nativeLive { return lhs.nativeLive }
-                return (lhs.newest ?? .distantPast) > (rhs.newest ?? .distantPast)
-            }
-            .prefix(Self.maxFrameSessions)
-            .map { marks -> PetSessionActivityMarks in
-                // Anonymous ordinal keys only (no agent digest leaves).
-                var anonymous = marks
-                anonymous.children = [:]
-                for (index, actor) in marks.childActors.enumerated() { anonymous.children[String(index)] = actor }
-                return anonymous
-            }
-        return PetActivityFrame(sessions: Array(recent), ingestionPaused: ingestionPaused, native: nativeStatus)
+        return merged
     }
 }
 

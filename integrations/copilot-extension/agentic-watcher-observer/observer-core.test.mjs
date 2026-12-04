@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ObserverState, classifyRole } from './observer-core.mjs';
+import { ObserverState, UsagePreview, classifyRole } from './observer-core.mjs';
 
 const start = Date.UTC(2026, 0, 1);
 const session = 'synthetic-session-canary';
@@ -11,6 +11,9 @@ const secret = 'SYNTHETIC_IGNORED_PAYLOAD';
 
 function event(type, seconds, data = {}, agentId) {
   return { type, timestamp: new Date(start + seconds * 1000).toISOString(), data, agentId };
+}
+function modelCall(id, seconds, values, agentId) {
+  return { ...event('assistant.usage', seconds, values, agentId), id };
 }
 function ask(call, seconds = 1, agentId) {
   return event('tool.execution_start', seconds, { toolName: 'ask_user', toolCallId: call }, agentId);
@@ -208,4 +211,142 @@ test('throwing payload canaries are never read, and only typed identifiers are h
   assert.match(doc(state).children[0].agent, /^[a-f0-9]{32}$/);
   state.observe(event('human_response.recorded', 4, guard({ requestId: rawRequest }), rawActor));
   assert.equal(doc(state).input.pending, 0);
+});
+
+function usage(state) {
+  return state.usageDocument({
+    writer: '1'.repeat(32), generation: 1, seq: 1, heartbeatAt: start + 60_000,
+    home: '2'.repeat(32), session: '3'.repeat(32),
+  })?.usage ?? null;
+}
+
+test('model counts cover only this connection; unknown fields never become zero and usage is not activity', () => {
+  const state = new ObserverState(session, { connectedAt: start, now: () => start + 5_000 });
+  const initialActivity = doc(state);
+  const complete = { inputTokens: 100, cacheReadTokens: 25, cacheWriteTokens: 5, outputTokens: 30, reasoningTokens: 10 };
+  state.observe(modelCall('prejoin', -6, complete));
+  assert.deepEqual(usage(state), {
+    since: start, calls: 0, dropped: false, input: null, output: null, cacheRead: null, cacheWrite: null,
+    reasoning: null, context: null,
+  });
+  state.observe(modelCall('root-call', 1, complete));
+  assert.equal(usage(state).input, 100, 'input already includes cache');
+  assert.equal(usage(state).output, 30, 'output already includes reasoning');
+
+  state.observe(modelCall('child-call', 2, {
+    inputTokens: 40, outputTokens: 0, cacheReadTokens: 10, cacheWriteTokens: '2', reasoningTokens: 1,
+  }, rawActor));
+  const observed = {
+    since: start, calls: 2, dropped: false, input: 140, output: 30, cacheRead: 35, cacheWrite: null,
+    reasoning: null, context: null,
+  };
+  assert.deepEqual(usage(state), observed, 'child call counts; bad strings and impossible subsets stay unknown');
+  state.observe(modelCall('invalid-values', 3, { inputTokens: -1, outputTokens: 1.5, cacheReadTokens: true }));
+  state.observe({ ...modelCall('invalid-time', 4, complete), timestamp: 'invalid' });
+  state.observe(modelCall('invalid-actor', 4, complete, { invalid: 'actor' }));
+  assert.deepEqual(usage(state), { ...observed, dropped: true });
+
+  state.observe(modelCall('later-call', 5, complete));
+  assert.equal(usage(state).calls, 3);
+  assert.equal(usage(state).cacheWrite, null, 'a later known call does not repair earlier missing values');
+  assert.equal(usage(state).reasoning, null);
+  assert.deepEqual(doc(state), initialActivity, 'usage events do not imply work, idle, or completion');
+});
+
+test('only latest root context is used and usage code never reads nonnumeric payload fields', () => {
+  const state = new ObserverState(session, { connectedAt: start, now: () => start + 5_000 });
+  const guard = (fields) => new Proxy(fields, {
+    get(target, key) {
+      assert.ok(Object.hasOwn(target, key), `unexpected read of ${String(key)}`);
+      return target[key];
+    },
+    ownKeys() { throw new Error('must not enumerate a payload'); },
+  });
+  state.observe(modelCall('synthetic-private-envelope-id', 1, guard({
+    inputTokens: 100, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0,
+  }), rawActor));
+  const context = (seconds, current, limit, actor) => state.observe(event(
+    'session.usage_info', seconds, guard({ currentTokens: current, tokenLimit: limit }), actor,
+  ));
+  context(2, 300, 1000);
+  context(3, 400, 2000);
+  context(2, 999, 3000);
+  context(4, 999, 3000, rawActor);
+  const counts = {
+    since: start, calls: 1, dropped: false, input: 100, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0,
+  };
+  assert.deepEqual(usage(state), { ...counts, context: { current: 400, limit: 2000, at: start + 3000 } });
+  context(5, 400, 0);
+  context(4, 100, 1000);
+  assert.deepEqual(usage(state), { ...counts, context: null }, 'invalid latest context clears only the window');
+});
+
+test('usage bounds drop whole calls without partially advancing any field', () => {
+  const values = {
+    inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0,
+  };
+  const bounded = new UsagePreview(start, () => start);
+  for (let i = 0; i < 1000; i++) bounded.noteCall(start, true, { ...values, outputTokens: 1_000_000_000 }, `total-${i}`);
+  assert.equal(bounded.noteCall(start, true, { ...values, inputTokens: 7, outputTokens: 1 }, 'over-total'), true);
+  assert.deepEqual(bounded.document(start, start), {
+    since: start, calls: 1000, dropped: true, input: 0, output: 1_000_000_000_000,
+    cacheRead: 0, cacheWrite: 0, reasoning: 0, context: null,
+  });
+});
+
+test('model-call IDs deduplicate and fail closed at capacity without evicting earlier IDs', () => {
+  const state = new ObserverState(session, { connectedAt: start, now: () => start });
+  const values = { inputTokens: 7, outputTokens: 2 };
+  const first = modelCall('bounded-0', 0, values);
+  assert.equal(state.observe(first), true);
+  assert.equal(state.observe(first), false);
+  assert.deepEqual([usage(state).calls, usage(state).input, usage(state).dropped], [1, 7, false]);
+
+  for (let i = 1; i < 8_192; i++) state.observe(modelCall(`bounded-${i}`, 0, values));
+  assert.deepEqual([usage(state).calls, usage(state).input, usage(state).dropped], [8_192, 57_344, false]);
+  assert.equal(state.observe(first), false, 'a repeated ID at capacity is not considered a loss');
+  assert.equal(usage(state).dropped, false);
+  assert.equal(state.observe(modelCall('unseen-at-cap', 0, values)), true);
+  assert.equal(state.observe(first), false, 'capacity must not evict remembered IDs');
+  assert.deepEqual([usage(state).calls, usage(state).input, usage(state).dropped], [8_192, 57_344, true]);
+});
+
+test('permanently disabling the preview discards counts and context without touching activity', () => {
+  const state = new ObserverState(session, { connectedAt: start, now: () => start });
+  const values = { inputTokens: 7, outputTokens: 2 };
+  assert.equal(state.observe(event('assistant.usage', 0, values)), true, 'missing envelope ID flags loss');
+  assert.deepEqual([usage(state).calls, usage(state).input, usage(state).dropped], [0, null, true]);
+  const replay = modelCall('previously-counted', 0, values);
+  const context = event('session.usage_info', 0, { currentTokens: 123, tokenLimit: 700 });
+  state.observe(replay);
+  state.observe(context);
+  state.observe(event('assistant.turn_start', 0));
+  assert.deepEqual([usage(state).calls, usage(state).input, usage(state).context.current], [1, 7, 123]);
+  const before = doc(state);
+  assert.equal(state.disableUsage(), true);
+  assert.equal(state.disableUsage(), false);
+  assert.equal(state.observe(replay), false, 'an equal-timestamp replay cannot enter a new window');
+  assert.equal(state.observe(modelCall('new-after-disable', 1, values)), false);
+  assert.equal(state.observe(context), false);
+  assert.equal(usage(state), null);
+  assert.deepEqual(doc(state), before);
+  state.observe(event('assistant.idle', 1));
+  assert.equal(doc(state).root.idle, start + 1000, 'activity still progresses with the preview off');
+});
+
+test('future usage is dropped and a future context report cannot block the next valid report', () => {
+  const state = new ObserverState(session, { connectedAt: start, now: () => start });
+  state.observe(modelCall('skew-boundary', 120, { inputTokens: 10 }));
+  const implausible = modelCall('future', 120.001, { inputTokens: 99 });
+  state.observe(implausible);
+  assert.deepEqual([usage(state).calls, usage(state).input, usage(state).dropped], [1, 10, true]);
+  state.observe(modelCall('future', 2, { inputTokens: 20 }));
+  assert.deepEqual([usage(state).calls, usage(state).input], [2, 30], 'a refused event did not reserve the ID');
+
+  state.observe(event('session.usage_info', 1, { currentTokens: 300, tokenLimit: 1000 }));
+  assert.equal(usage(state).context.current, 300);
+  state.observe(event('session.usage_info', 121, { currentTokens: 900, tokenLimit: 1000 }));
+  assert.equal(usage(state).context, null);
+  state.observe(event('session.usage_info', 2, { currentTokens: 400, tokenLimit: 1000 }));
+  assert.deepEqual(usage(state).context, { current: 400, limit: 1000, at: start + 2_000 });
 });
