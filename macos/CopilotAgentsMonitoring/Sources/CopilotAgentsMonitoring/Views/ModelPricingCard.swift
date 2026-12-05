@@ -1,8 +1,8 @@
 import CAMCore
 import SwiftUI
 
-/// Fallback model-price source and its manual refresh (Tokens tab, mounted
-/// outside the usage/no-data states so it is always reachable).
+/// Fallback model-price source and its manual refresh (Tokens tab, also
+/// reachable with no records or after an accounting read failure).
 ///
 /// Shows which rates price calls without a Copilot billed amount (bundled
 /// table or a downloaded models.dev catalog), when they were fetched, the
@@ -12,6 +12,7 @@ import SwiftUI
 /// fetches.
 struct ModelPricingCard: View {
     @ObservedObject var model: AppModel
+    let usage: TokenUsageSnapshot?
 
     var body: some View {
         let pricing = model.pricing
@@ -114,7 +115,7 @@ struct ModelPricingCard: View {
     /// Unpriced unbilled calls in the displayed period, when the displayed
     /// response was priced with the active snapshot.
     private var unpricedCallsInPeriod: Int64? {
-        guard let usage = model.tokenUsage, usage.pricingRevision == model.pricing.revision else { return nil }
+        guard let usage, usage.pricingRevision == model.pricing.revision else { return nil }
         return usage.cost.unpricedCalls
     }
 

@@ -80,7 +80,7 @@ struct PetHeaderButton: View {
         .accessibilityValue(model.panelTab == .pets ? L("Selected") : L("Not selected"))
         .accessibilityHint(model.panelTab == .pets
                            ? L("Returns to the Agents page.")
-                           : L("Shows the Pets page: load, select, hide or remove pets."))
+                           : L("Opens Pets preferences, actions and library."))
         .onAppear { observeRhythm(canAnimate: false) }
         .onDisappear {
             rhythm.disappear(now: Date(), log: activityLog, idleLease: idleLease)
@@ -510,7 +510,7 @@ struct PetManagerView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: pets.library.selected?.displayName ?? L("No pet selected"))
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
-                    Text(verbatim: "\(LD(presentation.headline)) · \(LD(presentation.state.displayName))")
+                    Text(verbatim: L("Watcher status: {0}", LD(presentation.headline)))
                         .font(.system(size: 11, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
                     Text(verbatim: LD(presentation.detail))
@@ -520,7 +520,11 @@ struct PetManagerView: View {
                     // Provenance as text (never colour alone): the status
                     // source and what the desktop pet animates now. Always
                     // here, also when the on-pet Copilot label is hidden.
-                    Text(verbatim: L("Status source: {0} · Desktop pet now: {1}", presentation.source.map { LD($0.label) } ?? L("none"),
+                    Text(verbatim: L("Status source: {0}", presentation.source.map { LD($0.label) } ?? L("none")))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: L("Status pose: {0} · Desktop animation source: {1}", LD(presentation.state.displayName),
                                      floatingPet.isShowing ? LD(floatingPet.shownProvenance(at: Date()).label) : L("not shown")))
                         .font(.system(size: 10.5))
                         .foregroundStyle(Theme.textSecondary)
@@ -532,6 +536,7 @@ struct PetManagerView: View {
                 }
             }
             .accessibilityElement(children: .combine)
+            note(L("Poses and effects can be decorative. Use the status text to read activity. For less motion, turn on Reduce Motion in macOS Accessibility → Display for a still header pet, or hide either pet here; the status text remains."))
             Toggle(L("Show pet in the header"), isOn: Binding(
                 get: { pets.library.showsPet },
                 set: { pets.setShowsPet($0) }
@@ -545,7 +550,7 @@ struct PetManagerView: View {
                 .help(L("The small label under the desktop pet (Copilot · Live, Copilot · Log, Pet, Mouse, You, Model) and the letter on the header pet (C, P, M, Y, L) naming what each animation comes from. One setting for all of them, on both pets."))
                 .accessibilityHint(L("Off hides every origin badge drawn on the desktop and header pets. The source is still listed on this page, in the activity history, in the header pet's help text and for VoiceOver."))
             if !model.petShowsOriginBadges {
-                note(L("Origin badges are hidden on the pets; the source of every animation is still listed on this page (Desktop pet now, Animation schedule, history) and in the header pet's help and VoiceOver text."))
+                note(L("Origin badges are hidden. Look for animation sources here, in Animation schedule and Activity history, or in the header pet's help and VoiceOver text."))
             }
             evidenceWindowControl
             PetObserverSection(model: model)

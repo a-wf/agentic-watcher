@@ -37,7 +37,11 @@ struct ObserverSupportSetupView: View {
             )
             step(
                 number: showsPlacement ? 4 : 3, title: L("Live feed"), state: liveStatus.map { LD($0.title) },
-                detail: liveStatus.map { LD($0.detail) }
+                detail: liveStatus.map {
+                    $0 == .waiting
+                        ? L("No live observer feed confirmed. The pet uses session logs when available.")
+                        : LD($0.detail)
+                }
                     ?? L("Only a live feed proves a connection. The Observer line on the Pets page shows it (menu bar icon → pet button).")
             )
         }
@@ -72,7 +76,7 @@ struct ObserverSupportSetupView: View {
             HStack(spacing: 10) {
                 if report?.canEnable == true {
                     Button(L("Enable Observer Support…")) { deployment.enableObserverSupport() }
-                        .help(L("Asks first. Sets experimental features and extensions on in exactly the settings.json shown, keeping everything else. Quit Copilot Desktop and every Copilot CLI session before confirming."))
+                        .help(L("Asks first. Requests a change to the experimental features and extensions settings in the file shown. Quit Copilot Desktop and every Copilot CLI session before confirming."))
                 }
                 Button(L("Check Again")) { deployment.recheckSettings() }
                     .help(L("Reads settings.json again. Nothing is written."))

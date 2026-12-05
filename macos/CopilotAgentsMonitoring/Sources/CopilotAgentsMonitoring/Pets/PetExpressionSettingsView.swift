@@ -115,7 +115,7 @@ struct PetExpressionSettingsView: View {
             button("Cancel Download") { localModels.cancelOperation() }
         case .verifying(let checked):
             ProgressView(value: Double(checked), total: Double(QwenModelPin.byteCount)) {
-                Text(verbatim: L("Verifying the checksum…")).font(.system(size: 10.5))
+                Text(L("Verifying checksum… New model accents are unavailable.")).font(.system(size: 10.5))
             }
             button("Cancel") { localModels.cancelOperation() }
         case .removing:
@@ -142,9 +142,13 @@ struct PetExpressionSettingsView: View {
     @ViewBuilder
     private var installedSection: some View {
         if localModels.qwenActivated {
-            note(localModels.qwenLoaded
-                 ? L("On. The model is loaded and is freed after 2 minutes without use.")
-                 : L("On. The model loads the next time a new event arrives while the pet is visible."))
+            if localModels.qwenLoadFailed {
+                note(L("Downloaded and verified. Turned on, but unavailable after a load failure."))
+            } else {
+                note(localModels.qwenLoaded
+                     ? L("Downloaded and verified. On and loaded; unloads after 2 minutes without use.")
+                     : L("Downloaded and verified. On, not loaded; it can load for an eligible event while the pet is visible."))
+            }
             HStack(spacing: 12) {
                 button("Turn Off") { localModels.setQwenActivated(false) }
                 if localModels.qwenLoaded {

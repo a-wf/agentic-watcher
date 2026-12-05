@@ -53,8 +53,8 @@ enum PresentationHelpersChecks {
             )
         }
         for age in [0.0, 4.999] {
-            assert(text(age: age) == "Refreshed")
-            assert(text(age: age, backfilling: true) == "Refreshed · Updating history…")
+            assert(text(age: age) == "Scan pass done")
+            assert(text(age: age, backfilling: true) == "Pass done · More history pending")
         }
         for age in [5.0, 60.0, -1.0] {
             assert(text(age: age) == "Updated 1m ago",
@@ -65,10 +65,15 @@ enum PresentationHelpersChecks {
         assert(text(age: 0, status: nil) == "Updated 1m ago")
         assert(text(age: 0, status: "Refresh requested…", backfilling: true) == "Refresh requested…")
         assert(text(age: 0, status: "Refresh failed", backfilling: true) == "Refresh failed")
-        assert(text(age: 0, status: "Refresh failed", refreshing: true) == "Refreshing…")
+        assert(text(age: 0, status: "Refresh failed", refreshing: true) == "Scan pending…")
+        assert(text(age: 0, refreshing: true, backfilling: true) == "Scan pending…")
         assert(text(status: nil, hasSnapshot: false) == "Starting…")
         assert(text(age: 5, hasSnapshot: false) == "Starting…")
         assert(text(status: nil, backfilling: true, hasSnapshot: false) == "Updating history…")
+        Localization.language = .simplifiedChinese
+        assert(text(age: 0, refreshing: true) == "正在等待扫描完成…")
+        assert(text(age: 0, backfilling: true) == "本轮完成 · 仍有历史待处理")
+        assert(text(age: 0) == "本轮扫描完成")
     }
 
     private static func coverageScope() {

@@ -51,8 +51,8 @@ final class AppModel: ObservableObject {
             guard tokenPeriod != oldValue else { return }
             PresentationPreferences.saveChoice(tokenPeriod, key: PresentationPreferences.tokensPeriodKey)
             // Day and Month are in every frame; only a period the accepted
-            // frame lacks (Total) needs a new one. The old frame stays
-            // visible (dimmed by the tab as another period) until then.
+            // frame lacks (Total) needs a new one. The compatible frame
+            // remains available to views that use its other periods.
             if panelTab == .tokens, accounting?.projection(tokenPeriod) == nil { restartAccounting(clear: false) }
         }
     }
@@ -94,8 +94,8 @@ final class AppModel: ObservableObject {
     /// Tokens-tab projection: the selected period from the frame displayable
     /// now (same currentness filter as the header and Agents tab; a previous
     /// day's or time zone's frame is never exposed); while a frame for a
-    /// newly selected period (Total) is loading, the frame's previous
-    /// selection (the tab dims it as another period).
+    /// newly selected period (Total) is loading, falls back to another
+    /// period. For display, Tokens requests the exact projection instead.
     var tokenUsage: TokenUsageSnapshot? {
         guard let accounting = displayedAccounting(now: Date()) else { return nil }
         return accounting.projection(tokenPeriod)
@@ -375,11 +375,11 @@ final class AppModel: ObservableObject {
     /// (Tokens tab shown, new selected period) it stays visible until the
     /// new frame arrives.
     private func restartAccounting(clear: Bool, now: Date = Date()) {
-        if clear {
-            accounting = nil
-            accountingUnavailable = false
-        }
-        // A new request is loading again, not failed.
+        if clear { accounting = nil }
+        guard service != nil else { return }
+        // An immediate retry starts a new generation. Don't present the
+        // previous request's failure while waiting for this one.
+        if accountingUnavailable { accountingUnavailable = false }
         tokenPeriodUnavailable = nil
         startAccountingRequest(accountingGate.restart(period: .day, now: now))
     }

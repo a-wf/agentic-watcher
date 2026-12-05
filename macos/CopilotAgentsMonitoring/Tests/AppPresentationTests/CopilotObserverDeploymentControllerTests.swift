@@ -148,10 +148,17 @@ final class CopilotObserverDeploymentControllerTests: XCTestCase {
         Localization.language = .english
         let consent = refreshed.confirmationMessage
         for disclosure in [target.path + "/extension.mjs", "feed-writer.test.mjs", "observer-core.test.mjs",
-                           "Missing files (LICENSE) are not added", "never deleted", "No Copilot setting is changed",
+                           "Missing files (LICENSE) are not added", "will attempt to replace extension.mjs",
+                           "keep the replaced file", "does not edit Copilot settings", "requests a pause, not a confirmed stop",
                            "start a new session", "approve the extension again"] {
             XCTAssertTrue(consent.contains(disclosure), disclosure)
         }
+        Localization.language = .simplifiedChinese
+        let chineseConsent = refreshed.confirmationMessage
+        for disclosure in [target.path + "/extension.mjs", "将尝试", "此操作不会编辑 Copilot 设置", "并不代表已停止"] {
+            XCTAssertTrue(chineseConsent.contains(disclosure), disclosure)
+        }
+        Localization.language = .english
         XCTAssertTrue(try XCTUnwrap(controller.status.noticeText).contains("Running Copilot sessions keep what they loaded"))
         controller.perform(.setAutomaticSetup(false))
         try await finish(controller)
@@ -163,11 +170,16 @@ final class CopilotObserverDeploymentControllerTests: XCTestCase {
         XCTAssertEqual(nextLaunch.status.selection, .paused)
         XCTAssertEqual(try Data(contentsOf: selection), paused)
         let english = try XCTUnwrap(nextLaunch.status.selectionLine)
-        for text in ["New Copilot sessions load nothing", "within about 5 seconds", "uses session logs", "new sessions only"] {
+        for text in ["pause requested", "not proof that a running observer has stopped writing",
+                     "does not affect standalone or user-managed copies"] {
             XCTAssertTrue(english.contains(text), text)
         }
+        XCTAssertFalse(english.contains("within about 5 seconds"))
         Localization.language = .simplifiedChinese
-        XCTAssertTrue(try XCTUnwrap(nextLaunch.status.selectionLine).contains("宠物改用会话日志"))
+        let chinese = try XCTUnwrap(nextLaunch.status.selectionLine)
+        XCTAssertTrue(chinese.contains("已请求暂停"))
+        XCTAssertTrue(chinese.contains("并不证明正在运行的观察器已停止写入"))
+        XCTAssertTrue(chinese.contains("独立版或自行管理的副本不受影响"))
 
         nextLaunch.perform(.setAutomaticSetup(true))
         try await finish(nextLaunch)
@@ -250,10 +262,13 @@ final class CopilotObserverDeploymentControllerTests: XCTestCase {
         XCTAssertTrue(request.message.contains("every Copilot session"))
         XCTAssertTrue(request.message.contains("Every other installed extension"))
         XCTAssertTrue(request.message.contains("quit Copilot Desktop and every Copilot CLI session"))
+        XCTAssertTrue(request.message.contains("Agentic Watcher does not restart, launch or approve anything."))
+        XCTAssertTrue(request.message.contains("Check the result before reopening Copilot."))
         XCTAssertTrue(controller.settingsAction?.text.contains("configured, not running") == true)
         Localization.language = .simplifiedChinese
         XCTAssertTrue(request.message.contains(target.path))
         XCTAssertTrue(request.message.contains("其他所有已安装的扩展"))
+        XCTAssertTrue(request.message.contains("请在重新打开 Copilot 之前检查结果。"))
         XCTAssertTrue(controller.settingsAction?.text.contains("已配置，但尚未运行") == true)
     }
 

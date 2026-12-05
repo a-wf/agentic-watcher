@@ -16,7 +16,8 @@ struct PanelView: View {
     let togglePin: () -> Void
     @State private var showCoverage = false
     @State private var showSettings = false
-    /// Set by the Tokens tab's gear; consumed when the Agents tab appears.
+    /// Consumed by the Agents scroll view, whether already on screen or
+    /// opened from the Tokens gear.
     @State private var pendingSettingsScroll = false
 
     var body: some View {
@@ -27,7 +28,7 @@ struct PanelView: View {
             case .agents:
                 agentsContent
                 Divider().overlay(Theme.stroke)
-                FooterBar(model: model)
+                FooterBar(model: model, openSettings: openSettings)
             case .tokens:
                 TokensTabView(model: model, openSettings: openSettings)
             case .pets:
@@ -43,12 +44,10 @@ struct PanelView: View {
         .environment(\.locale, model.appLanguage == .english ? Locale.autoupdatingCurrent : Localization.formatLocale)
     }
 
-    /// The Tokens tab reuses the existing settings: switch to Agents, expand
-    /// the settings card and scroll to it.
     private func openSettings() {
         showSettings = true
         pendingSettingsScroll = true
-        model.panelTab = .agents
+        if model.panelTab != .agents { model.panelTab = .agents }
     }
 
     private var agentsContent: some View {
@@ -79,7 +78,9 @@ struct PanelView: View {
                         Card {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small)
-                                Text(L("Discovering sessions…")).foregroundStyle(Theme.textSecondary)
+                                    .accessibilityHidden(true)
+                                Text(L("Waiting for the first session scan…"))
+                                    .foregroundStyle(Theme.textSecondary)
                             }
                         }
                     }
@@ -88,12 +89,15 @@ struct PanelView: View {
                 }
                 .padding(14)
             }
-            .onAppear {
-                guard pendingSettingsScroll else { return }
-                pendingSettingsScroll = false
-                DispatchQueue.main.async { proxy.scrollTo(Self.settingsAnchor, anchor: .top) }
-            }
+            .onAppear { scrollToSettingsIfNeeded(proxy) }
+            .onChange(of: pendingSettingsScroll) { _ in scrollToSettingsIfNeeded(proxy) }
         }
+    }
+
+    private func scrollToSettingsIfNeeded(_ proxy: ScrollViewProxy) {
+        guard pendingSettingsScroll else { return }
+        pendingSettingsScroll = false
+        DispatchQueue.main.async { proxy.scrollTo(Self.settingsAnchor, anchor: .top) }
     }
 
     private static let settingsAnchor = "settings-card"
@@ -121,7 +125,7 @@ private struct HeaderView: View {
                     Text(verbatim: freshness(now: context.date))
                         .font(.system(size: 10.5, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
                         .help(freshnessDetails(now: context.date))
                         .accessibilityLabel(freshnessDetails(now: context.date))
                 }
@@ -162,8 +166,9 @@ private struct HeaderView: View {
                 }
                 .buttonStyle(.borderless)
                 .disabled(model.isRefreshing)
-                .help(model.isRefreshing ? L("Refreshing: waiting for a collection pass to finish") : L("Scan now"))
-                .accessibilityLabel(model.isRefreshing ? L("Refreshing") : L("Scan now"))
+                .help(model.isRefreshing ? L("Waiting for one scan pass to finish") : L("Scan now: request one bounded pass"))
+                .accessibilityLabel(model.isRefreshing ? L("Waiting for one scan pass to finish") : L("Scan now"))
+                .accessibilityHint(model.isRefreshing ? "" : L("Requests one bounded pass, not a full sync."))
                 .keyboardShortcut("r")
             }
             .padding(.horizontal, 14)
@@ -272,7 +277,6 @@ private struct HeaderView: View {
 
     private func freshnessDetails(now: Date) -> String {
         var parts = [freshness(now: now)]
-        if let status = model.refreshStatus { parts.append(LD(status)) }
         if let date = model.lastManualRefreshAt {
             parts.append(L("Last completed manual scan {0}", Format.dateTime(date)))
         }
@@ -282,8 +286,8 @@ private struct HeaderView: View {
         case .pollingOnly: parts.append(L("Polling only every {0} seconds", model.settings.pollIntervalSeconds))
         }
         guard let snapshot = model.snapshot else { return parts.joined(separator: " · ") }
-        parts.append(L("Scanned {0}", Format.dateTime(snapshot.generatedAt)))
-        parts.append(snapshot.lastNewDataAt.map { L("new data {0}", Format.relative($0, now: now)) } ?? L("no new data this run"))
+        parts.append(L("Latest scan snapshot: {0}", Format.dateTime(snapshot.generatedAt)))
+        parts.append(snapshot.lastNewDataAt.map { L("new data {0}", Format.relative($0, now: now)) } ?? L("No new data recorded"))
         parts.append(snapshot.backfillInProgress ? L("Updating history; more bounded passes remain") : L("No history backfill pending"))
         parts.append(L("A completed scan confirms one bounded pass, not complete source coverage"))
         return parts.joined(separator: " · ")
@@ -294,6 +298,7 @@ private struct HeaderView: View {
 
 private struct FooterBar: View {
     @ObservedObject var model: AppModel
+    let openSettings: () -> Void
 
     var body: some View {
         HStack {
@@ -302,8 +307,15 @@ private struct FooterBar: View {
                     .font(.system(size: 10.5, design: .rounded))
                     .foregroundStyle(Theme.textTertiary)
                     .lineLimit(1)
+                    .help(storeText(snapshot.store))
             }
             Spacer()
+            Button(action: openSettings) {
+                Image(systemName: "gearshape")
+            }
+            .buttonStyle(.borderless)
+            .help(L("Open Agents settings"))
+            .accessibilityLabel(L("Open Agents settings"))
             Button(L("Quit"), action: model.quit)
                 .buttonStyle(.borderless)
                 .keyboardShortcut("q")

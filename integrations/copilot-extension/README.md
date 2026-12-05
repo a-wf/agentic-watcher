@@ -234,14 +234,12 @@ access or privilege escalation, and does two separate things:
   running from a read-only location (a disk image, an App Translocation
   path for a quarantined download) is never selected; the previous
   selection stays.
-- **Automatic observer updates** (Pets page, on by default): off records
-  "paused". New sessions then load nothing; observers already running
-  re-read the selection every 5 seconds and stop (their feed file is
-  removed) within about 5 seconds; the pet falls back to session logs;
-  nothing is removed. Turning it on again applies to new sessions only. It
-  does not affect a copy of the observer you manage yourself, or an older
-  standalone copy placed by an earlier app (see below), which run on their
-  own.
+- **Automatic observer updates** (Pets page, on by default): off requests
+  a pause for the managed loader without removing its entry. The loader is
+  designed to honor the recorded pause, and running managed observers are
+  designed to recheck it, but neither stopped writes nor their timing is
+  guaranteed. Turning updates on again selects a payload for new sessions.
+  Standalone and user-managed copies can still run.
 
 Trust basis, stated plainly: the selection pins the exact bytes the app you
 opened verified, and the selection, its folder and the Copilot extension
@@ -319,9 +317,10 @@ verified end to end.
   was placed in a folder, an older Agentic Watcher never puts older files
   back there, not even with **Install**; older builds also treat the entry
   as newer and leave it alone.
-- **Interruptions**: one Agentic Watcher process at a time (a lock file); an
-  interrupted placement, replacement or removal is finished at the next
-  launch from its recorded intent, claiming files only when their identity
+- **Interruptions**: Agentic Watcher uses a lock file and attempts to recover
+  interrupted placement, replacement or removal at the next launch from
+  its recorded intent. Recovery is not a guarantee of completion or
+  rollback. The recovery checks are intended to claim files only when their identity
   and every byte match (an interrupted folder replacement only if the
   replaced copy is found unchanged; a changed one is swapped back, anything
   else is neither claimed nor moved). While an entry swap is pending, its
@@ -342,9 +341,8 @@ verified end to end.
   could substitute one; the after-checks catch it, nothing is claimed and
   whatever moved is kept, never deleted.
 - **Records**: if its own records cannot be read or saved, an action that
-  was running may have been carried out partly or fully; nothing is
-  deleted (turning automatic observer updates off still pauses the
-  observer), and Install/Update/Remove stay unavailable until the records
+  was running may have been carried out partly or fully; check the folder and
+  kept copies rather than assuming rollback or pause. Install/Update/Remove stay unavailable until the records
   can be saved (do not delete the data folder: it holds your choices,
   selection and kept items). Failures are retried at the next launch or
   with **Try Again** (no polling, no prompts).
@@ -352,8 +350,8 @@ verified end to end.
 The Pets page shows this placement state (installed, update available,
 older standalone copy, your own copy — with **Adopt This Copy…** when its
 entry is a released observer entry — changed, deleted, removed, newer
-revision placed before, paused, folder problems), and on a separate line
-which observer new sessions load (this app's, paused, a newer one kept,
+revision placed before, automatic updates off, folder problems), and on a separate line
+the loader selection (this app's, pause requested, a newer one kept,
 read-only location), separately from the observer's connection status, and
 never links them: a live feed may come from any loaded copy of the observer.
 
@@ -425,12 +423,14 @@ your CLI sessions):
    `/clear`): the observer does not attach to sessions that were already
    running.
 
-To pause: turn off **Automatic observer updates** on the Pets page (the
-placed loader stays but loads nothing; running observers stop within about
-5 seconds). To stop for good: **Remove** on the Pets page (moves what the
-app manages into Agentic Watcher's data folder; or remove the folder
-yourself, or disable extensions), and keep automatic observer updates off if
-you do not want the entry placed in a fresh Copilot folder again. Leftover
+To request a managed-loader pause, turn off **Automatic observer updates**
+on Pets. To stop Watcher reading the feed, turn off **Use the Copilot CLI
+native observer when connected** instead. Neither is confirmation that
+Copilot stopped running the extension. To stop it in Copilot, quit existing
+sessions and disable the extension in Copilot before starting new ones.
+**Remove** on Pets targets only the managed entry; check the result and
+keep automatic updates off if you do not want automatic placement in a
+fresh Copilot folder. Leftover
 feed files are ignored after 30 s and pruned by a later observer; you may
 also delete the `NativeFeed` folder. In Protected Mode or with other
 filesystem restrictions the loader may be unable to read the app bundle or

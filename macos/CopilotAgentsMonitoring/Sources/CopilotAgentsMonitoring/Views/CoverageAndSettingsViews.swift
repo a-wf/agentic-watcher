@@ -12,13 +12,16 @@ struct CoverageCard: View {
             VStack(alignment: .leading, spacing: 8) {
                 Button { expanded.toggle() } label: {
                     HStack {
-                        Image(systemName: expanded ? "chevron.down" : "chevron.right").imageScale(.small)
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .imageScale(.small)
+                            .accessibilityHidden(true)
                         SectionTitle(text: L("Sources & coverage"))
                         CoverageBadge(level: snapshot.overallCoverage)
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityValue(expanded ? L("Expanded") : L("Collapsed"))
 
                 ForEach(snapshot.coverage) { source in
                     SourceRow(source: source, expanded: expanded)
@@ -185,12 +188,15 @@ struct SettingsCard: View {
             VStack(alignment: .leading, spacing: 10) {
                 Button { expanded.toggle() } label: {
                     HStack {
-                        Image(systemName: expanded ? "chevron.down" : "chevron.right").imageScale(.small)
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .imageScale(.small)
+                            .accessibilityHidden(true)
                         SectionTitle(text: L("Settings"))
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityValue(expanded ? L("Expanded") : L("Collapsed"))
 
                 if expanded {
                     // General: interface language. Each choice is shown in

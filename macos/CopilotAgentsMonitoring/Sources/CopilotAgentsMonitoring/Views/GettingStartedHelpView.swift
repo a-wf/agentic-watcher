@@ -21,8 +21,8 @@ struct GettingStartedHelpView: View {
                 observerCard
                 section(L("Using the panel"), [
                     L("Click the Agentic Watcher icon in the menu bar to open the panel. It has three pages: Agents (the default), Tokens (chart button in the header) and Pets (pet button in the header). The pin button keeps the panel open when you click elsewhere."),
-                    L("Agentic Watcher is a menu-bar app: no Dock icon or main window is expected. This window is only a guide; it does not show live data or duplicate the panel's settings."),
-                    L("The refresh button (Scan now) reads new log lines right away; otherwise the app follows file changes on its own.")
+                    L("Agentic Watcher is a menu-bar app: no Dock icon or main window is expected."),
+                    L("Scan now requests one collection pass. The scan status tells you when that pass finishes, not whether all logs were read. Check Sources & coverage on the Agents page for limits and skipped data.")
                 ])
                 section(L("What is watched"), [
                     L("Local Copilot logs on this Mac: ~/.copilot/session-state/ and ~/.copilot/otel/. Copilot Desktop's local sessions appear when they write the same logs; cloud, remote or other-provider sessions are not guaranteed to appear."),
@@ -40,7 +40,7 @@ struct GettingStartedHelpView: View {
                     L("The Tokens tab can also show a separate live observer preview: only the model calls an observer saw for a session since it connected (partial; never part of totals or billing, and no cost).")
                 ])
                 section(L("Settings"), [
-                    L("General settings are at the bottom of the Agents page (Settings, expand it); the gear on the Tokens page opens them too. They include the language (English or 中文), what the menu bar shows and icon-only mode, plus read limits, the polling fallback, the backfill window and history retention."),
+                    L("Use the gear at the bottom of Agents or Tokens to open Agents settings: language, menu bar display, read limits and history. For pet preferences, use the pet button in the panel header. This window is a guide, not the panel's settings."),
                     L("Reset stored history clears only Agentic Watcher's own aggregates and read positions, never Copilot's logs, so logs still on disk can be read back again.")
                 ])
                 section(L("Pets"), [
@@ -85,7 +85,7 @@ struct GettingStartedHelpView: View {
                 paragraph(L("The optional native observer lets the pet follow local Copilot sessions more precisely (idle, open questions). It is an extension that starts with a session, registers no tools, hooks or permission answers, and writes only private, bounded, hashed metadata. Like any extension it receives Copilot's event data in memory. Some organizations disable extensions; nothing here bypasses that."))
                 paragraph(L("Each step below is separate: installed files are not enabled settings, enabled settings are not a loaded extension, and only a live feed shows a connection. The same checklist is on the Pets page."))
                 ObserverSupportSetupView(liveStatus: nil, showsPlacement: true)
-                paragraph(L("The packaged app places the observer files automatically on first launch. A copy you made, changed or that is unknown is never overwritten. Copies replaced or removed with Update or Remove are kept whole in Agentic Watcher's data folder; new placements pause while 16 kept entries wait there."))
+                paragraph(L("The packaged app attempts to place the observer files automatically. See the Pets page for placement status, warnings and kept copies. Installed files and the automatic update setting do not prove that a feed is connected or that writes have stopped."))
                 paragraph(L("Enable Observer Support… is global for that Copilot folder: it turns on experimental features and extensions, so other installed extensions become eligible too (still subject to Copilot's own approval and your organization's policies). Individually disabled extensions stay disabled; if the observer is one of them, turn it on again in Copilot's extension list."))
                 paragraph(L("The Copilot CLI is optional. If you use it, the observer guide describes the CLI way of enabling extensions."))
                 if let url = PetObserverSection.guideURL {

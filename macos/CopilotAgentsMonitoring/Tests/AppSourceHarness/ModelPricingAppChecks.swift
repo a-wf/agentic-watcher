@@ -2,7 +2,267 @@ import Foundation
 @testable import CAMCore
 #if MENU_BAR_PROBE
 import AppKit
+#endif
+#if MENU_BAR_PROBE || TOKENS_PERIOD_PROBE
 import SwiftUI
+#endif
+
+#if TOKENS_PERIOD_PROBE
+@MainActor
+private func checkTokensPresentation(_ app: PricingAppProbe, transport: PricingRecordingService) async throws {
+    let now = app.headerCalendar.date(from: DateComponents(year: 2026, month: 7, day: 15, hour: 12))!
+    AccountingProbeClock.override = now
+    var lane = TokenLaneStatus()
+    lane.state = .caughtUp
+
+    func frame(_ request: PricingRecordingService.Request, tokens: [Int64]) -> AccountingFrame {
+        let rows = zip([0, -2, -30], tokens).map { offset, tokens in
+            let date = request.calendar.date(byAdding: .day, value: offset, to: now)!
+            var counts = TokenCounts()
+            counts.calls = 1
+            counts.input = TokenStat(sum: tokens, known: 1)
+            counts.output = TokenStat(sum: 0, known: 1)
+            counts.billedCalls = 1
+            counts.billedNanoAiu = tokens * 1_000_000_000
+            return StoredRecordUsage(quarter: QuarterBucket.of(date), sessionKey: "fixture-\(offset)",
+                                     provider: "OpenAI", model: "gpt-5", counts: counts, latestAt: date)
+        }
+        return TokenUsageBuilder.accountingFrame(
+            periods: request.periods, selected: request.selected, calendar: request.calendar, now: now,
+            pricing: request.pricing, rows: rows, tools: [], quotas: [], earliestQuarter: rows.map(\.quarter).min(),
+            hasAnyData: !rows.isEmpty, lane: lane, retentionDays: 180, title: { _ in nil }
+        )
+    }
+
+    var previewSession = SessionSnapshot(
+        key: "observer-only", firstEventAt: now, lastEventAt: now, records: 1,
+        latestSelectedModel: nil, models: [], shutdownRecords: 0, lastShutdownAt: nil,
+        invocations: [], perCallUsage: [], summaryUsage: [],
+        subagentSelfReportedTotal: TokenStat(), readState: .caughtUp
+    )
+    previewSession.observer = SessionObserverOverlay(
+        heartbeatAt: now, marks: PetSessionActivityMarks(),
+        usage: NativeUsagePreview(since: now, calls: 79, dropped: true, input: 987_654, output: 1)
+    )
+    app.snapshot = presentationSnapshot(now: now, sessions: [previewSession])
+
+    // Evaluate stored builder values, not the native view graph. This
+    // detects construction of old content (even under an opacity modifier).
+    func body(route: [TokenDetailDestination] = []) -> Any {
+        TokensTabView(checkedModel: app, route: route).body
+    }
+    func checkPlaceholder(
+        _ expected: String, unavailable: Bool, route: [TokenDetailDestination] = [.cost],
+        file: StaticString = #file, line: UInt = #line
+    ) {
+        let built = body(route: route)
+        let text = probeTexts(in: built)
+        assert(text.contains(expected), "Expected \(expected), built \(text)", file: file, line: line)
+        assert(!text.contains(where: { unavailable && ($0.hasPrefix("Loading") || $0.hasPrefix("正在加载")) }),
+               "Failure must not keep the loading message", file: file, line: line)
+        assert(probeViews(TokensHomeView.self, in: built).isEmpty && probeViews(TokensDetailView.self, in: built).isEmpty
+               && probeViews(TokensModelsView.self, in: built).isEmpty && probeViews(TokensSessionsView.self, in: built).isEmpty
+               && probeViews(TokensToolsView.self, in: built).isEmpty,
+               "A missing projection built previous-period totals or drill-downs", file: file, line: line)
+        assert(TokensTabView.checkedEmptyCopy(in: built).isEmpty,
+               "Missing/failed data must not be presented as an empty successful read", file: file, line: line)
+        assert(!text.contains("Back") && !text.contains("Cost & AI credits"),
+               "A retained detail route must not build its old title or Back control", file: file, line: line)
+        let pricing = probeViews(ModelPricingCard.self, in: built)
+        if unavailable {
+            assert(pricing.count == 1 && pricing[0].usage == nil,
+                   "Callable fallback prices must not get a stale period count after failure", file: file, line: line)
+        } else {
+            assert(pricing.isEmpty && probeViews(LiveObserverPreviewCard.self, in: built).isEmpty,
+                   "Pending selection must not build old usage cards or pricing controls", file: file, line: line)
+        }
+    }
+    func checkTotals(
+        _ period: TokenPeriod, tokens: Int64, calls: Int64,
+        file: StaticString = #file, line: UInt = #line
+    ) {
+        let built = body()
+        let home = probeViews(TokensHomeView.self, in: built).map(\.usage)
+        assert(home.map(\.period) == [period], "Wrong period built: \(home.map(\.period))", file: file, line: line)
+        assert(home.first?.totals.displayedTokens == tokens && home.first?.totals.calls == calls,
+               "Wrong usage totals for \(period): \(home.map { $0.totals })", file: file, line: line)
+        assert(home.first?.cost.billedNanoAiu == tokens * 1_000_000_000,
+               "Only stored usage-record billing belongs in cost", file: file, line: line)
+        let prices = probeViews(ModelPricingCard.self, in: built).compactMap(\.usage)
+        assert(prices.map(\.period) == [period] && prices.first?.totals.displayedTokens == tokens,
+               "Price card must use the same projection as totals", file: file, line: line)
+        let detail = probeViews(TokensDetailView.self, in: body(route: [.cost]))
+        assert(detail.count == 1 && detail.first?.destination == .cost && detail.first?.usage.period == period
+               && detail.first?.usage.totals.displayedTokens == tokens,
+               "A retained route must reopen with the selected period's payload", file: file, line: line)
+    }
+
+    app.checkedHeaderRequest()
+    checkPlaceholder("Loading Day…", unavailable: false)
+    let initial = transport.requests[0]
+    initial.completion(frame(initial, tokens: [11, 20, 100]))
+    try await waitForPresentation { app.accounting != nil }
+    checkTotals(.day, tokens: 11, calls: 1)
+    app.tokenPeriod = .month
+    checkTotals(.month, tokens: 31, calls: 2)
+    assert(transport.requests.count == 1, "The Month cache hit must be usable before any fetch")
+    let previews = probeViews(LiveObserverPreviewCard.self, in: body())
+    assert(previews.count == 1)
+    let rows = LiveObserverPreviewCard.rows(previews[0].sessions, now: now)
+    assert(rows.map(\.session.key) == [previewSession.key])
+    assert(rows.first?.usage.input == 987_654 && rows.first?.usage.dropped == true)
+
+    app.tokenPeriod = .total
+    checkPlaceholder("Loading Total…", unavailable: false)
+    for tab in [TokensView.models, .sessions, .tools, .home] {
+        app.tokensView = tab
+        checkPlaceholder("Loading Total…", unavailable: false, route: [])
+    }
+    let firstTotal = transport.requests[1]
+    app.tokenPeriod = .day
+    checkTotals(.day, tokens: 11, calls: 1)
+    app.tokenPeriod = .total
+    let latestTotal = transport.requests[2]
+    checkPlaceholder("Loading Total…", unavailable: false)
+    firstTotal.completion(frame(firstTotal, tokens: [999, 888, 777]))
+    initial.completion(nil)
+    // Drain superseded replies before examining the active request.
+    try await Task.sleep(nanoseconds: 20_000_000)
+    checkPlaceholder("Loading Total…", unavailable: false)
+    InterfaceLanguage.shared.apply(.simplifiedChinese)
+    checkPlaceholder("正在加载“总计”…", unavailable: false)
+    latestTotal.completion(nil)
+    try await waitForPresentation { app.tokenPeriodUnavailable == .total }
+    checkPlaceholder("“总计”不可用：无法读取已存储的用量记录。", unavailable: true)
+    InterfaceLanguage.shared.apply(.english)
+    checkPlaceholder("Total unavailable: stored usage records could not be read.", unavailable: true)
+    app.tokenPeriod = .month
+    checkTotals(.month, tokens: 31, calls: 2)
+    app.tokenPeriod = .total
+    checkPlaceholder("Loading Total…", unavailable: false)
+    let recovery = transport.requests[3]
+    recovery.completion(frame(recovery, tokens: [12, 23, 104]))
+    try await waitForPresentation { app.accounting?.projection(.total) != nil }
+    checkTotals(.total, tokens: 139, calls: 3)
+    assert(app.accounting?.history.last?.counts.displayedTokens == 12)
+    assert(app.accounting?.history.last?.cost.billedNanoAiu == 12_000_000_000)
+    assert(app.accounting?.todaySessions[previewSession.key] == nil,
+           "Nonempty observer-only usage must not affect per-session, daily history or billed data")
+
+    app.resetHistory()
+    let empty = transport.requests.last!
+    empty.completion(frame(empty, tokens: []))
+    try await waitForPresentation { app.accounting != nil }
+    assert(TokensTabView.checkedEmptyCopy(in: body()).contains("No usage-record data"))
+    assert(probeViews(TokensHomeView.self, in: body()).isEmpty)
+    app.checkedRestart()
+    let zero = transport.requests.last!
+    zero.completion(frame(zero, tokens: [0]))
+    try await waitForPresentation { app.accounting?.today.totals.calls == 1 }
+    checkTotals(.total, tokens: 0, calls: 1)
+    assert(TokensTabView.checkedEmptyCopy(in: body()).isEmpty)
+    assert(app.accounting?.today.cost.state == .billed && app.accounting?.today.cost.totalUSD == 0)
+
+    app.resetHistory()
+    transport.requests.last!.completion(nil)
+    try await waitForPresentation { app.accountingUnavailable }
+    checkPlaceholder("Total unavailable: stored usage records could not be read.", unavailable: true)
+    let requestsBeforeSwitch = transport.requests.count
+    app.tokenPeriod = .month
+    assert(transport.requests.count == requestsBeforeSwitch + 1 && transport.requests.last?.selected == .month)
+    checkPlaceholder("Loading Month…", unavailable: false)
+    print("PASS Tokens builder: exact cache, pending, stale callbacks, localized failures, empty vs zero, recovery, and separate preview")
+}
+
+@MainActor
+private func waitForPresentation(_ condition: () -> Bool) async throws {
+    let deadline = Date().addingTimeInterval(3)
+    while !condition() && Date() < deadline { try await Task.sleep(nanoseconds: 2_000_000) }
+    assert(condition(), "Timed out waiting for the recorded accounting response")
+}
+
+@MainActor
+func probeViews<T>(_: T.Type, in value: Any, depth: Int = 36) -> [T] {
+    if let match = value as? T { return [match] }
+    guard depth > 0 else { return [] }
+    if let scroll = value as? ProbeScrollContent {
+        return probeViews(T.self, in: scroll.probeContent, depth: depth - 1)
+    }
+    return Mirror(reflecting: value).children.flatMap { probeViews(T.self, in: $0.value, depth: depth - 1) }
+}
+
+extension View {
+    func probeResolvedContent() -> some View { self }
+}
+
+@MainActor
+func probeTexts(in value: Any) -> [String] {
+    probeViews(Text.self, in: value).flatMap { probeViews(String.self, in: $0) }
+}
+
+@MainActor
+private protocol ProbeScrollContent {
+    var probeContent: Any { get }
+}
+
+extension ScrollView: ProbeScrollContent {
+    fileprivate var probeContent: Any { content }
+}
+#endif
+
+#if SESSION_EMPTY_PROBE
+private func checkSessionEmptyPresentation() {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let otel = SourceCoverage(kind: .otel, rootStatus: .available)
+    func copy(_ root: RootStatus, adjust: (inout SourceCoverage) -> Void = { _ in }) -> String {
+        var events = SourceCoverage(kind: .sessionEvents, rootStatus: root)
+        adjust(&events)
+        events.finalize()
+        return sessionEmptyCopy(presentationSnapshot(now: now, coverage: [otel, events]))
+    }
+    assert(sessionEmptyCopy(presentationSnapshot(now: now, coverage: [otel]))
+           == "No session data from the latest pass. Check Sources & coverage below.")
+    assert(copy(.missing).hasPrefix("Session log folder not found at ~/.copilot/session-state/."))
+    assert(copy(.homeUnavailable) == "Session root home directory unavailable. Check Sources & coverage below.")
+    assert(copy(.available).hasPrefix("No session logs found in ~/.copilot/session-state/."))
+    let readFailure = "No sessions observed yet. Some logs could not be listed or read. Check Sources & coverage below."
+    assert(copy(.available) { $0.enumerationFailed = true } == readFailure)
+    assert(copy(.available) { $0.enumerationTruncated = true } == readFailure)
+    assert(copy(.available) {
+        $0.filesDiscovered = 2
+        $0.filesExcludedByWindow = 1
+        $0.rejected = [.permissionDenied: 1]
+    } == readFailure)
+    func excluded(_ count: Int, discovered: Int, pending: Int64 = 0) -> String {
+        copy(.available) {
+            $0.filesDiscovered = discovered
+            $0.filesExcludedByWindow = count
+            $0.pendingBackfillBytes = pending
+        }
+    }
+    let days = MonitorSettings.default.backfillWindowDays
+    assert(excluded(2, discovered: 2).hasPrefix("The logs found are outside the \(days)-day backfill window."))
+    assert(excluded(1, discovered: 2) ==
+           "Session logs were found, but no sessions have been recognized. Check Sources & coverage below.")
+    assert(excluded(1, discovered: 2, pending: 1_024) ==
+           "Session logs are still being read. More can appear as history is backfilled.")
+    Localization.language = .simplifiedChinese
+    assert(excluded(2, discovered: 2).hasPrefix("找到的日志均在 \(days) 天的回填窗口之外。"))
+    assert(copy(.available) { $0.enumerationFailed = true }.contains("部分日志无法列出或读取。"))
+    print("PASS session empty presentation: missing data/root, listing and read failures, full/mixed exclusion, backfill, Chinese guidance")
+}
+#endif
+
+#if TOKENS_PERIOD_PROBE || SESSION_EMPTY_PROBE
+private func presentationSnapshot(
+    now: Date, sessions: [SessionSnapshot] = [], coverage: [SourceCoverage] = []
+) -> MonitorSnapshot {
+    MonitorSnapshot(
+        generatedAt: now, passDuration: 0, lastNewDataAt: nil, sessions: sessions, unmatchedMeasuredUsage: [],
+        todayPerCall: [], todaySubagentSelfReported: TokenStat(), daily: [], coverage: coverage,
+        store: .inMemory, backfillInProgress: coverage.contains { $0.pendingBackfillBytes > 0 }, settings: .default
+    )
+}
 #endif
 
 enum AccountingProbeClock {
@@ -76,6 +336,14 @@ enum ModelPricingAppChecks {
             return
         }
         #endif
+        #if TOKENS_PERIOD_PROBE
+        try await checkTokensPresentation(app, transport: transport)
+        return
+        #endif
+        #if SESSION_EMPTY_PROBE
+        checkSessionEmptyPresentation()
+        return
+        #endif
         let refreshed = ModelPricingSnapshot(revision: 1, source: .modelsDev, fetchedAt: now,
                                              coverage: ModelsDevCatalog.Coverage(), entries: [:])
         func usage(_ request: PricingRecordingService.Request, pricing: ModelPricingSnapshot? = nil,
@@ -130,7 +398,7 @@ enum ModelPricingAppChecks {
             assert(app.todayUsage(forSession: "fixture", now: AccountingProbeClock.current())?.counts
                    == kept.todaySessions["fixture"]?.counts)
             assert(app.tokenUsage?.period == .day && app.tokenPeriod == .total,
-                   "The kept projection is a different period; Tokens must select its period-error branch")
+                   "The compatibility accessor still falls back to Day; the Tokens tab needs an exact projection")
 
             app.checkedRestart()
             assert(app.tokenPeriodUnavailable == nil && app.headerSummary == keptHeader,

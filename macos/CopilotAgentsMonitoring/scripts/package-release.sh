@@ -9,14 +9,14 @@ fail() {
 # Deliberately tied to the installer's supported numeric bundle versions/build.
 # Any other release core requires an explicit installer/versioning change.
 version="${1-0.1.0-beta.1}"
-[[ $# -le 1 ]] || fail "Usage: $0 [VERSION]; VERSION: 0.1.0[-PRERELEASE], 0.2.0[-PRERELEASE], 0.2.1[-PRERELEASE], 0.3.0[-PRERELEASE], 0.3.1[-PRERELEASE], 0.3.2[-PRERELEASE], 0.4.0[-PRERELEASE], 0.4.1[-PRERELEASE], 0.5.0[-PRERELEASE], 0.5.1[-PRERELEASE], 0.6.0[-PRERELEASE], 0.7.0[-PRERELEASE], 0.7.1[-PRERELEASE], 0.7.2[-PRERELEASE], 0.7.3[-PRERELEASE] or 0.7.4[-PRERELEASE] (default: 0.1.0-beta.1)"
+[[ $# -le 1 ]] || fail "Usage: $0 [VERSION]; VERSION: 0.1.0[-PRERELEASE], 0.2.0[-PRERELEASE], 0.2.1[-PRERELEASE], 0.3.0[-PRERELEASE], 0.3.1[-PRERELEASE], 0.3.2[-PRERELEASE], 0.4.0[-PRERELEASE], 0.4.1[-PRERELEASE], 0.5.0[-PRERELEASE], 0.5.1[-PRERELEASE], 0.6.0[-PRERELEASE], 0.7.0[-PRERELEASE], 0.7.1[-PRERELEASE], 0.7.2[-PRERELEASE], 0.7.3[-PRERELEASE], 0.7.4[-PRERELEASE] or 0.7.5[-PRERELEASE] (default: 0.1.0-beta.1)"
 identifier='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
-version_pattern="^0[.](1[.]0|2[.](0|1)|3[.](0|1|2)|4[.](0|1)|5[.](0|1)|6[.]0|7[.](0|1|2|3|4))(-${identifier}([.]${identifier})*)?$"
+version_pattern="^0[.](1[.]0|2[.](0|1)|3[.](0|1|2)|4[.](0|1)|5[.](0|1)|6[.]0|7[.](0|1|2|3|4|5))(-${identifier}([.]${identifier})*)?$"
 # Match ReleaseVersion's 128-byte cap before any build/output side effects.
 # Explicit ASCII makes the character count a byte count in every locale.
 [[ "$version" =~ $version_pattern && ${#version} -le 128 &&
    "$version" != *[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.-]* ]] ||
-    fail "Expected 0.1.0, 0.2.0, 0.2.1, 0.3.0, 0.3.1, 0.3.2, 0.4.0, 0.4.1, 0.5.0, 0.5.1, 0.6.0, 0.7.0, 0.7.1, 0.7.2, 0.7.3 or 0.7.4 with an optional ASCII SemVer prerelease, at most 128 bytes (no v prefix or build metadata)."
+    fail "Expected 0.1.0, 0.2.0, 0.2.1, 0.3.0, 0.3.1, 0.3.2, 0.4.0, 0.4.1, 0.5.0, 0.5.1, 0.6.0, 0.7.0, 0.7.1, 0.7.2, 0.7.3, 0.7.4 or 0.7.5 with an optional ASCII SemVer prerelease, at most 128 bytes (no v prefix or build metadata)."
 # Derive Apple's numeric short version only after validating the release label.
 short_version="${version%%-*}"
 [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] ||

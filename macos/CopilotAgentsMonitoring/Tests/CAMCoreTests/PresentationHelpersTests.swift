@@ -122,6 +122,13 @@ final class PresentationHelpersTests: XCTestCase {
         let subviewsSource = try String(contentsOf: package.appendingPathComponent(
             "Sources/CopilotAgentsMonitoring/Views/TokensSubviews.swift"
         ))
+        let sessionSource = try String(contentsOf: package.appendingPathComponent(
+            "Sources/CopilotAgentsMonitoring/Views/SessionViews.swift"
+        ))
+        let schedule = try XCTUnwrap(sessionSource.range(of: "struct ObserverDeadlineSchedule:"))
+        let scheduleSource = home.path("ObserverDeadlineSchedule.swift")
+        try ("import SwiftUI\n" + sessionSource[schedule.lowerBound...])
+            .write(to: scheduleSource, atomically: true, encoding: .utf8)
         let subviewsProbeSource = home.path("TokensSubviews.swift")
         try (subviewsSource + """
 
@@ -168,6 +175,7 @@ final class PresentationHelpersTests: XCTestCase {
             headerSource.path,
             detailProbeSource.path,
             subviewsProbeSource.path,
+            scheduleSource.path,
             sharedViewsSource.path,
             package.appendingPathComponent("Tests/AppSourceHarness/TokenPresentationChecks.swift").path,
             package.appendingPathComponent("Tests/AppSourceHarness/TokenDetailChecks.swift").path,

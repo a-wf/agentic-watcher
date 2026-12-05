@@ -11,9 +11,9 @@ import SwiftUI
 /// app bundle it loads in new sessions (so app updates never change that
 /// folder), with explicit update/remove/restore actions, a consent-gated
 /// "Adopt This Copy…" that switches a manual copy's entry, kept-item review
-/// in Finder, the "Automatic observer updates" switch (off pauses the
-/// observer) and a Watcher-only folder choice. Placed files are never
-/// reported as connected. The shared setup
+/// in Finder, the "Automatic observer updates" switch (off requests a
+/// pause for the managed loader) and a Watcher-only folder choice. Placed
+/// files are never reported as connected. The shared setup
 /// checklist (`ObserverSupportSetupView`, also in the Getting Started & Help
 /// window) adds the read-only `settings.json` readiness and the explicit,
 /// consent-gated "Enable Observer Support…" action; nothing else here changes
@@ -40,7 +40,7 @@ struct PetObserverSection: View {
             Text(verbatim: L("Observer: {0}", LD(status.title)))
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(Theme.textSecondary)
-            Text(verbatim: LD(status.detail))
+            Text(verbatim: observerDetail(status))
                 .font(.system(size: 10.5))
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -69,6 +69,12 @@ struct PetObserverSection: View {
             }
         }
         .accessibilityElement(children: .contain)
+    }
+
+    private func observerDetail(_ status: PetObserverStatus) -> String {
+        guard status == .waiting else { return LD(status.detail) }
+        if model.snapshot == nil { return L("Waiting for the first scan to check the observer feed.") }
+        return L("No live observer feed confirmed. The pet uses session logs when available.")
     }
 
     /// The extension's placement: state, folder, explicit actions, opt-out.
@@ -174,8 +180,17 @@ struct PetObserverSection: View {
             .toggleStyle(.checkbox)
             .font(.system(size: 11))
             .disabled(working || placement.state == .notBundled)
-            .help(L("On by default. Places the fixed observer entry once if nothing is in its folder, and lets new Copilot sessions load the observer bundled with this app, so app updates take effect without changing the Copilot folder. Off pauses the observer: new sessions load nothing, running observers stop writing within about 5 seconds, and the pet uses session logs. Nothing is removed."))
-            .accessibilityHint(L("Turning this off pauses the observer and the pet falls back to session logs; turning it on again applies to new Copilot sessions. Use Remove to move the entry out of the Copilot folder."))
+            .help(L("On by default. Manages placement and which bundled observer new Copilot sessions can load. Off requests a pause for the managed loader; it does not remove files."))
+            .accessibilityHint(L("Turning this off requests a pause, not a confirmed stop."))
+            if !placement.automaticSetup {
+                Label {
+                    step(L("Turning off automatic updates does not confirm that feed writes stopped. Standalone or user-managed observers can still run. To stop Watcher reading the feed, turn off Use the Copilot CLI native observer when connected above."))
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundStyle(Theme.warning)
+                        .accessibilityHidden(true)
+                }
+            }
             DisclosureGroup(isExpanded: $showsFolderHelp) {
                 step(L("Agentic Watcher uses the folder chosen here, otherwise COPILOT_HOME when this app can see it, otherwise ~/.copilot. A COPILOT_HOME set only in your shell profile is invisible to an app opened from Finder, and Agentic Watcher never reads shell files: choose that folder here instead."))
                 step(L("The chosen folder is used only to place the extension and for its settings.json (read, and changed only when you confirm Enable Observer Support…). Session monitoring still reads ~/.copilot only, so sessions of another Copilot folder show as connected elsewhere and keep using what Agentic Watcher can see."))

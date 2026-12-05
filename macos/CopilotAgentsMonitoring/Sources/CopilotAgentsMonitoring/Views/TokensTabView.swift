@@ -14,10 +14,14 @@ struct TokensTabView: View {
     /// Currentness check on the header's 1 s cadence, without re-rendering
     /// the tab each second: a previous day's/zone's frame queues the shared
     /// rollover (clear + one request), whose publication re-renders the tab.
-    /// Every render also filters through `model.tokenUsage`. No query per tick.
+    /// Every render also checks frame currentness. No query per tick.
     private let currentnessClock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
+        let usage = model.displayedAccounting(now: Date())?.projection(model.tokenPeriod)
+        let unavailable = model.accountingUnavailable || model.tokenPeriodUnavailable == model.tokenPeriod
+        // Keep the route, not its contents, until a matching frame exists.
+        let destination = usage != nil ? details.last : nil
         VStack(spacing: 0) {
             topBar
             TokensSubTabs(selection: $model.tokensView)
@@ -25,12 +29,12 @@ struct TokensTabView: View {
             ZStack {
                 // Keep the overview mounted at the same size while details
                 // cover it, preserving its native macOS 13 scroll offset.
-                usageScrollView()
-                    .opacity(details.isEmpty ? 1 : 0)
-                    .disabled(!details.isEmpty)
-                    .allowsHitTesting(details.isEmpty)
-                    .accessibilityHidden(!details.isEmpty)
-                if let destination = details.last {
+                usageScrollView(usage: usage, unavailable: unavailable)
+                    .opacity(destination == nil ? 1 : 0)
+                    .disabled(destination != nil)
+                    .allowsHitTesting(destination == nil)
+                    .accessibilityHidden(destination != nil)
+                if let destination {
                     VStack(spacing: 0) {
                         HStack {
                             Button {
@@ -48,7 +52,7 @@ struct TokensTabView: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        usageScrollView(destination: destination)
+                        usageScrollView(usage: usage, unavailable: unavailable, destination: destination)
                             // Only detail navigation starts a fresh scroll
                             // view at the top; never recreate the overview.
                             .id(details.count)
@@ -64,49 +68,23 @@ struct TokensTabView: View {
         }
     }
 
-    private func usageScrollView(destination: TokenDetailDestination? = nil) -> some View {
+    private func usageScrollView(
+        usage: TokenUsageSnapshot?, unavailable: Bool, destination: TokenDetailDestination? = nil
+    ) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                if let usage = model.tokenUsage {
-                    // The shown data may belong to the previous period
-                    // until the new response arrives: dim it and say so.
-                    let stale = usage.period != model.tokenPeriod
-                    if stale && model.tokenPeriodUnavailable == model.tokenPeriod {
-                        // The selected period's read failed: say so (never
-                        // zero, never endless loading) and show no other
-                        // period's numbers as if they were this one.
-                        Card {
-                            Label(L("{0} unavailable: stored usage records could not be read. Retrying with the next update.", TokenFormat.periodTitle(model.tokenPeriod)),
-                                  systemImage: "exclamationmark.triangle")
-                                .font(.system(size: 11, design: .rounded))
-                                .foregroundStyle(Theme.textSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                if let usage {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let destination {
+                            TokensDetailView(usage: usage, destination: destination)
+                        } else {
+                            content(usage)
                         }
-                    } else {
-                        if stale {
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.small)
-                                Text(verbatim: L("Loading {0}…", TokenFormat.periodTitle(model.tokenPeriod)))
-                                    .font(.system(size: 10.5, design: .rounded))
-                                    .foregroundStyle(Theme.textSecondary)
-                            }
-                            .accessibilityElement(children: .combine)
-                        }
-                        VStack(alignment: .leading, spacing: 12) {
-                            if let destination {
-                                TokensDetailView(usage: usage, destination: destination)
-                            } else {
-                                content(usage)
-                            }
-                        }
-                        .environment(\.openTokenDetail, { details.append($0) })
-                        .opacity(stale ? 0.4 : 1)
-                        .allowsHitTesting(!stale)
-                        .accessibilityHidden(stale)
                     }
-                } else if model.accountingUnavailable {
+                    .environment(\.openTokenDetail, { details.append($0) })
+                } else if unavailable {
                     Card {
-                        Label(L("Token usage unavailable: stored usage records could not be read."),
+                        Label(L("{0} unavailable: stored usage records could not be read.", TokenFormat.periodTitle(model.tokenPeriod)),
                               systemImage: "exclamationmark.triangle")
                             .font(.system(size: 11, design: .rounded))
                             .foregroundStyle(Theme.textSecondary)
@@ -116,21 +94,22 @@ struct TokensTabView: View {
                     Card {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
-                            Text(L("Loading token usage…")).foregroundStyle(Theme.textSecondary)
+                                .accessibilityHidden(true)
+                            Text(verbatim: L("Loading {0}…", TokenFormat.periodTitle(model.tokenPeriod)))
+                                .foregroundStyle(Theme.textSecondary)
                         }
                     }
                 }
-                // Separate, partial live preview from the native observer
-                // (memory only): never part of the usage-record totals,
-                // billing or history above, and independent of their state.
-                if destination == nil, model.tokensView == .home || model.tokensView == .sessions,
-                   let sessions = model.snapshot?.sessions, LiveObserverPreviewCard.hasPreview(sessions) {
-                    LiveObserverPreviewCard(sessions: sessions)
-                }
-                // Outside the usage/loading/no-data states: prices can be
-                // refreshed whatever the data state. Cost views only.
-                if destination == nil, model.tokensView == .home || model.tokensView == .models {
-                    ModelPricingCard(model: model)
+                if destination == nil, usage != nil || unavailable {
+                    // Separate, partial, memory-only preview. It remains
+                    // independent of accounting, including after a read failure.
+                    if model.tokensView == .home || model.tokensView == .sessions,
+                       let sessions = model.snapshot?.sessions, LiveObserverPreviewCard.hasPreview(sessions) {
+                        LiveObserverPreviewCard(sessions: sessions)
+                    }
+                    if model.tokensView == .home || model.tokensView == .models {
+                        ModelPricingCard(model: model, usage: usage)
+                    }
                 }
             }
             .padding(14)
@@ -256,8 +235,8 @@ private struct TokensBottomBar: View {
                 Image(systemName: "gearshape")
             }
             .buttonStyle(.borderless)
-            .help(L("Settings (opens the Agents tab settings)"))
-            .accessibilityLabel(L("Settings"))
+            .help(L("Open Agents settings"))
+            .accessibilityLabel(L("Open Agents settings"))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)

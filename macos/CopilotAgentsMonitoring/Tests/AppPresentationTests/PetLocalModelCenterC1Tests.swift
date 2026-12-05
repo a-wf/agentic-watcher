@@ -2,6 +2,7 @@ import CryptoKit
 import Combine
 import Darwin
 import Foundation
+import SwiftUI
 import XCTest
 @testable import CAMCore
 @testable import CopilotAgentsMonitoring
@@ -245,6 +246,55 @@ final class PetLocalModelCenterC1Tests: XCTestCase {
         XCTAssertEqual(defaults.persistentDomain(forName: suite)! as NSDictionary, saved)
         XCTAssertEqual(probes.counts.fetch, 1)
         XCTAssertEqual(probes.counts.open, 0)
+    }
+
+    @MainActor
+    func testQwenVerificationBlocksAccentsAndPresentsChecksumFailureWithoutOpeningRuntime() async throws {
+        let rig = try await LocalControllerEngineRig(runtimeOpen: {
+            XCTFail("State presentation and verification must not open the runtime")
+            return .unavailable("Unexpected synthetic open")
+        })
+        defer { rig.finish() }
+        let language = InterfaceLanguage.shared
+        let previous = language.language
+        let previousLookup = Localization.language
+        defer { language.apply(previous); Localization.language = previousLookup }
+        func copy(_ value: Any, depth: Int = 26) -> [String] {
+            guard depth > 0 else { return [] }
+            return Mirror(reflecting: value).children.flatMap { child in
+                if let string = child.value as? String { return [string] }
+                return copy(child.value, depth: depth - 1)
+            }
+        }
+        let view = PetExpressionSettingsView(expressions: rig.controller, localModels: rig.center)
+        try await rig.waitUntil { rig.center.qwenReady }
+        language.apply(.english)
+        rig.center.setQwenActivated(false)
+        XCTAssertFalse(rig.center.qwenReady)
+        rig.center.setQwenActivated(true)
+        XCTAssertTrue(rig.center.qwenReady)
+        XCTAssertFalse(rig.center.qwenLoaded)
+        let file = try XCTUnwrap(rig.store.loadablePath())
+        var changed = try Data(contentsOf: URL(fileURLWithPath: file))
+        changed[changed.count - 1] ^= 1 // Keep the size and header, fail only the pinned digest.
+        try changed.write(to: URL(fileURLWithPath: file))
+        rig.center.verify()
+        XCTAssertEqual(rig.center.qwenPhase, .verifying(checked: 0))
+        XCTAssertFalse(rig.center.qwenReady)
+        XCTAssertNil(rig.center.requester(for: .integratedQwen))
+        try await rig.waitUntil { rig.center.qwenPhase == .verificationFailed }
+        // Inspect the built warning, not the mounted progress view or its focus.
+        let failure = "The model file does not match the pinned checksum. Remove it or download it again."
+        XCTAssertTrue(copy(view.body).contains(failure))
+        language.apply(.simplifiedChinese)
+        let translated = copy(view.body)
+        XCTAssertTrue(translated.contains { $0.contains("固定的校验和") || $0.contains("固定校验和") })
+        XCTAssertFalse(translated.contains(failure))
+        XCTAssertTrue(rig.center.qwenActivated, "A persisted activation is not proof of availability")
+        XCTAssertFalse(rig.center.qwenReady)
+        XCTAssertFalse(rig.center.qwenLoaded)
+        XCTAssertEqual(rig.probes.counts.open, 0)
+        XCTAssertEqual(rig.probes.counts.fetch, 1, "Only the synthetic fixture setup installed a model")
     }
 
     @MainActor

@@ -41,9 +41,23 @@ final class GettingStartedHelpTests: XCTestCase {
             language.apply(locale)
             let scroll = try XCTUnwrap(values(of: HelpScrollContent.self, in: help.body).first)
             let content = scroll.helpContent
-            XCTAssertTrue(texts(in: content).contains(title))
+            let text = texts(in: content)
+            XCTAssertTrue(text.contains(title))
             let actualSections = values(of: SectionTitle.self, in: content).map(\.text)
             for section in sections { XCTAssertTrue(actualSections.contains(section), "Missing section: \(section)") }
+
+            let paragraphs = values(of: [(offset: Int, element: String)].self, in: content).flatMap { $0.map(\.element) }
+            let guidance = locale == .english
+                ? ["gear at the bottom of Agents or Tokens to open Agents settings", "not whether all logs were read",
+                   "No telemetry is uploaded.", "only when you ask it to"]
+                : ["底部的齿轮打开“代理”页设置", "并不表示所有日志都已读取", "不会上传任何遥测数据", "只在你要求时使用网络"]
+            for phrase in guidance {
+                XCTAssertTrue(paragraphs.contains { $0.contains(phrase) }, "Missing Help guidance: \(phrase)")
+            }
+            let placementDisclaimer = locale == .english
+                ? "do not prove that a feed is connected or that writes have stopped"
+                : "都不能证明数据流已连接或已停止写入"
+            XCTAssertTrue(text.contains { $0.contains(placementDisclaimer) })
 
             let checklist = try XCTUnwrap(values(of: ObserverSupportSetupView.self, in: content).first)
             let helpSteps = texts(in: checklist.body)
@@ -57,6 +71,16 @@ final class GettingStartedHelpTests: XCTestCase {
             let petSteps = texts(in: pets.body)
             XCTAssertTrue(petSteps.contains(connected))
             XCTAssertFalse(petSteps.contains { $0.contains(direction) })
+
+            let frame = PetActivityFrame(sessions: [], ingestionPaused: false, native: .init(directory: .available))
+            let status = PetObserverStatus.resolve(desired: true, frame: frame, now: Date())
+            XCTAssertEqual(status, .waiting)
+            let waiting = texts(in: ObserverSupportSetupView(liveStatus: status, showsPlacement: false).body)
+            let waitingDetail = locale == .english
+                ? "No live observer feed confirmed. The pet uses session logs when available."
+                : "尚未确认有实时观察器数据流。会话日志可用时，宠物会使用这些日志。"
+            XCTAssertTrue(waiting.contains(waitingDetail))
+            XCTAssertFalse(waiting.contains(connected))
         }
     }
 

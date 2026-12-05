@@ -14,6 +14,14 @@ final class ModelPricingAppTests: XCTestCase {
         try runProductionChecks(arguments: ["--missing-total-read"])
     }
 
+    func testTokensBuildsOnlyTheSelectedPeriodWhileRequestsChange() throws {
+        try runProductionChecks(arguments: ["--tokens-period-presentation"])
+    }
+
+    func testSessionEmptyCopyDistinguishesMissingIncompleteExcludedAndUnrecognizedLogs() throws {
+        try runProductionChecks(arguments: ["--session-empty-presentation"])
+    }
+
     func testManualRefreshImmediatelyRequeriesAndRejectsSupersededCallbacks() throws {
         try runProductionChecks(arguments: ["--manual-refresh-accounting"])
     }
@@ -34,6 +42,9 @@ final class ModelPricingAppTests: XCTestCase {
         let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let checksMenuBar = arguments.contains("--menu-bar")
+        let checksTokens = arguments.contains("--tokens-period-presentation")
+        let checksSessionEmpty = arguments.contains("--session-empty-presentation")
+        let hasObservedModel = checksMenuBar || checksTokens
         let source = try String(contentsOf: package.appendingPathComponent(
             "Sources/CopilotAgentsMonitoring/AppModel.swift"
         ))
@@ -45,7 +56,7 @@ final class ModelPricingAppTests: XCTestCase {
         let stateStart = try XCTUnwrap(source.range(of: "    @Published var panelTab: PanelTab {"))
         let stateEnd = try XCTUnwrap(source.range(of: "    // MARK: Agents tab presentation"))
         var state = source[stateStart.lowerBound..<stateEnd.lowerBound]
-            .replacingOccurrences(of: "@Published ", with: checksMenuBar ? "@Published " : "")
+            .replacingOccurrences(of: "@Published ", with: hasObservedModel ? "@Published " : "")
             .replacingOccurrences(of: "private(set) ", with: "")
         if checksMenuBar {
             // Only the simulated zone is injectable. Keep the published
@@ -102,12 +113,16 @@ final class ModelPricingAppTests: XCTestCase {
         #endif
         }
         @MainActor
-        final class PricingAppProbe\(checksMenuBar ? ": ObservableObject" : "") {
+        final class PricingAppProbe\(hasObservedModel ? ": ObservableObject" : "") {
         """
         probeSource += "\n" + state + "\n"
         probeSource += """
-        #if MENU_BAR_PROBE
+        #if MENU_BAR_PROBE || TOKENS_PERIOD_PROBE
             @Published var snapshot: MonitorSnapshot?
+        #endif
+        #if TOKENS_PERIOD_PROBE
+            let pricingCacheState: ModelPricingCacheState = .notPersisted
+            func quit() { fatalError("The headless probe must not quit the app") }
         #endif
             var clockObservers: [NSObjectProtocol] = []
             var expandedSessions: Set<String> = []
@@ -222,6 +237,58 @@ final class ModelPricingAppTests: XCTestCase {
             }
             """
         }
+        var presentationSources: [String] = []
+        let views = package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views")
+        if checksTokens || checksSessionEmpty {
+            let session = try String(contentsOf: views.appendingPathComponent("SessionViews.swift"))
+            if checksTokens {
+                // Compile the actual view, backing its observations with the same
+                // isolated model and request callbacks as the accounting tests.
+                let tab = try String(contentsOf: views.appendingPathComponent("TokensTabView.swift"))
+                let file = home.path("TokensTabView.swift")
+                let probeTab = tab
+                    .replacingOccurrences(of: "Date()", with: "AccountingProbeClock.current()")
+                    // SwiftUI stores an environment write behind a deferred
+                    // view. Expose only its already-selected input for this
+                    // unmounted probe; do not simulate its action or host.
+                    .replacingOccurrences(
+                        of: #".environment(\.openTokenDetail, { details.append($0) })"#,
+                        with: ".probeResolvedContent()"
+                    )
+                try (probeTab + """
+
+                typealias AppModel = PricingAppProbe
+                extension TokensTabView {
+                    init(checkedModel: AppModel, route: [TokenDetailDestination]) {
+                        self.init(model: checkedModel, openSettings: {})
+                        _details = State(initialValue: route)
+                    }
+
+                    static func checkedEmptyCopy(in value: Any) -> [String] {
+                        probeViews(TokensEmptyCard.self, in: value).flatMap { probeTexts(in: $0.body) }
+                    }
+
+                }
+                """).write(to: file, atomically: true, encoding: .utf8)
+                let schedule = try XCTUnwrap(session.range(of: "struct ObserverDeadlineSchedule:"))
+                probeSource += "\n" + session[schedule.lowerBound...]
+                presentationSources += ["-D", "TOKENS_PERIOD_PROBE", file.path]
+                presentationSources += ["TokensSubviews.swift", "TokensDetailView.swift", "ModelPricingCard.swift",
+                                        "Format.swift", "TokenFormat.swift", "Theme.swift"].map {
+                    views.appendingPathComponent($0).path
+                }
+            }
+            if checksSessionEmpty {
+                let empty = try excerpt(session, after: "    private var emptyText: String {\n", before: "\n    }\n}")
+                probeSource += """
+
+                func sessionEmptyCopy(_ snapshot: MonitorSnapshot) -> String {
+                \(empty)
+                }
+                """
+                presentationSources += ["-D", "SESSION_EMPTY_PROBE"]
+            }
+        }
         // Move every no-argument wall-clock read together in the midnight
         // fixture (not only the header's explicit timeline date). Relative
         // sleeps remain real, so the actual rollover task still executes.
@@ -253,7 +320,7 @@ final class ModelPricingAppTests: XCTestCase {
             package.appendingPathComponent("Sources/CopilotAgentsMonitoring/PanelTabs.swift").path,
             probe.path,
             package.appendingPathComponent("Tests/AppSourceHarness/ModelPricingAppChecks.swift").path
-        ] + menuBarSources + objects.map(\.path) + ["-lsqlite3", "-o", binary.path]
+        ] + menuBarSources + presentationSources + objects.map(\.path) + ["-lsqlite3", "-o", binary.path]
         try compiler.run()
         compiler.waitUntilExit()
         XCTAssertEqual(compiler.terminationStatus, 0, "Production pricing methods must compile in harness")

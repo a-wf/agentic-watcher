@@ -531,6 +531,11 @@ final class PetNativeFeedC1Tests: XCTestCase {
         XCTAssertEqual(saved.totals.calls, 1)
         XCTAssertEqual(saved.totals.displayedTokens, 12)
         XCTAssertEqual(saved.cost.billedNanoAiu, 2_000_000_000)
+        let baselineAccounting = try XCTUnwrap(collector.accountingFrame(
+            periods: [.day, .month], selected: .total, now: start
+        ))
+        XCTAssertEqual(baselineAccounting.history.last?.counts.displayedTokens, 12)
+        XCTAssertEqual(baselineAccounting.history.last?.cost.billedNanoAiu, 2_000_000_000)
         let store = try AggregateStore(location: .directory(home.storeURL))
         let savedRows = try store.recordUsage().map(\.counts)
         XCTAssertEqual(savedRows.count, 1)
@@ -582,8 +587,21 @@ final class PetNativeFeedC1Tests: XCTestCase {
         let heartbeat = try XCTUnwrap(check(collector, at: 1, expects: .noCurrentActivity))
         XCTAssertFalse(heartbeat.isCurrent(now: start.addingTimeInterval(32)))
         try activity(2, at: 2, idle: 2)
-        try installUsage(usageDocument(id, seq: 2, heartbeat: ms + 2_000), in: feed)
-        try check(collector, at: 2, expects: .foregroundIdle(aborted: true), usage: true)
+        try installUsage(usageDocument(id, seq: 2, heartbeat: ms + 2_000, input: 987_654), in: feed)
+        let preview = try check(collector, at: 2, expects: .foregroundIdle(aborted: true), usage: true)
+        XCTAssertEqual(preview?.currentUsage(now: start.addingTimeInterval(2))?.input, 987_654)
+        XCTAssertEqual(preview?.usage?.dropped, true)
+        let withPreview = try XCTUnwrap(collector.accountingFrame(
+            periods: [.day, .month], selected: .total, now: start.addingTimeInterval(2)
+        ))
+        for period in TokenPeriod.allCases {
+            let expected = try XCTUnwrap(baselineAccounting.projection(period))
+            let actual = try XCTUnwrap(withPreview.projection(period))
+            XCTAssertEqual(actual.totals, expected.totals, period.rawValue)
+            XCTAssertEqual(actual.cost, expected.cost, period.rawValue)
+        }
+        XCTAssertEqual(withPreview.history.map(\.counts), baselineAccounting.history.map(\.counts))
+        XCTAssertEqual(withPreview.history.map(\.cost), baselineAccounting.history.map(\.cost))
 
         var child = event("subagent.started", ["toolCallId": "logged-child-call", "agentName": "reviewer"],
                           timestamp: ISO8601DateFormatter().string(from: start.addingTimeInterval(3)))

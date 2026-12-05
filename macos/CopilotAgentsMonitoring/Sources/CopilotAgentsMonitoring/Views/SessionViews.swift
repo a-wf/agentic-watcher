@@ -29,7 +29,7 @@ struct SessionsSection: View {
                     let groups = SessionSnapshot.grouped(snapshot.sessions, now: context.date)
                     LazyVStack(alignment: .leading, spacing: 8) {
                         SectionTitle(text: L("Open or recently updated"), trailing: "\(groups.openOrRecent.count)")
-                        Text(L("Open or follow-up-active sub-agents, or activity within 15 min. Menu count: main sessions without shutdown, or none since a recorded resume; not running."))
+                        Text(L("Includes open or follow-up-active sub-agents, or activity in the last 15 min. The menu counts observed main sessions without a recorded shutdown since opening or resuming, not running processes."))
                             .font(.system(size: 10, design: .rounded))
                             .foregroundStyle(Theme.textTertiary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -86,17 +86,28 @@ struct SessionsSection: View {
     }
 
     private var emptyText: String {
-        let events = snapshot.coverage.first { $0.kind == .sessionEvents }
-        switch events?.rootStatus {
-        case .available?:
-            if (events?.filesExcludedByWindow ?? 0) > 0 {
-                return L("No session event logs modified within the {0}-day backfill window.", snapshot.settings.backfillWindowDays)
+        guard let events = snapshot.coverage.first(where: { $0.kind == .sessionEvents }) else {
+            return L("No session data from the latest pass. Check Sources & coverage below.")
+        }
+        switch events.rootStatus {
+        case .available:
+            if events.pendingBackfillBytes > 0 {
+                return L("Session logs are still being read. More can appear as history is backfilled.")
             }
-            return L("No session event logs found in ~/.copilot/session-state/.")
-        case let status?:
-            return L("Session root {0}.", LD(status.displayText))
-        case nil:
-            return L("No session data.")
+            if events.enumerationFailed || events.enumerationTruncated || !events.rejected.isEmpty {
+                return L("No sessions observed yet. Some logs could not be listed or read. Check Sources & coverage below.")
+            }
+            if events.filesExcludedByWindow > 0 && events.filesExcludedByWindow == events.filesDiscovered {
+                return L("The logs found are outside the {0}-day backfill window. See Sources & coverage below, or review Backfill window in Agents settings.", snapshot.settings.backfillWindowDays)
+            }
+            if events.filesDiscovered > 0 {
+                return L("Session logs were found, but no sessions have been recognized. Check Sources & coverage below.")
+            }
+            return L("No session logs found in ~/.copilot/session-state/. Start a local Copilot session that writes there, then use Scan now.")
+        case .missing:
+            return L("Session log folder not found at ~/.copilot/session-state/. Start a local Copilot session that writes there, then use Scan now.")
+        case let status:
+            return L("Session root {0}. Check Sources & coverage below.", LD(status.displayText))
         }
     }
 }

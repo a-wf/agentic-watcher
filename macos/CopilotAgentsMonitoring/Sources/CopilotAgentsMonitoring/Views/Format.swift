@@ -22,7 +22,7 @@ enum Format {
         generatedAt: Date?, refreshing: Bool, status: String?,
         completedAt: Date?, backfilling: Bool, now: Date
     ) -> String {
-        if refreshing { return L("Refreshing…") }
+        if refreshing { return L("Scan pending…") }
         // `status` is the model's fixed English text (compared as such);
         // only its display is translated.
         if let status, status != "Refreshed" { return LD(status) }
@@ -30,8 +30,8 @@ enum Format {
             let age = now.timeIntervalSince($0)
             return age >= 0 && age < 5
         } == true
-        if backfilling { return justCompleted ? L("Refreshed · Updating history…") : L("Updating history…") }
-        if justCompleted { return L("Refreshed") }
+        if backfilling { return justCompleted ? L("Pass done · More history pending") : L("Updating history…") }
+        if justCompleted { return L("Scan pass done") }
         return generatedAt.map { L("Updated {0}", relative($0, now: now)) } ?? L("Starting…")
     }
 
