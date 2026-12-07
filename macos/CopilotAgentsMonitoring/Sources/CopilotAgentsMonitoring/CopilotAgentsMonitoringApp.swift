@@ -30,6 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var expressions: PetExpressionController?
     /// Memory-only pet activity log (Pets page, under Actions); gone at quit.
     private var activityLog: PetActivityLogStore?
+    /// Optional experimental 3D pet window (session-only, off at launch).
+    /// Independent of the 2D pets and the collector; outlives popover closes.
+    private var pet3D: Pet3DCoordinator?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Menu-bar accessory: no Dock icon or automatic main window. A SwiftPM
@@ -67,9 +70,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             localModels: PetLocalModelCenter(), animationSink: floatingPet, activityLog: activityLog
         )
         self.expressions = expressions
+        let pet3D = Pet3DCoordinator()
+        // Read-only: the authoritative snapshot, the existing pet settings and
+        // the desktop pet's frame/visibility. Nothing 2D waits on the 3D pet.
+        pet3D.attachReactions(.app(model: model, floatingPet: floatingPet))
+        self.pet3D = pet3D
         statusController = StatusPopoverController(
             model: model, pets: pets, floatingPet: floatingPet, expressions: expressions, activityLog: activityLog,
-            idleLease: idleLease
+            idleLease: idleLease, pet3D: pet3D
         )
         // Packaged app only: places the bundled Copilot CLI observer files
         // once (off the main thread; never runs them or changes CLI settings).
@@ -85,8 +93,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // reacts to the pet shutdown below. Quit has already stopped the
         // collector (`AppModel.quit()`) before termination. Expression
         // accents go first of all (cancels any model request, stops a model
-        // download and waits briefly for native model work to return).
+        // download and waits briefly for native model work to return). The
+        // experimental 3D pet is independent: its window, web view, timers
+        // and observers are released here too.
         expressions?.shutdown()
+        pet3D?.shutdown()
         floatingPet?.shutdown()
         pets?.shutdown()
         statusController?.shutdown()
@@ -111,6 +122,7 @@ private struct PopoverPanel: View {
     let activityLog: PetActivityLogStore
     let idleLease: PetAmbientIdleLease
     let queueBoard: PetQueueBoard
+    let pet3D: Pet3DCoordinator
     let togglePin: () -> Void
 
     var body: some View {
@@ -124,6 +136,8 @@ private struct PopoverPanel: View {
             .environment(\.petAmbientIdleLease, idleLease)
             // Unobserved: the header pet hands its scheduler state to the Pets page.
             .environment(\.petQueueBoard, queueBoard)
+            // Unobserved here: only the Pets page's 3D section observes it.
+            .environment(\.pet3DCoordinator, pet3D)
     }
 }
 
@@ -197,7 +211,7 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
     init(
         model: AppModel, pets: PetController, floatingPet: FloatingPetCoordinator,
         expressions: PetExpressionController, activityLog: PetActivityLogStore,
-        idleLease: PetAmbientIdleLease
+        idleLease: PetAmbientIdleLease, pet3D: Pet3DCoordinator
     ) {
         self.model = model
         self.pets = pets
@@ -210,7 +224,7 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
             PopoverPanel(
                 model: model, presentation: presentation, pets: pets, floatingPet: floatingPet,
                 expressions: expressions, activityLog: activityLog, idleLease: idleLease,
-                queueBoard: PetQueueBoard()
+                queueBoard: PetQueueBoard(), pet3D: pet3D
             ) { [weak self] in
                 self?.togglePin()
             }

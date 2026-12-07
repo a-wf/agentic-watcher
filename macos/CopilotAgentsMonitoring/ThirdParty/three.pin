@@ -1,0 +1,29 @@
+# Pinned three.js build files bundled for the optional, experimental 3D pet
+# (Sources/CopilotAgentsMonitoring/Resources/Pet3D/vendor/). Never fetched by
+# the app: the files are in the repository and copied into the app's SwiftPM
+# resource bundle at build time.
+#
+# Parsed strictly by scripts/verify-three-vendor.sh (KEY=VALUE, never sourced
+# or evaluated). Keep the per-file SHA-256 values in sync with
+# Pet3DResourceManifest in
+# Sources/CopilotAgentsMonitoring/Pets/Pet3D/Pet3DResources.swift.
+#
+# Provenance: the npm registry tarball below (dist.integrity and dist.shasum
+# as published by the registry for three@0.187.0). The three vendored files
+# are byte-identical to package/build/three.module.js,
+# package/build/three.core.js and package/LICENSE inside that tarball,
+# unmodified. three.module.js imports only ./three.core.js; three.core.js has
+# no imports. License: MIT (see THIRD_PARTY_NOTICES.md and vendor/LICENSE).
+THREE_VERSION=0.187.0
+THREE_REVISION=187
+THREE_LICENSE=MIT
+THREE_SOURCE=https://github.com/mrdoob/three.js
+THREE_TARBALL_URL=https://registry.npmjs.org/three/-/three-0.187.0.tgz
+THREE_TARBALL_INTEGRITY=sha512-Qiu7R+Cmh8CstZsY1uJOSWnVlfo7ZtNLV7mF8Jltk3LB3AtDu9cRZlcnRKkAk8Y4z6KKw35z7Y7Urd7jWY8etA==
+THREE_TARBALL_SHA1=face29ee2de9bcc31a1b573a76f224e35e0b2894
+THREE_TARBALL_SHA256=ff540832ded0cfe919764d24a3d88f3e2a05f23303f876423e4f893841e90728
+THREE_MODULE_SHA256=104f56145899722094556490d787aae0617cc2fc3382f31df02d724ea1aee341
+THREE_MODULE_BYTES=658900
+THREE_CORE_SHA256=613e370f76638fdef83926642bf256dc9615684922de1ce1f63a8583e5d78578
+THREE_CORE_BYTES=1474799
+THREE_LICENSE_SHA256=8b378ebe60e2fe500158cb0ac71cb5e8b7d92953c2abcc63a0eb90499653b5bc

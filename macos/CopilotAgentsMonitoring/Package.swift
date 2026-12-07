@@ -51,6 +51,15 @@
 // Compression and ImageIO for pet ZIP/spritesheet validation; FoundationModels,
 // weak). The optional llama.cpp framework is a run-time-only, packaging-verified
 // artifact (ThirdParty/llama-runtime.pin); ordinary builds and tests never need it.
+// The optional, experimental 3D pet (Pets page, session-only, off at launch)
+// adds WebKit and bundles, as plain resources, two unmodified three.js r187
+// build files (MIT, ThirdParty/three.pin); it runs them only in a
+// non-persistent, network-locked WKWebView from an in-process pet3d:// scheme
+// (see Sources/CopilotAgentsMonitoring/Pets/Pet3D/). No network access. Its
+// optional, session-only "React to keyboard activity" reads only the
+// documented Quartz `CGEventSource.secondsSinceLastEventType` (key-down,
+// elapsed time discarded at once; no event tap, event monitor, Accessibility
+// or Input Monitoring API, nothing stored or logged).
 //
 // Tests: `Tests/CAMCoreTests` and the headless app-presentation checks in
 // `Tests/AppPresentationTests` (synthetic fixtures only); run with `swift test`.
@@ -84,9 +93,15 @@ let package = Package(
         .target(
             name: "CLlamaBridge"
         ),
+        // Resources/Pet3D: the optional experimental 3D pet's page and the
+        // pinned, unmodified three.js r187 build files (ThirdParty/three.pin;
+        // MIT, see THIRD_PARTY_NOTICES.md). Copied as-is into SwiftPM's
+        // resource bundle, which scripts/install-app.sh places in
+        // Contents/Resources; looked up without `Bundle.module` (never traps).
         .executableTarget(
             name: "CopilotAgentsMonitoring",
-            dependencies: ["CAMCore", "CLlamaBridge"]
+            dependencies: ["CAMCore", "CLlamaBridge"],
+            resources: [.copy("Resources/Pet3D")]
         ),
         .testTarget(
             name: "CAMCoreTests",

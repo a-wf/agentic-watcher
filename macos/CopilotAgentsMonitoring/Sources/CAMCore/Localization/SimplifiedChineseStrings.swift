@@ -21,7 +21,45 @@ enum SimplifiedChineseStrings {
         return table
     }()
 
-    private static let chunks: [[(String, String)]] = [chunk0, chunk1, chunk2, chunk3, chunk4, chunk5, chunk6, chunk7, chunk8, chunk9, chunk10, chunk11, chunk12, chunk13, chunk14]
+    private static let chunks: [[(String, String)]] = [chunk0, chunk1, chunk2, chunk3, chunk4, chunk5, chunk6, chunk7, chunk8, chunk9, chunk10, chunk11, chunk12, chunk13, chunk14, chunk15]
+
+    /// Experimental 3D pet (Pets page).
+    private static let chunk15: [(String, String)] = [
+        ("3D pet (experimental)", "3D 宠物（实验性）"),
+        ("3D pet species", "3D 宠物种类"),
+        ("Cat", "猫"),
+        ("Dog", "狗"),
+        ("Wolf", "狼"),
+        ("Tiger", "老虎"),
+        ("Dragon", "龙"),
+        ("Spider", "蜘蛛"),
+        ("Chooses the 3D pet for this session.", "选择本次会话的 3D 宠物。"),
+        ("Show 3D pet", "显示 3D 宠物"),
+        ("Shows the selected 3D pet in its own window for this session. It starts hidden each time the app opens.", "在独立窗口中显示本次会话所选的 3D 宠物。每次打开应用时都处于隐藏状态。"),
+        ("Shows or hides the experimental 3D pet, separately from the desktop pet.", "独立于桌面宠物显示或隐藏实验性的 3D 宠物。"),
+        ("Off. Separate from the desktop pet above and not saved: it starts hidden each time the app opens.", "已关闭。与上方的桌面宠物相互独立，且不会保存：每次打开应用时都处于隐藏状态。"),
+        ("Loading the 3D pet…", "正在加载 3D 宠物…"),
+        ("Drag the pet to reposition its window, or click it to make it hop. With Reduce Motion, it stays still and lights up when clicked.", "拖动宠物可移动其窗口，点击宠物可让它跳起来。开启“减弱动态效果”时，宠物保持静止，点击时会亮起。"),
+        ("Tries once more to show the selected 3D pet. Nothing retries automatically.", "再尝试一次显示所选的 3D 宠物。不会自动重试。"),
+        ("Only the 3D pet is affected; the other pets keep working.", "只影响 3D 宠物；其他宠物照常工作。"),
+        ("The 3D pet's files are missing from this copy of the app.", "此应用副本中缺少 3D 宠物的文件。"),
+        ("The 3D pet's files failed their integrity check.", "3D 宠物的文件未通过完整性检查。"),
+        ("The 3D pet took too long to load.", "3D 宠物加载时间过长。"),
+        ("The 3D pet stopped after an internal page error.", "3D 宠物因内部页面错误而停止。"),
+        ("3D drawing (WebGL with transparency) is not available.", "3D 绘制（带透明度的 WebGL）不可用。"),
+        ("The 3D pet's web process stopped.", "3D 宠物的网页进程已停止。"),
+        ("macOS did not give the 3D pet a transparent background with public APIs, so it stayed hidden instead of covering the screen with a box.", "macOS 未能通过公开 API 为 3D 宠物提供透明背景，因此它保持隐藏，以免在屏幕上显示一个方框。"),
+        ("The 3D pet's transparent background could not be checked, so it stayed hidden.", "无法检查 3D 宠物的透明背景，因此它保持隐藏。"),
+        ("No display is available for the 3D pet.", "没有可用于显示 3D 宠物的显示器。"),
+        ("It briefly reacts to verified Copilot activity (the same facts and settings as the desktop pet) and greets the desktop pet when they meet. Hide it to turn this off.", "它会对已验证的 Copilot 活动做出简短反应（与桌面宠物使用相同的事实和设置），并在与桌面宠物相遇时打招呼。隐藏它即可关闭这些反应。"),
+        ("React to keyboard activity", "对键盘活动做出反应"),
+        ("Lets the 3D pet notice that some key was pressed, for this session only. Which keys and any text are never read, kept or sent.", "仅在本次会话中让 3D 宠物察觉到有按键被按下。绝不会读取、保存或发送具体按键或任何文字。"),
+        ("Optional and off at every launch. Uses only whether any key was pressed, at most once every 5 seconds.", "可选，每次启动时均为关闭。仅使用是否有按键被按下这一信息，最多每 5 秒一次。"),
+        ("Off. When on, the 3D pet only notices that some key was pressed — never which key or any text. Nothing is saved.", "已关闭。开启后，3D 宠物只会察觉到有按键被按下——绝不会知道是哪个键或任何文字。不会保存任何内容。"),
+        ("On for this session: the 3D pet perks up after a new key press, at most once every 5 seconds. Keys and text are never read, kept or sent.", "本次会话已开启：有新的按键后，3D 宠物会抖擞一下，最多每 5 秒一次。绝不会读取、保存或发送按键和文字。"),
+        ("On, paused while the 3D pet is hidden, covered, asleep or Reduce Motion is on.", "已开启；当 3D 宠物隐藏、被遮挡、休眠或开启“减弱动态效果”时暂停。"),
+        ("macOS did not report keyboard activity, so this was turned off. Turn it on again to retry.", "macOS 未报告键盘活动，因此已自动关闭。重新开启即可重试。"),
+    ]
 
     /// Panel state, navigation, and Pets status wording.
     private static let chunk14: [(String, String)] = [

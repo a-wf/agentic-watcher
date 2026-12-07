@@ -549,8 +549,18 @@ final class FloatingPetC1Tests: XCTestCase {
             harness.generatedAt = harness.time
             harness.reduceMotionChanges.send(())
             harness.activityChanges.send(())
-            if reason == "disabled" { coordinator.setEnabled(true) }
-            try await drain()
+            if reason == "disabled" {
+                let previousSurfaceCount = harness.surfaces.count
+                coordinator.setEnabled(true)
+                // Re-enabling reloads the sheet asynchronously. Test the old callbacks
+                // against the replacement surface, not against a pet still loading.
+                try await waitUntil {
+                    coordinator.isShowing && harness.surfaces.count > previousSurfaceCount
+                        && coordinator.supportsAction(.review)
+                }
+            } else {
+                try await drain()
+            }
             harness.time = harness.time.addingTimeInterval(16)
             harness.generatedAt = harness.time
             harness.tick()
@@ -1221,6 +1231,47 @@ final class FloatingPetC1Tests: XCTestCase {
         XCTAssertFalse(pets.floatingSheetDemand)
         XCTAssertNotNil(pets.displaySheet, "Disabling the desktop must not hide the header")
         XCTAssertNotNil(pets.library.selectedID, "Disabling must not deselect the pet")
+    }
+
+    @MainActor
+    func testMissing3DResourcesLeaveBoth2DPetsAndTheirSettingsIntact() async throws {
+        let store = try await library()
+        _ = try await store.setShowsPet(true)
+        let pets = try await pets(store)
+        pets.setPopoverVisible(true)
+        let h = FloatingPetC1Harness()
+        h.defaults.values[FloatingPetPreference.enabledKey] = true
+        let desktop = h.coordinator(pets)
+        let cat = Pet3DCoordinator(environment: Pet3DEnvironment(
+            loadResources: { .failure(.resourcesMissing) },
+            makeSurface: { _, _ in
+                XCTFail("Missing files must be reported before making a surface")
+                return .failure(.noDisplay)
+            },
+            reduceMotion: { false },
+            workspaceCenter: NotificationCenter(),
+            schedule: { _, action in Pet3DManualTimeout(action) }
+        ))
+        defer { cat.shutdown(); desktop.shutdown(); pets.shutdown() }
+
+        try await waitUntil { desktop.isShowing && pets.displaySheet != nil }
+        let originalImage = try XCTUnwrap(pets.displaySheet?.image)
+        let originalLibrary = pets.library
+        let originalFrame = desktop.surfaceFrame
+        let surface = try XCTUnwrap(h.surfaces.first)
+        XCTAssertEqual(cat.state, .hidden, "Enabling either 2D pet must not request the 3D cat")
+
+        cat.setShown(true)
+        try await waitUntil { cat.state == .failed(.resourcesMissing) }
+        XCTAssertFalse(cat.state.isRequested)
+        XCTAssertTrue(desktop.isShowing)
+        XCTAssertEqual(desktop.surfaceFrame, originalFrame)
+        XCTAssertEqual(surface.closeCount, 0)
+        XCTAssertEqual(h.surfaces.count, 1)
+        XCTAssertTrue(pets.displaySheet?.image === originalImage)
+        XCTAssertTrue(desktop.content.sheet?.image === originalImage)
+        XCTAssertEqual(pets.library, originalLibrary)
+        XCTAssertTrue(h.defaults.writes.isEmpty)
     }
 
     @MainActor

@@ -427,6 +427,8 @@ struct PetPageView: View {
     @Environment(\.petActivityLog) private var activityLog
     /// Unobserved; read on this page's one-second refresh.
     @Environment(\.petQueueBoard) private var queueBoard
+    /// Optional experimental 3D pet (its section observes it).
+    @Environment(\.pet3DCoordinator) private var pet3D
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -437,7 +439,8 @@ struct PetPageView: View {
                 queue: .init(
                     desktop: floatingPet.animationSchedule(at: context.date),
                     header: queueBoard?.headerSchedule, now: context.date
-                )
+                ),
+                pet3D: pet3D
             )
         }
     }
@@ -456,6 +459,8 @@ struct PetManagerView: View {
     var activityLog: PetActivityLogStore? = nil
     /// Actual scheduler states for the read-only queue view (nil: omitted).
     var queue: QueueState? = nil
+    /// The experimental 3D pet (nil: section omitted).
+    var pet3D: Pet3DCoordinator? = nil
 
     struct QueueState {
         let desktop: PetAnimationSchedule?
@@ -471,6 +476,10 @@ struct PetManagerView: View {
                     .font(.system(size: 14, weight: .semibold, design: .rounded))
                     .accessibilityAddTraits(.isHeader)
                 current
+                if let pet3D {
+                    Divider().overlay(Theme.stroke)
+                    Pet3DSection(coordinator: pet3D)
+                }
                 Divider().overlay(Theme.stroke)
                 PetActionsSection(floatingPet: floatingPet)
                 if let queue {

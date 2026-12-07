@@ -88,6 +88,9 @@ if [[ ! -s "$icon" ]]; then
 fi
 observer_source="$(observer_source_dir "$package_dir")"
 check_observer_sources "$observer_source" "$license"
+# Experimental 3D pet: the vendored three.js files must match ThirdParty/three.pin
+# (offline check; nothing is downloaded).
+/bin/bash "$package_dir/scripts/verify-three-vendor.sh"
 swift build -c release --product CopilotAgentsMonitoring
 bin_path="$(swift build -c release --show-bin-path)"
 
@@ -101,6 +104,13 @@ for bundle in "$bin_path"/*.bundle; do
     [[ -e "$bundle" ]] || continue
     ditto "$bundle" "$app/Contents/Resources/$(basename "$bundle")"
 done
+# The app looks the 3D pet's page up in this SwiftPM resource bundle (either
+# layout); without it only that optional feature reports its files missing.
+pet3d_bundle="$app/Contents/Resources/CopilotAgentsMonitoring_CopilotAgentsMonitoring.bundle"
+if [[ ! -f "$pet3d_bundle/Contents/Resources/Pet3D/index.html" && ! -f "$pet3d_bundle/Pet3D/index.html" ]]; then
+    echo "Error: 3D pet resources missing from $pet3d_bundle" >&2
+    exit 1
+fi
 cp "$notice" "$app/Contents/Resources/THIRD_PARTY_NOTICES.md"
 cp "$license" "$app/Contents/Resources/LICENSE"
 cp "$icon" "$app/Contents/Resources/AppIcon.icns"

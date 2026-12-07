@@ -103,3 +103,33 @@ The integrated pet-expression engine can use `qwen2.5-1.5b-instruct-q4_k_m.gguf`
 ## Apple Intelligence
 
 The optional Apple Intelligence pet-expression engine uses Apple's on-device `SystemLanguageModel` through the FoundationModels system framework (macOS 26 or later). No Apple model or framework is bundled; its use is subject to Apple's terms for the operating system.
+
+## three.js (experimental 3D pet)
+
+The optional, experimental 3D pet bundles two unmodified build files of three.js r187 (npm package `three@0.187.0`): `build/three.module.js` (SHA-256 `104f56145899722094556490d787aae0617cc2fc3382f31df02d724ea1aee341`) and `build/three.core.js` (SHA-256 `613e370f76638fdef83926642bf256dc9615684922de1ce1f63a8583e5d78578`), byte-identical to the registry tarball `https://registry.npmjs.org/three/-/three-0.187.0.tgz` (integrity `sha512-Qiu7R+Cmh8CstZsY1uJOSWnVlfo7ZtNLV7mF8Jltk3LB3AtDu9cRZlcnRKkAk8Y4z6KKw35z7Y7Urd7jWY8etA==`), pinned in `ThirdParty/three.pin` and checked by `scripts/verify-three-vendor.sh`. They live with the upstream `LICENSE` in `Sources/CopilotAgentsMonitoring/Resources/Pet3D/vendor/` and are copied into the app's SwiftPM resource bundle. The app never downloads three.js or any 3D asset; the cat model is original procedural code in `pet3d.js`.
+
+Source: https://github.com/mrdoob/three.js (license file: `LICENSE`)
+
+```
+The MIT License
+
+Copyright © 2010-2026 three.js authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
