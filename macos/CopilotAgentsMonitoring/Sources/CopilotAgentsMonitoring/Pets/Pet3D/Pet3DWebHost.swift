@@ -133,10 +133,16 @@ final class Pet3DWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         webView.allowsBackForwardNavigationGestures = false
         webView.allowsLinkPreview = false
         webView.setAccessibilityElement(false)
-        // Public API only. Whether WebKit then composites the page with a
-        // transparent background is checked at run time from a snapshot
-        // before the window is revealed (see Pet3DWindowSurface).
         webView.underPageBackgroundColor = .clear
+        // Public API alone leaves WKWebView's opaque background. Like Tauri's
+        // `macOSPrivateApi` (used by KuroCat), turn off the undocumented
+        // `drawsBackground` via KVC, guarded so a missing selector cannot
+        // raise NSUnknownKeyException. The result is still checked from a
+        // snapshot before the window is revealed (see Pet3DWindowSurface).
+        if webView.responds(to: NSSelectorFromString("_setDrawsBackground:"))
+            || webView.responds(to: NSSelectorFromString("setDrawsBackground:")) {
+            webView.setValue(false, forKey: "drawsBackground")
+        }
         super.init()
 
         configuration.userContentController.add(Pet3DWeakMessageHandler(self), name: Self.messageName)

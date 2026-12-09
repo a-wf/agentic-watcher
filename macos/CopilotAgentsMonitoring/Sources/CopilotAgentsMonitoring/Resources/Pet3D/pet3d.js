@@ -1,9 +1,9 @@
 // Agentic Watcher — experimental local procedural 3D pet.
 // No network, storage or pointer handling: the native panel routes input.
 // Reactions arrive only as fixed tokens (setPose / playCue) and a boolean
-// (setActivityPulse), each with a revision; a cue also carries its remaining
-// life and absolute deadline (numbers only) and never outlives them, and a
-// pulse ends by its own fixed life. Nothing is sent back except the existing
+// (setActivityPulse), each with a revision; a cue and a pulse on also carry
+// their remaining life and absolute native deadline (numbers only), get one
+// fixed end at receipt and never outlive it. Nothing is sent back except the existing
 // ready/hit/error messages and each call's own true/false result.
 import * as THREE from './vendor/three.module.js';
 import {
@@ -47,13 +47,23 @@ try {
 }
 renderer.setClearColor(0x000000, 0);
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+// Hue-preserving tone mapping keeps the soft coat colours and bright
+// catch-lights from clipping (alpha is unaffected).
+renderer.toneMapping = THREE.NeutralToneMapping;
+renderer.toneMappingExposure = 1.05;
 
 const camera = createPetCamera();
 const scene = new THREE.Scene();
-scene.add(rig.root, new THREE.HemisphereLight(0xfff6ea, 0x39404c, 1.9));
-const keyLight = new THREE.DirectionalLight(0xffffff, 2.1);
-keyLight.position.set(2.5, 4, 3);
-scene.add(keyLight);
+// Warm key from the upper front, cool rim from behind for a soft edge
+// highlight that separates the silhouette from any desktop, gentle fill.
+scene.add(rig.root, new THREE.HemisphereLight(0xfff1df, 0x4a4250, 1.5));
+const keyLight = new THREE.DirectionalLight(0xfff0dc, 2.6);
+keyLight.position.set(2.5, 4, 3.5);
+const rimLight = new THREE.DirectionalLight(0xc8dcff, 2.2);
+rimLight.position.set(-3, 2.5, -4);
+const fillLight = new THREE.DirectionalLight(0xffe4cc, 0.6);
+fillLight.position.set(-3, 0.5, 3);
+scene.add(keyLight, rimLight, fillLight);
 const animation = createPetAnimation(rig);
 const projectHit = createHitProjector();
 
@@ -141,20 +151,25 @@ function fresh(command, rev) {
   return true;
 }
 
-// A cue carries the life native had left at the actual send (ms) and the
-// same absolute deadline on the shared wall clock (ms since 1970). Life at
-// receipt is the smaller of the two, so time spent in transit is never added
-// back; nothing left means it expired on the way and is dropped. Never
-// longer than one cue.
+// A timed command (a cue, a pulse on) carries the life native had left at
+// the actual send (ms) and its absolute native deadline on the shared wall
+// clock (ms since 1970). Its end is fixed ONCE, at receipt, as an absolute
+// time: the earlier of that deadline and receipt + remaining life (never
+// more than `maxMs`), so time spent in transit is never added back. Every
+// later check and timer uses that same end, so a stalled page thread,
+// a slow start or a later frame can only shorten what is shown, never
+// extend or restart it. 0 means expired on the way or malformed: dropped.
 const MAX_LIFE_MS = MAX_CUE_SECONDS * 1000;
-function lifeAtReceipt(remainingMs, deadlineMs) {
-  if (typeof remainingMs !== 'number' || typeof deadlineMs !== 'number') return 0;
-  const left = Math.min(remainingMs, deadlineMs - Date.now(), MAX_LIFE_MS);
-  return left > 0 ? left : 0;
-}
 // Fixed life of one keyboard pulse (PULSE_SECONDS; Pet3DBridgeCommand.pulseLifetime).
 const PULSE_LIFE_MS = 800;
-// Local end of the shown pulse (the cue keeps its own on `cue.until`).
+function endAtReceipt(remainingMs, deadlineMs, maxMs) {
+  if (typeof remainingMs !== 'number' || typeof deadlineMs !== 'number') return 0;
+  if (!Number.isFinite(remainingMs) || !Number.isFinite(deadlineMs) || !(remainingMs > 0)) return 0;
+  const now = Date.now();
+  const end = Math.min(deadlineMs, now + Math.min(remainingMs, maxMs));
+  return Number.isFinite(end) && now < end ? end : 0;
+}
+// Absolute end of the shown pulse (the cue keeps its own on `cue.until`).
 let pulseUntil = 0;
 // Absolute end of a Reduce Motion cue glow (`animation.cueFlash`).
 let cueGlowUntil = 0;
@@ -186,22 +201,30 @@ window.pet3dNative = Object.freeze({
   playCue(token, remainingMs, rev, deadlineMs) {
     if (!fresh('playCue', rev) || typeof token !== 'string') return false;
     if (token === 'none') { cancelPetCue(animation); return true; }
-    const life = lifeAtReceipt(remainingMs, deadlineMs);
+    const end = endAtReceipt(remainingMs, deadlineMs, MAX_LIFE_MS);
     // Never expired, nor over a press, drag or click hop, or while paused.
-    if (!(life > 0) || !drawable() || state.held || animation.jump >= 0) return false;
-    if (!playPetCue(animation, token, life / 1000, state.reducedMotion)) return false;
-    if (animation.cue) animation.cue.until = Date.now() + life;
-    else cueGlowUntil = Date.now() + life;
+    if (!(end > 0) || !drawable() || state.held || animation.jump >= 0) return false;
+    const life = end - Date.now();
+    if (!(life > 0) || !playPetCue(animation, token, life / 1000, state.reducedMotion)) return false;
+    // The fixed end, never "now + life" again (a pause in between would
+    // move it past the deadline).
+    if (animation.cue) animation.cue.until = end;
+    else cueGlowUntil = end;
+    // Reached its end while starting: withdrawn before any frame shows it.
+    if (!(Date.now() < end)) { cancelPetCue(animation); cueGlowUntil = 0; return false; }
     return true;
   },
-  setActivityPulse(value, _unused, rev) {
+  setActivityPulse(value, remainingMs, rev, deadlineMs) {
     if (!fresh('setActivityPulse', rev)) return false;
     if (value !== true) { clearPetPulse(animation); pulseUntil = 0; return true; }
-    if (!drawable() || state.held || state.reducedMotion || animation.jump >= 0) return false;
+    // Same immutable end as a cue (bounded by the pulse's own fixed life):
+    // one that reaches the page after its native deadline, e.g. after an
+    // opt-out whose clear the bridge no longer had to wait for, is dropped.
+    const end = endAtReceipt(remainingMs, deadlineMs, PULSE_LIFE_MS);
+    if (!(end > 0) || !drawable() || state.held || state.reducedMotion || animation.jump >= 0) return false;
     if (!pulsePet(animation)) return false;
-    // A bare boolean (no time crosses for keyboard activity): native drops
-    // it once expired before the send; here it ends by its own fixed life.
-    pulseUntil = Date.now() + PULSE_LIFE_MS;
+    pulseUntil = end;
+    if (!(Date.now() < end)) { clearPetPulse(animation); pulseUntil = 0; return false; }
     return true;
   },
   dispose,

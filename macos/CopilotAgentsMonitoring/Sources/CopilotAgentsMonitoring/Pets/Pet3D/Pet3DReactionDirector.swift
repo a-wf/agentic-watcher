@@ -172,8 +172,10 @@ final class Pet3DReactionDirector: ObservableObject {
     /// A keyboard pulse may be pending in the bridge or showing on the page.
     /// Every invalidation (a cue, manual input, cancel, opt-out, Reduce
     /// Motion, pause, shutdown) sends a clear at once, which replaces a
-    /// still-pending pulse in its bridge lane (latest wins) or follows it
-    /// with a newer revision; the page also drops a pulse past its deadline.
+    /// still-pending pulse in its bridge lane (latest wins) or follows an
+    /// in-flight one with a newer revision (never dropped while that pulse
+    /// is unacknowledged); the page also drops a pulse that arrives past its
+    /// immutable deadline and ends a shown one there at the latest.
     private(set) var pulseShown = false
 
     private var timers: [TimerKind: Pet3DCancellable] = [:]
@@ -369,8 +371,9 @@ final class Pet3DReactionDirector: ObservableObject {
         arm(.cue, after: cue.duration) { director in
             // Expired natively: also cancel on the page. A still-pending cue
             // is replaced in its lane (latest wins); one already sent ends
-            // by its own deadline on the page, so the bridge drops this
-            // clear rather than queue it behind an expired call.
+            // by its own fixed deadline on the page, and the bridge still
+            // follows it with this clear if it is unacknowledged or was
+            // applied (otherwise the settled lane drops it).
             guard director.arbiter.finish(serial: serial) else { return }
             director.send(.playCue(nil))
         }

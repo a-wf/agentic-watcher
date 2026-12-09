@@ -86,7 +86,7 @@ private struct Pet3DKeyboardActivityToggle: View {
             ))
             .toggleStyle(.checkbox)
             .font(.system(size: 11))
-            .help(L("Lets the 3D pet notice that some key was pressed, for this session only. Which keys and any text are never read, kept or sent."))
+            .help(L("Lets the 3D pet notice that some key was pressed, for this session only. Which keys and any text are never read, kept or sent. Each reaction gives the 3D pet's own page only its remaining life and expiry time (which shows roughly when a key press was noticed), kept in memory and never saved or sent anywhere else."))
             .accessibilityHint(L("Optional and off at every launch. Uses only whether any key was pressed, at most once every 5 seconds."))
             Text(verbatim: L(reactions.keyboardStatus.message))
                 .font(.system(size: 10.5))

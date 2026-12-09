@@ -155,8 +155,8 @@ final class Pet3DReactionTests: XCTestCase {
         XCTAssertEqual(Set(arguments.keys), ["fn", "a", "b", "rev", "exp"])
         XCTAssertEqual(arguments["fn"] as? String, "setActivityPulse")
         XCTAssertEqual(arguments["a"] as? Bool, true)
-        XCTAssertEqual(arguments["b"] as? Int, 0)
-        XCTAssertEqual(arguments["exp"] as? Int, 0)
+        XCTAssertTrue((599...600).contains(try XCTUnwrap(arguments["b"] as? Int)))
+        XCTAssertTrue((1_800_000_000_599...1_800_000_000_600).contains(try XCTUnwrap(arguments["exp"] as? Int)))
         XCTAssertEqual(arguments["rev"] as? Int, pulse.revision)
         XCTAssertEqual(Set(cue.command.arguments(revision: cue.revision).keys), Set(arguments.keys))
         XCTAssertEqual(cue.command.arguments(revision: cue.revision)["a"] as? String, "look")
@@ -202,6 +202,58 @@ final class Pet3DReactionTests: XCTestCase {
         XCTAssertNil(gate.nextExpiry)
         XCTAssertFalse(gate.retireIfStalled(now: 2), "Acknowledgement consumes expired pending cue")
         XCTAssertNotNil(gate.submit(.playCue(.look), now: 2.1), "Lane is reusable after dropping a cue")
+    }
+
+    func testPulseKeepsItsSubmissionDeadlineThroughQueuingAndDispatch() throws {
+        var gate = Pet3DBridgeGate()
+        let predecessor = try XCTUnwrap(gate.submit(.setActivityPulse(true), now: 40))
+        XCTAssertNil(gate.submit(.setActivityPulse(true), now: 40.25))
+        var stalled = gate
+        let queued = try XCTUnwrap(gate.acknowledge(predecessor, applied: true, now: 40.75))
+        let expiry = try XCTUnwrap(queued.expiresAt)
+        XCTAssertEqual(expiry, 41.05, accuracy: 0.000_001)
+        let first = try XCTUnwrap(queued.arguments(now: 40.75, wallClock: 1_800_000_000.75))
+        let later = try XCTUnwrap(queued.arguments(now: 41, wallClock: 1_800_000_001))
+        XCTAssertTrue((299...300).contains(try XCTUnwrap(first["b"] as? Int)))
+        XCTAssertTrue((49...50).contains(try XCTUnwrap(later["b"] as? Int)))
+        XCTAssertEqual(first["exp"] as? Int, 1_800_000_001_050)
+        XCTAssertEqual(later["exp"] as? Int, first["exp"] as? Int, "Delayed dispatch must not move the deadline")
+        XCTAssertNil(queued.arguments(now: expiry, wallClock: 1_800_000_001.05))
+        XCTAssertNil(queued.arguments(now: expiry + 0.001, wallClock: 1_800_000_001.051))
+        XCTAssertNil(stalled.acknowledge(predecessor, applied: true, now: expiry), "Expired pending pulse never dispatches")
+        XCTAssertEqual(stalled.outstandingCount, 0)
+        XCTAssertNil(stalled.pending(on: .pulse))
+    }
+
+    func testTimedBridgeArgumentsFailClosedForMalformedOrOutOfRangeWallClock() throws {
+        // Include a finite value that fits Swift Int in ms but exceeds JS's safe integer range.
+        let malformedClocks: [Double] = [
+            .nan, .infinity, -.infinity, 10_000_000_000_000, -.greatestFiniteMagnitude, .greatestFiniteMagnitude,
+        ]
+        for command in [Pet3DBridgeCommand.playCue(.look), .setActivityPulse(true)] {
+            var gate = Pet3DBridgeGate()
+            let sent = try XCTUnwrap(gate.submit(command, now: 1))
+            for wallClock in malformedClocks {
+                if let args = sent.arguments(now: 1.25, wallClock: wallClock) {
+                    XCTAssertEqual(args["b"] as? Int, 0, "\(command), wall clock \(wallClock)")
+                    XCTAssertEqual(args["exp"] as? Int, 0, "\(command), wall clock \(wallClock)")
+                }
+            }
+        }
+    }
+
+    func testTimedBridgeArgumentsFailClosedForNonfiniteDispatchClock() throws {
+        let malformedClocks: [Double] = [.nan, .infinity, -.infinity]
+        for command in [Pet3DBridgeCommand.playCue(.look), .setActivityPulse(true)] {
+            var gate = Pet3DBridgeGate()
+            let sent = try XCTUnwrap(gate.submit(command, now: 1))
+            for now in malformedClocks {
+                if let args = sent.arguments(now: now, wallClock: 1_800_000_000) {
+                    XCTAssertEqual(args["b"] as? Int, 0, "\(command), monotonic clock \(now)")
+                    XCTAssertEqual(args["exp"] as? Int, 0, "\(command), monotonic clock \(now)")
+                }
+            }
+        }
     }
 
     func testBridgeRetiresOnTimeoutOrLateCompletionAndNeverReleasesQueuedWork() throws {
@@ -365,13 +417,95 @@ final class Pet3DReactionTests: XCTestCase {
                            "The pending boolean must be overwritten before WebKit can release it")
             let clear = try XCTUnwrap(h.bridge.acknowledge(predecessor, applied: true, now: 1.2))
             XCTAssertEqual(clear.command, .setActivityPulse(false))
-            for (dispatch, value) in [(predecessor, true), (clear, false)] {
-                let arguments = try XCTUnwrap(dispatch.arguments(now: 1.2, wallClock: 1_800_000_000))
-                XCTAssertEqual(Set(arguments.keys), ["fn", "a", "b", "rev", "exp"])
-                XCTAssertEqual(arguments["a"] as? Bool, value)
-                XCTAssertEqual(arguments["b"] as? Int, 0)
-                XCTAssertEqual(arguments["exp"] as? Int, 0)
+            let pulseArgs = try XCTUnwrap(predecessor.arguments(now: 1.2, wallClock: 1_800_000_000))
+            XCTAssertEqual(pulseArgs["a"] as? Bool, true)
+            XCTAssertTrue((99...100).contains(try XCTUnwrap(pulseArgs["b"] as? Int)))
+            XCTAssertEqual(pulseArgs["exp"] as? Int, 1_800_000_000_100)
+            let clearArgs = try XCTUnwrap(clear.arguments(now: 1.2, wallClock: 1_800_000_000))
+            XCTAssertEqual(Set(clearArgs.keys), ["fn", "a", "b", "rev", "exp"])
+            XCTAssertEqual(clearArgs["a"] as? Bool, false)
+            XCTAssertEqual(clearArgs["b"] as? Int, 0)
+            XCTAssertEqual(clearArgs["exp"] as? Int, 0)
+        }
+    }
+
+    @MainActor
+    func testInFlightOptOutClearFollowsAppliedPulseBeforeAndAfterItsDeadline() throws {
+        let cases: [(optOut: TimeInterval, ack: TimeInterval, applied: Bool, needsClear: Bool)] = [
+            (1.125, 1.25, true, true),
+            (1.125, 1.8, true, true),
+            (1.125, 1.9, true, true),
+            (1.875, 1.9, true, true),
+            (1.125, 1.9, false, false),
+        ]
+        for scenario in cases {
+            let h = ReactionHarness()
+            h.stallBridge = true
+            let director = Pet3DReactionDirector(inputs: h.inputs, host: h)
+            defer { director.shutdown() }
+            director.activityChanged(active: true, generation: 1, reducedMotion: false)
+            h.acknowledgeActivation()
+            director.setKeyboardEnabled(true)
+            h.time = 1
+            h.elapsed = 0.137
+            try h.timer(after: 1).fire()
+            let inFlight = try XCTUnwrap(h.bridge.inFlight(on: .pulse))
+            XCTAssertEqual(inFlight.command, .setActivityPulse(true))
+            let expiry = try XCTUnwrap(inFlight.expiresAt)
+            XCTAssertEqual(expiry, 1.8, "An in-flight pulse gets at most 0.8 s from submission")
+
+            let nextPoll = try h.timer(after: 1)
+            h.time = scenario.optOut
+            director.setKeyboardEnabled(false)
+            XCTAssertEqual(director.keyboardStatus, .off)
+            XCTAssertTrue(nextPoll.cancelled)
+            XCTAssertEqual(h.bridge.inFlight(on: .pulse), inFlight)
+            XCTAssertEqual(h.bridge.pending(on: .pulse), .setActivityPulse(false))
+            XCTAssertNil(inFlight.arguments(now: expiry, wallClock: 1_800_000_001.8))
+
+            h.time = scenario.ack
+            let released = h.bridge.acknowledge(inFlight, applied: scenario.applied, now: h.time)
+            if scenario.needsClear {
+                let clear = try XCTUnwrap(released)
+                XCTAssertEqual(clear.command, .setActivityPulse(false))
+                XCTAssertGreaterThan(clear.revision, inFlight.revision)
+                XCTAssertNil(clear.expiresAt)
+                XCTAssertNil(h.bridge.acknowledge(inFlight, applied: true, now: h.time))
+                XCTAssertEqual(h.bridge.inFlight(on: .pulse), clear, "A stale ack cannot settle the clear")
+                XCTAssertNil(h.bridge.acknowledge(clear, applied: true, now: h.time))
+            } else {
+                XCTAssertNil(released, "An expired pulse reported never applied needs no clear")
             }
+            nextPoll.fire()
+            XCTAssertEqual(h.polls, [0, 1])
+            XCTAssertEqual(h.pulseTimes, [1], "Opt-out and late callbacks cannot resurrect the pulse")
+            XCTAssertEqual(h.bridge.outstandingCount, 0)
+            XCTAssertNil(h.bridge.pending(on: .pulse))
+        }
+    }
+
+    @MainActor
+    func testPulseWireTimingDoesNotDependOnTheKeyDownSample() throws {
+        // Identical bridge clocks with different inferred key-down instants.
+        for elapsed in [0.137, 0.683] {
+            let h = ReactionHarness()
+            h.stallBridge = true
+            let director = Pet3DReactionDirector(inputs: h.inputs, host: h)
+            defer { director.shutdown() }
+            director.activityChanged(active: true, generation: 1, reducedMotion: false)
+            h.acknowledgeActivation()
+            director.setKeyboardEnabled(true)
+            h.time = 1
+            h.elapsed = elapsed
+            try h.timer(after: 1).fire()
+            let sent = try XCTUnwrap(h.bridge.inFlight(on: .pulse))
+            let args = try XCTUnwrap(sent.arguments(now: 1.25, wallClock: 1_800_000_001.25))
+            XCTAssertEqual(Set(args.keys), ["fn", "a", "b", "rev", "exp"])
+            XCTAssertEqual(args["fn"] as? String, "setActivityPulse")
+            XCTAssertEqual(args["a"] as? Bool, true)
+            XCTAssertEqual(args["rev"] as? Int, sent.revision)
+            XCTAssertEqual(args["b"] as? Int, 550)
+            XCTAssertEqual(args["exp"] as? Int, 1_800_000_001_800, "Only submission-based expiry crosses")
         }
     }
 

@@ -15,6 +15,7 @@ enum Pet3DSpecies: String, CaseIterable, Hashable, Sendable {
     case tiger
     case dragon
     case spider
+    case owl
 
     var label: String {
         switch self {
@@ -24,7 +25,15 @@ enum Pet3DSpecies: String, CaseIterable, Hashable, Sendable {
         case .tiger: return "Tiger"
         case .dragon: return "Dragon"
         case .spider: return "Spider"
+        case .owl: return "Owl"
         }
+    }
+
+    /// Species with painted 2.5D assets use that renderer (and a wider
+    /// panel to stroll in); the others use the procedural 3D renderer. Keep
+    /// in sync with `PET25D_SPECIES` in `Resources/Pet3D/pet-boot.js`.
+    var rendersPainted: Bool {
+        self == .cat
     }
 }
 
@@ -43,8 +52,8 @@ enum Pet3DFailure: Error, Equatable, Sendable, CaseIterable {
     case renderingUnavailable
     /// The web content process ended.
     case contentProcessEnded
-    /// The page rendered, but its background is not transparent with the
-    /// public APIs used (the window is never revealed in that case).
+    /// The page rendered, but its background is not transparent (the window
+    /// is never revealed in that case).
     case transparencyUnavailable
     /// The transparency check could not run, so the window stays hidden.
     case transparencyUnverified
@@ -67,7 +76,7 @@ enum Pet3DFailure: Error, Equatable, Sendable, CaseIterable {
         case .contentProcessEnded:
             return "The 3D pet's web process stopped."
         case .transparencyUnavailable:
-            return "macOS did not give the 3D pet a transparent background with public APIs, so it stayed hidden instead of covering the screen with a box."
+            return "macOS did not give the 3D pet a transparent background, so it stayed hidden instead of covering the screen with a box."
         case .transparencyUnverified:
             return "The 3D pet's transparent background could not be checked, so it stayed hidden."
         case .noDisplay:
@@ -258,9 +267,15 @@ enum Pet3DHitTester {
 // MARK: - Placement
 
 enum Pet3DPlacement {
-    /// Fixed panel size (points); the pet is drawn inside it.
+    /// Fixed panel size (points) of a procedural 3D pet; the pet is drawn inside it.
     static let panelSize = CGSize(width: 240, height: 200)
+    /// Wider panel of a painted 2.5D pet, which strolls inside it.
+    static let paintedPanelSize = CGSize(width: 420, height: 220)
     static let margin: CGFloat = 24
+
+    static func panelSize(for species: Pet3DSpecies) -> CGSize {
+        species.rendersPainted ? paintedPanelSize : panelSize
+    }
 
     /// Bottom-left of the visible frame (the 2D desktop pet defaults to the
     /// bottom-right, so the two do not start on top of each other).

@@ -2,9 +2,10 @@ import CryptoKit
 import Darwin
 import Foundation
 
-// Bundled, local-only resources of the experimental 3D pet and the pure
-// request → response mapping of its `pet3d://app/` scheme. Nothing here
-// touches the network; the app never downloads 3D code or assets.
+// Bundled, local-only resources of the experimental 3D pet (procedural 3D
+// and painted 2.5D renderers) and the pure request → response mapping of its
+// `pet3d://app/` scheme. Nothing here touches the network; the app never
+// downloads 3D code or assets.
 
 /// One allowlisted resource, served only at its exact path.
 struct Pet3DResourceFile: Equatable, Sendable {
@@ -30,6 +31,22 @@ enum Pet3DResourceManifest {
         Pet3DResourceFile(path: "pet3d.css", mimeType: "text/css; charset=utf-8", maxBytes: 64 * 1024, sha256: nil),
         Pet3DResourceFile(path: "pet3d.js", mimeType: "text/javascript; charset=utf-8", maxBytes: 256 * 1024, sha256: nil),
         Pet3DResourceFile(path: "pet3d-rigs.js", mimeType: "text/javascript; charset=utf-8", maxBytes: 64 * 1024, sha256: nil),
+        Pet3DResourceFile(path: "pet-boot.js", mimeType: "text/javascript; charset=utf-8", maxBytes: 256 * 1024, sha256: nil),
+        Pet3DResourceFile(path: "pet25d.js", mimeType: "text/javascript; charset=utf-8", maxBytes: 256 * 1024, sha256: nil),
+        Pet3DResourceFile(path: "pet25d-page.js", mimeType: "text/javascript; charset=utf-8", maxBytes: 256 * 1024, sha256: nil),
+        // Painted 2.5D cat (scripts/import-pet25d-assets.mjs).
+        Pet3DResourceFile(
+            path: "pet25d-cat-rigs.js", mimeType: "text/javascript; charset=utf-8", maxBytes: 1536 * 1024, sha256: nil
+        ),
+        Pet3DResourceFile(
+            path: "pet25d-cat-walk.js", mimeType: "text/javascript; charset=utf-8", maxBytes: 512 * 1024, sha256: nil
+        ),
+        Pet3DResourceFile(
+            path: "pet25d-cat-trans.js", mimeType: "text/javascript; charset=utf-8", maxBytes: 512 * 1024, sha256: nil
+        ),
+        Pet3DResourceFile(
+            path: "pet25d-cat-totype.js", mimeType: "text/javascript; charset=utf-8", maxBytes: 512 * 1024, sha256: nil
+        ),
         Pet3DResourceFile(
             path: "vendor/three.module.js", mimeType: "text/javascript; charset=utf-8", maxBytes: 2 * 1024 * 1024,
             sha256: "104f56145899722094556490d787aae0617cc2fc3382f31df02d724ea1aee341"

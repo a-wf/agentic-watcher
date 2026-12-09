@@ -1,11 +1,122 @@
 import AppKit
+import CAMCore
 import CoreGraphics
 import Foundation
+import SwiftUI
 import XCTest
 @testable import CopilotAgentsMonitoring
 
 // Headless: no AppDelegate, WKWebView, NSPanel, real system notifications, or transport.
 final class Pet3DTests: XCTestCase {
+    @MainActor
+    func testSpeciesLabelsResolveInEnglishAndSimplifiedChinese() {
+        let labels: [(Pet3DSpecies, String, String)] = [
+            (.cat, "Cat", "猫"), (.dog, "Dog", "狗"), (.dragon, "Dragon", "龙"),
+            (.wolf, "Wolf", "狼"), (.tiger, "Tiger", "老虎"), (.spider, "Spider", "蜘蛛"),
+            (.owl, "Owl", "猫头鹰"),
+        ]
+        XCTAssertEqual(Set(labels.map(\.0)), Set(Pet3DSpecies.allCases))
+        let previous = Localization.language
+        defer { Localization.language = previous }
+        Localization.language = .english
+        for (species, english, _) in labels {
+            XCTAssertEqual(L(species.label), english)
+        }
+        Localization.language = .simplifiedChinese
+        for (species, _, chinese) in labels {
+            XCTAssertEqual(L(species.label), chinese)
+        }
+    }
+
+    @MainActor
+    func testProductionPickerBindingCarriesOwlThroughSurfaceRequestIntoRendererAndRoutesMeshHits() async throws {
+        let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let sources = package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Pets/Pet3D")
+        func compact(_ file: String) throws -> String {
+            try String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8)
+                .filter { !$0.isWhitespace }
+        }
+        XCTAssertTrue(try compact("Pet3DSection.swift").contains(#"""
+            Picker(L("3Dpetspecies"),selection:Binding(get:{coordinator.species},set:{coordinator.selectSpecies($0)})){
+            ForEach(Pet3DSpecies.allCases,id:\.self){speciesinText(verbatim:L(species.label)).tag(species)}}
+            """#.filter { !$0.isWhitespace }),
+            "The real picker uses the coordinator binding and tags every typed species")
+        XCTAssertTrue(try compact("Pet3DCoordinator.swift").contains("Pet3DWindowSurface.make(request:request,delegate:delegate)"))
+        XCTAssertTrue(try compact("Pet3DSurface.swift").contains("payload:request.payload,species:request.species"),
+                      "The real surface must pass the same request's species to WebHost")
+
+        let h = Pet3DLifecycleHarness()
+        let coordinator = h.makeCoordinator()
+        defer { coordinator.shutdown(); Task { await h.loader.finishPending() } }
+        // Exercise the same binding callbacks on the real coordinator, but
+        // no SwiftUI hierarchy is mounted and no native windows are made.
+        let selection = Binding(get: { coordinator.species }, set: { coordinator.selectSpecies($0) })
+        XCTAssertEqual(selection.wrappedValue, .cat)
+        coordinator.show()
+        try await waitUntil { await h.loader.started == 1 }
+        try await h.loader.complete(1, .success(.init(files: [:])))
+        try await waitUntil { h.surfaces.count == 1 }
+        let cat = try XCTUnwrap(h.surfaces.first)
+        coordinator.surfaceDidBecomeReady(generation: cat.request.generation)
+
+        selection.wrappedValue = .owl
+        XCTAssertEqual(selection.wrappedValue, .owl)
+        try await waitUntil { await h.loader.started == 2 }
+        try await h.loader.complete(2, .success(.init(files: [:])))
+        try await waitUntil { h.surfaces.count == 2 }
+        let owl = try XCTUnwrap(h.surfaces.last)
+        XCTAssertEqual(owl.request.species, .owl)
+        XCTAssertEqual(cat.closes, 1)
+
+        try Pet3DInteractionChecksTests.runProductionInteractionChecks(selectedSpecies: owl.request.species)
+    }
+
+    @MainActor
+    func testKeyboardStatusAndHelpDiscloseOptOutTailAndPageTimingInBothLanguages() throws {
+        // The SwiftUI view is not mounted: resolve the actual localized .help key
+        // rather than testing a duplicate English lookup that the UI may not use.
+        let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: package.appendingPathComponent(
+            "Sources/CopilotAgentsMonitoring/Pets/Pet3D/Pet3DSection.swift"
+        ), encoding: .utf8)
+        let toggle = try XCTUnwrap(source.range(of: "private struct Pet3DKeyboardActivityToggle"))
+        let helpStart = try XCTUnwrap(source.range(of: #".help(L(""#, range: toggle.upperBound..<source.endIndex))
+        let helpEnd = try XCTUnwrap(source.range(of: #""))"#, range: helpStart.upperBound..<source.endIndex))
+        let helpKey = String(source[helpStart.upperBound..<helpEnd.lowerBound])
+        let previous = Localization.language
+        defer { Localization.language = previous }
+
+        func require(_ text: String, concepts: [String], in field: String) {
+            for concept in concepts {
+                XCTAssertTrue(text.localizedCaseInsensitiveContains(concept), "\(field) should disclose \(concept): \(text)")
+            }
+        }
+
+        Localization.language = .english
+        require(L(Pet3DKeyboardStatus.listening.message),
+                concepts: ["this session", "keys and text are never read, kept or sent",
+                           "turn this off", "already on its way", "up to 0.8 seconds"],
+                in: "English On status")
+        require(L(helpKey),
+                concepts: ["this session only", "which keys and any text are never read, kept or sent",
+                           "own page only its remaining life and expiry time", "roughly when a key press was noticed",
+                           "kept in memory", "never saved or sent anywhere else"],
+                in: "English tooltip")
+
+        Localization.language = .simplifiedChinese
+        require(L(Pet3DKeyboardStatus.listening.message),
+                concepts: ["本次会话", "绝不会读取、保存或发送按键和文字",
+                           "关闭此选项后", "已在传递中", "最多 0.8 秒"],
+                in: "Simplified Chinese On status")
+        require(L(helpKey),
+                concepts: ["仅在本次会话", "绝不会读取、保存或发送具体按键或任何文字",
+                           "只会把其剩余时长和到期时间", "大致看出何时察觉到按键",
+                           "自己的页面", "仅保存在内存中", "绝不会保存或发送到其他任何地方"],
+                in: "Simplified Chinese tooltip")
+    }
+
     @MainActor
     func testHideDuringLoadDiscardsLateCompletionAndOldCallbacks() async throws {
         let h = Pet3DLifecycleHarness()
@@ -287,6 +398,15 @@ final class Pet3DTests: XCTestCase {
         XCTAssertEqual(decision(point, at: 10.26), .stale)
         XCTAssertEqual(decision(point, size: CGSize(width: 220, height: 200)), .sizeMismatch)
         XCTAssertEqual(Pet3DHitTester.decide(point: point, viewSize: panel.size, geometry: nil, now: 10), .noGeometry)
+    }
+
+    func testPanelSizeUsesWiderPaintedViewportOnlyForCat() {
+        let legacySize = CGSize(width: 240, height: 200)
+        XCTAssertEqual(Pet3DPlacement.panelSize, legacySize)
+        for species in Pet3DSpecies.allCases {
+            let expected = species == .cat ? CGSize(width: 420, height: 220) : legacySize
+            XCTAssertEqual(Pet3DPlacement.panelSize(for: species), expected, species.rawValue)
+        }
     }
 
     func testPlacementUsesVisibleFrameAndFallsBackWhenDisplayIsMissing() {

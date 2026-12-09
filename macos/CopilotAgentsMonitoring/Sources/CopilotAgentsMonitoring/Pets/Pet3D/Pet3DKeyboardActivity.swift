@@ -80,7 +80,7 @@ enum Pet3DKeyboardStatus: Equatable, Sendable {
         case .off:
             return "Off. When on, the 3D pet only notices that some key was pressed — never which key or any text. Nothing is saved."
         case .listening:
-            return "On for this session: the 3D pet perks up after a new key press, at most once every 5 seconds. Keys and text are never read, kept or sent."
+            return "On for this session: the 3D pet perks up after a new key press, at most once every 5 seconds. Keys and text are never read, kept or sent. After you turn this off, a reaction already on its way can still show for up to 0.8 seconds."
         case .paused:
             return "On, paused while the 3D pet is hidden, covered, asleep or Reduce Motion is on."
         case .unavailable:

@@ -93,7 +93,9 @@ final class Pet3DWindowSurface: NSObject, Pet3DSurface, Pet3DWebHostDelegate, Pe
     /// Fails without a display, or when the web view cannot be configured.
     static func make(request: Pet3DSurfaceRequest, delegate: Pet3DSurfaceDelegate) -> Result<Pet3DSurface, Pet3DFailure> {
         let displays = NSScreen.screens.map { (frame: $0.frame, visibleFrame: $0.visibleFrame) }
-        let size = Pet3DPlacement.panelSize
+        // A species change makes a new surface at the remembered bottom-left
+        // origin, clamped again for this species' panel size.
+        let size = Pet3DPlacement.panelSize(for: request.species)
         let origin: CGPoint
         if let saved = request.origin,
            let visible = Pet3DPlacement.visibleFrame(for: CGRect(origin: saved, size: size), displays: displays) {

@@ -25,8 +25,8 @@ import QuartzCore
 // - `Pet3DBridgeGate`: per-channel coalescing of native → page commands with
 //   revisions (one outstanding call per channel; a call that times out
 //   retires the gate and closes the surface); timed commands carry an
-//   absolute deadline and reach the page with only their remaining life;
-//   stale acknowledgements are ignored.
+//   immutable absolute deadline and reach the page with only their
+//   remaining life and that deadline; stale acknowledgements are ignored.
 //
 // Nothing here is persisted or logged, and no session, agent, prompt or
 // file identity reaches the page: only the fixed tokens below.
@@ -146,13 +146,15 @@ enum Pet3DBridgeCommand: Equatable, Sendable {
     var isClear: Bool { self == .playCue(nil) || self == .setActivityPulse(false) }
 
     /// Structured arguments: fixed enum tokens, a boolean, the revision and,
-    /// for a cue only, its life in milliseconds (`b`: what is left at the
-    /// actual send, `remaining`, never more than its own lifetime) and the
-    /// same deadline on the wall clock (`exp`: milliseconds since 1970,
-    /// `wallClock` + life) so the page can drop it, or clip it, on receipt.
-    /// 0 otherwise. The keyboard pulse stays a bare boolean (no time value
-    /// ever reaches the page for it): its deadline is enforced natively
-    /// before the send, and the page ends it by its own fixed life.
+    /// for a timed command (a cue, a pulse on), its life in milliseconds
+    /// (`b`: what is left at the actual send, `remaining`, never more than
+    /// its own lifetime) and the same deadline on the wall clock (`exp`:
+    /// milliseconds since 1970, `wallClock` + life), so the page drops it on
+    /// receipt once expired and otherwise fixes its end once, at the earlier
+    /// of the two. 0 otherwise, and 0/0 (dropped by the page) for malformed
+    /// or out-of-range times. For the keyboard pulse these are only the
+    /// bridge deadline of its own fixed life (from the native send), never a
+    /// key, key-press time or elapsed value.
     func arguments(
         revision: Int, remaining: TimeInterval? = nil, wallClock: TimeInterval = Date().timeIntervalSince1970
     ) -> [String: Any] {
@@ -160,19 +162,30 @@ enum Pet3DBridgeCommand: Equatable, Sendable {
         case .setPose(let pose):
             return ["fn": function, "a": pose.rawValue, "b": 0, "rev": revision, "exp": 0]
         case .playCue(let cue):
-            var life = 0
-            var deadline = 0
-            if let lifetime {
-                let seconds = min(max(remaining ?? lifetime, 0), lifetime)
-                if seconds.isFinite, wallClock.isFinite {
-                    life = Int((seconds * 1000).rounded(.down))
-                    deadline = Int(((wallClock + seconds) * 1000).rounded(.down))
-                }
-            }
-            return ["fn": function, "a": cue?.rawValue ?? "none", "b": life, "rev": revision, "exp": deadline]
+            let timed = timing(remaining: remaining, wallClock: wallClock)
+            return [
+                "fn": function, "a": cue?.rawValue ?? "none", "b": timed.life, "rev": revision, "exp": timed.deadline,
+            ]
         case .setActivityPulse(let on):
-            return ["fn": function, "a": on, "b": 0, "rev": revision, "exp": 0]
+            let timed = timing(remaining: remaining, wallClock: wallClock)
+            return ["fn": function, "a": on, "b": timed.life, "rev": revision, "exp": timed.deadline]
         }
+    }
+
+    /// Largest integer the page represents exactly (`Number.MAX_SAFE_INTEGER`).
+    private static let maxPageInteger: Double = 9_007_199_254_740_991
+
+    /// Life and wall-clock deadline (ms) of a timed command; (0, 0) for
+    /// states, clears and malformed inputs (non-finite or out of the page's
+    /// exact integer range: never a trap, never a far-future deadline).
+    private func timing(remaining: TimeInterval?, wallClock: TimeInterval) -> (life: Int, deadline: Int) {
+        guard let lifetime else { return (0, 0) }
+        let seconds = min(max(remaining ?? lifetime, 0), lifetime)
+        guard seconds.isFinite, wallClock.isFinite else { return (0, 0) }
+        let life = (seconds * 1000).rounded(.down)
+        let deadline = ((wallClock + seconds) * 1000).rounded(.down)
+        guard deadline.isFinite, deadline.magnitude <= Self.maxPageInteger else { return (0, 0) }
+        return (Int(life), Int(deadline))
     }
 }
 
@@ -539,18 +552,22 @@ struct Pet3DKeyboardPulseReducer: Equatable, Sendable {
 ///   not newer than what it applied); an acknowledgement for any other
 ///   revision is ignored.
 /// - Timed commands (a cue, a pulse on) get an absolute native deadline when
-///   submitted (monotonic `now` + their lifetime). A pending one released at
-///   or after it is dropped, as is one whose deadline passes before the
-///   actual send (`Dispatch.arguments(now:wallClock:)` is then nil). A cue
-///   sent earlier carries only its *remaining* life and that deadline; the
-///   page re-checks it on receipt and clips its own timer to it, so nothing
-///   plays past it however late it arrives. A pulse stays a bare boolean
-///   (no time value for keyboard activity) and the page ends it by its own
-///   fixed life.
-/// - A clear (cancel the cue / end the pulse) never waits behind an in-flight
-///   call once every timed command dispatched on its lane is past its
-///   deadline: the page already ended those itself, so the clear only drops
-///   the pending command.
+///   submitted (monotonic `now` + their lifetime), immutable from then on. A
+///   pending one released at or after it is dropped, as is one whose
+///   deadline passes before the actual send (`Dispatch.arguments(now:
+///   wallClock:)` is then nil). One sent earlier carries only its
+///   *remaining* life and that deadline (no key or key-press time: for the
+///   pulse, only the bridge deadline of its own fixed life); the page drops
+///   it on receipt once expired and otherwise fixes its end once, at the
+///   earlier of the two, so nothing starts or plays past it however late it
+///   arrives, however long the page thread stalls.
+/// - A clear (cancel the cue / end the pulse) never waits behind an
+///   in-flight clear or state once every timed command dispatched on its
+///   lane is past its deadline: the page already ended those itself, so the
+///   clear only drops the pending command. It always waits behind an
+///   unacknowledged timed call (the page may still start it before its
+///   deadline) and is always released after a timed call the page reports
+///   as applied: an acknowledgement never settles its own lane.
 /// - WebKit cannot cancel `callAsyncJavaScript`. A call unacknowledged for
 ///   `acknowledgementTimeout` therefore *retires* the gate (`isRetired`, also
 ///   when its acknowledgement finally arrives that late): every lane is
@@ -576,11 +593,13 @@ struct Pet3DBridgeGate: Sendable {
         /// The structured page arguments for a send at monotonic `now` (wall
         /// clock `wallClock`, seconds since 1970): a timed command carries
         /// only the life left *now*, or is nil once its deadline has passed
-        /// (it must not be sent at all).
+        /// (it must not be sent at all). A non-finite `now` or deadline fails
+        /// closed: a timed command is then never sent.
         func arguments(now: CFTimeInterval, wallClock: TimeInterval) -> [String: Any]? {
             guard let expiresAt else { return command.arguments(revision: revision) }
+            guard now.isFinite, expiresAt.isFinite else { return nil }
             let left = expiresAt - now
-            guard left > 0 else { return nil }
+            guard left.isFinite, left > 0 else { return nil }
             return command.arguments(revision: revision, remaining: left, wallClock: wallClock)
         }
     }
@@ -616,7 +635,9 @@ struct Pet3DBridgeGate: Sendable {
                 retire()
                 return nil
             }
-            if command.isClear, Self.settled(lane, now: now) {
+            // An unacknowledged timed call may still start on the page (up
+            // to its deadline), so a clear always waits behind it.
+            if command.isClear, lane.inFlight?.expiresAt == nil, Self.settled(lane, now: now) {
                 lane.pending = nil
                 lane.pendingExpiresAt = nil
             } else {
@@ -650,8 +671,13 @@ struct Pet3DBridgeGate: Sendable {
         let expiresAt = lane.pendingExpiresAt
         lane.pending = nil
         lane.pendingExpiresAt = nil
+        // A timed call the page reports as applied is ended explicitly by a
+        // waiting clear, even past its deadline: its acknowledgement never
+        // settles the lane by itself (the page's own end is not trusted
+        // alone). Otherwise a clear is dropped once the lane is settled.
+        let appliedTimed = applied && sent.expiresAt != nil
         var released: Dispatch?
-        if let next, !(next.isClear && Self.settled(lane, now: now)) {
+        if let next, !(next.isClear && !appliedTimed && Self.settled(lane, now: now)) {
             released = dispatch(next, expiresAt: expiresAt, lane: &lane, now: now)
         }
         lanes[channel] = lane
