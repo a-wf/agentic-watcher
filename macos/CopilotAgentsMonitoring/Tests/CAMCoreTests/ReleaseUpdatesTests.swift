@@ -259,6 +259,8 @@ final class ReleaseUpdatesTests: XCTestCase {
         let overlongZeroEightLabel = maximumZeroEightLabel + "a"
         let maximumZeroEightOneLabel = "0.8.1-" + String(repeating: "a", count: 122)
         let overlongZeroEightOneLabel = maximumZeroEightOneLabel + "a"
+        let maximumZeroEightTwoLabel = "0.8.2-" + String(repeating: "a", count: 122)
+        let overlongZeroEightTwoLabel = maximumZeroEightTwoLabel + "a"
         XCTAssertEqual(maximumZeroFourLabel.utf8.count, 128)
         XCTAssertEqual(overlongZeroFourLabel.utf8.count, 129)
         XCTAssertEqual(maximumZeroFiveLabel.utf8.count, 128)
@@ -283,7 +285,9 @@ final class ReleaseUpdatesTests: XCTestCase {
         XCTAssertEqual(overlongZeroEightLabel.utf8.count, 129)
         XCTAssertEqual(maximumZeroEightOneLabel.utf8.count, 128)
         XCTAssertEqual(overlongZeroEightOneLabel.utf8.count, 129)
-        let advertisedCores = ["0.5.1", "0.6.0", "0.7.0", "0.7.1", "0.7.2", "0.7.3", "0.7.4", "0.7.5", "0.8.0", "0.8.1"]
+        XCTAssertEqual(maximumZeroEightTwoLabel.utf8.count, 128)
+        XCTAssertEqual(overlongZeroEightTwoLabel.utf8.count, 129)
+        let advertisedCores = ["0.5.1", "0.6.0", "0.7.0", "0.7.1", "0.7.2", "0.7.3", "0.7.4", "0.7.5", "0.8.0", "0.8.1", "0.8.2"]
         for (name, boundary) in scripts {
             let source = try String(contentsOf: package.appendingPathComponent("scripts/\(name)"), encoding: .utf8)
             let end = try XCTUnwrap(source.range(of: boundary), "Missing safe preamble boundary for \(name)")
@@ -334,7 +338,8 @@ final class ReleaseUpdatesTests: XCTestCase {
                 "0.7.4", "0.7.4-rc.1", maximumZeroSevenFourLabel,
                 "0.7.5", "0.7.5-rc.1", "0.7.5-0", "0.7.5-rc.01a", maximumZeroSevenFiveLabel,
                 "0.8.0", "0.8.0-rc.1", "0.8.0-0", "0.8.0-rc.01a", maximumZeroEightLabel,
-                "0.8.1", "0.8.1-rc.1", "0.8.1-0", "0.8.1-rc.01a", maximumZeroEightOneLabel
+                "0.8.1", "0.8.1-rc.1", "0.8.1-0", "0.8.1-rc.01a", maximumZeroEightOneLabel,
+                "0.8.2", "0.8.2-rc.1", "0.8.2-0", "0.8.2-rc.01a", maximumZeroEightTwoLabel
             ] {
                 let result = try run(arguments(label))
                 let core = String(label.prefix(5))
@@ -371,11 +376,14 @@ final class ReleaseUpdatesTests: XCTestCase {
                 "0.7.04", "v0.7.4", "0.7.4+build", "0.7.4-rc.01", "0.7.4-β", overlongZeroSevenFourLabel,
                 "0.7.6", "0.7.6-rc.1", "0.7.05", "v0.7.5", "0.7.5+build", "0.7.5-rc.1+build",
                 "0.7.5-", "0.7.5-rc.01", "0.7.5-rc..1", "0.7.5-β", "0.7.5\n", overlongZeroSevenFiveLabel,
-                "0.8.2", "0.8.2-rc.1", "0.9.0", "0.8.00", "0.8.01", "v0.8.0", "v0.8.1",
+                "0.8.3", "0.8.3-rc.1", "0.9.0", "0.8.00", "0.8.01", "v0.8.0", "v0.8.1",
                 "0.8.0+build.1", "0.8.1+build.1", "0.8.1-rc.01", "0.8.1-rc..1", "0.8.1-β",
                 "0.8.0-rc.1+build.1", "0.8.0-", "0.8.0-rc.01",
                 "0.8.0-rc..1", "0.8.0-β", "0.8.0\n", overlongZeroEightLabel,
-                "0.8.1-", "0.8.1\n", overlongZeroEightOneLabel
+                "0.8.1-", "0.8.1\n", overlongZeroEightOneLabel,
+                "0.8.02", "v0.8.2", "0.8.2+build.1", "0.8.2-rc.1+build.1",
+                "0.8.2-", "0.8.2-rc.01", "0.8.2-rc..1", "0.8.2-β",
+                "0.8.2\n", overlongZeroEightTwoLabel
             ] {
                 let result = try run(arguments(label))
                 XCTAssertEqual(result.0, 1, "\(name) must reject \(label): \(result.1)")

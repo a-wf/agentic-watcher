@@ -42,17 +42,17 @@ while [[ $# -gt 0 ]]; do
             ;;
         --release-version)
             if [[ $# -lt 2 || -z "$2" ]]; then
-                echo "Error: --release-version requires 0.1.0[-PRERELEASE], 0.2.0[-PRERELEASE], 0.2.1[-PRERELEASE], 0.3.0[-PRERELEASE], 0.3.1[-PRERELEASE], 0.3.2[-PRERELEASE], 0.4.0[-PRERELEASE], 0.4.1[-PRERELEASE], 0.5.0[-PRERELEASE], 0.5.1[-PRERELEASE], 0.6.0[-PRERELEASE], 0.7.0[-PRERELEASE], 0.7.1[-PRERELEASE], 0.7.2[-PRERELEASE], 0.7.3[-PRERELEASE], 0.7.4[-PRERELEASE], 0.7.5[-PRERELEASE], 0.8.0[-PRERELEASE] or 0.8.1[-PRERELEASE]." >&2
+                echo "Error: --release-version requires 0.1.0[-PRERELEASE], 0.2.0[-PRERELEASE], 0.2.1[-PRERELEASE], 0.3.0[-PRERELEASE], 0.3.1[-PRERELEASE], 0.3.2[-PRERELEASE], 0.4.0[-PRERELEASE], 0.4.1[-PRERELEASE], 0.5.0[-PRERELEASE], 0.5.1[-PRERELEASE], 0.6.0[-PRERELEASE], 0.7.0[-PRERELEASE], 0.7.1[-PRERELEASE], 0.7.2[-PRERELEASE], 0.7.3[-PRERELEASE], 0.7.4[-PRERELEASE], 0.7.5[-PRERELEASE], 0.8.0[-PRERELEASE], 0.8.1[-PRERELEASE] or 0.8.2[-PRERELEASE]." >&2
                 exit 1
             fi
             # Same explicitly supported cores and SemVer policy as package-release.sh.
             identifier='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
-            version_pattern="^0[.](1[.]0|2[.](0|1)|3[.](0|1|2)|4[.](0|1)|5[.](0|1)|6[.]0|7[.](0|1|2|3|4|5)|8[.](0|1))(-${identifier}([.]${identifier})*)?$"
+            version_pattern="^0[.](1[.]0|2[.](0|1)|3[.](0|1|2)|4[.](0|1)|5[.](0|1)|6[.]0|7[.](0|1|2|3|4|5)|8[.](0|1|2))(-${identifier}([.]${identifier})*)?$"
             # Explicit ASCII makes the character count equal Swift's byte cap,
             # independent of the shell's locale.
             if [[ ! "$2" =~ $version_pattern || ${#2} -gt 128 ||
                   "$2" == *[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.-]* ]]; then
-                echo "Error: expected 0.1.0, 0.2.0, 0.2.1, 0.3.0, 0.3.1, 0.3.2, 0.4.0, 0.4.1, 0.5.0, 0.5.1, 0.6.0, 0.7.0, 0.7.1, 0.7.2, 0.7.3, 0.7.4, 0.7.5, 0.8.0 or 0.8.1 with optional ASCII SemVer prerelease, at most 128 bytes (no v prefix or build metadata)." >&2
+                echo "Error: expected 0.1.0, 0.2.0, 0.2.1, 0.3.0, 0.3.1, 0.3.2, 0.4.0, 0.4.1, 0.5.0, 0.5.1, 0.6.0, 0.7.0, 0.7.1, 0.7.2, 0.7.3, 0.7.4, 0.7.5, 0.8.0, 0.8.1 or 0.8.2 with optional ASCII SemVer prerelease, at most 128 bytes (no v prefix or build metadata)." >&2
                 exit 1
             fi
             release_version="$2"
@@ -61,7 +61,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         *)
-            echo "Usage: $0 [--dest DIR] [--no-install] [--release-version VERSION] [--llama-runtime ARCHIVE.zip]; VERSION: 0.1.0[-PRERELEASE], 0.2.0[-PRERELEASE], 0.2.1[-PRERELEASE], 0.3.0[-PRERELEASE], 0.3.1[-PRERELEASE], 0.3.2[-PRERELEASE], 0.4.0[-PRERELEASE], 0.4.1[-PRERELEASE], 0.5.0[-PRERELEASE], 0.5.1[-PRERELEASE], 0.6.0[-PRERELEASE], 0.7.0[-PRERELEASE], 0.7.1[-PRERELEASE], 0.7.2[-PRERELEASE], 0.7.3[-PRERELEASE], 0.7.4[-PRERELEASE], 0.7.5[-PRERELEASE], 0.8.0[-PRERELEASE] or 0.8.1[-PRERELEASE]" >&2
+            echo "Usage: $0 [--dest DIR] [--no-install] [--release-version VERSION] [--llama-runtime ARCHIVE.zip]; VERSION: 0.1.0[-PRERELEASE], 0.2.0[-PRERELEASE], 0.2.1[-PRERELEASE], 0.3.0[-PRERELEASE], 0.3.1[-PRERELEASE], 0.3.2[-PRERELEASE], 0.4.0[-PRERELEASE], 0.4.1[-PRERELEASE], 0.5.0[-PRERELEASE], 0.5.1[-PRERELEASE], 0.6.0[-PRERELEASE], 0.7.0[-PRERELEASE], 0.7.1[-PRERELEASE], 0.7.2[-PRERELEASE], 0.7.3[-PRERELEASE], 0.7.4[-PRERELEASE], 0.7.5[-PRERELEASE], 0.8.0[-PRERELEASE], 0.8.1[-PRERELEASE] or 0.8.2[-PRERELEASE]" >&2
             exit 1
             ;;
     esac

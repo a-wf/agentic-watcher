@@ -15,6 +15,17 @@ swift test                           # CAMCoreTests; synthetic fixtures only
 swift run CopilotAgentsMonitoring    # owner-run only; reads the approved roots
 ```
 
+The manifest resolves the selected macOS SDK with `xcrun` (honoring `SDKROOT`
+and `DEVELOPER_DIR`) and passes its path explicitly to Clang's Darwin linker
+driver as `-isysroot`. This keeps the executable's linked SDK metadata separate
+from its macOS **13.0** deployment minimum. Some Swift driver versions otherwise
+forward only `--sysroot` and record the deployment minimum as the SDK version,
+which can produce excessively tall native SwiftUI popovers on newer macOS.
+The same manifest settings apply to builds, test executables and the existing
+install/release scripts; there is no binary metadata patch or fixed popover size.
+For a custom SDK, set `SDKROOT=/path/to/MacOSX.sdk` rather than selecting a
+different SDK only through SwiftPM's `--sdk` option, so both resolvers agree.
+
 The package uses no third-party dependencies, only Apple system frameworks and libraries: Foundation, Darwin, CryptoKit, CoreServices/FSEvents, `libsqlite3`, SwiftUI, and AppKit (plus Compression and ImageIO for pet ZIP/spritesheet validation). The `CAMCoreTests` target in `Tests/CAMCoreTests` covers the core library and runs with `swift test`. The `AppPresentationTests` target in `Tests/AppPresentationTests` runs headless app-level checks (pet controller, floating pet, multi-ZIP import, read failures) with the same command. Tests use synthetic fixtures only and never read the real `~/.copilot` roots (see [Test seams](#test-seams)). The SwiftUI app target has no rendered UI tests.
 
 ## Install as an app
