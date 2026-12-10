@@ -829,6 +829,16 @@ public struct TokenDayPoint: Identifiable, Sendable, Equatable {
     public let day: Date
     public let tokens: Int64
     public let calls: Int64
+    /// Canonical billed / estimated cost from the stored usage rows for this
+    /// local day, using the same pricing snapshot as the enclosing response.
+    public let cost: CostEstimate
+
+    public init(day: Date, tokens: Int64, calls: Int64, cost: CostEstimate = CostEstimate()) {
+        self.day = day
+        self.tokens = tokens
+        self.calls = calls
+        self.cost = cost
+    }
 }
 
 public struct TokenTrendPoint: Identifiable, Sendable, Equatable {

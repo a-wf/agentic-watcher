@@ -152,7 +152,8 @@ enum TokenDetailChecks {
             for sample in [before, midnight, after, late] {
                 let cell = TokenFormat.HeatCell(day: sample, tokens: 0, calls: 0, level: 0)
                 let text = TokenFormat.heatCellAccessibility(cell, calendar: calendar)
-                assert(text.hasSuffix(": no usage"))
+                assert(text.contains(": no usage"),
+                       "Heatmap accessibility keeps the no-usage status before appended cost coverage")
                 let dateText = String(text.split(separator: ":", maxSplits: 1)[0])
                 assert(heatDateParser.date(from: dateText) == calendar.startOfDay(for: sample),
                        "Heatmap help/AX must describe the snapshot date: \(text), zone \(snapshotID), host \(hostID)")

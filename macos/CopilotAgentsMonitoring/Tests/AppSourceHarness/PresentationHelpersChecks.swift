@@ -17,6 +17,7 @@ enum PresentationHelpersChecks {
         case "tokens-format": TokenPresentationChecks.format()
         case "tokens-billing": TokenPresentationChecks.billing()
         case "tokens-billing-cost-contract": TokenPresentationChecks.billingCostContract()
+        case "tokens-heatmap-cost": TokenPresentationChecks.heatmapCost()
         case "tokens-preferences": TokenPresentationChecks.preferences()
         case "tokens-detail-targets": TokenDetailChecks.targets()
         case "tokens-detail-snapshots": TokenDetailChecks.snapshots()

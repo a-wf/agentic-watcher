@@ -142,8 +142,12 @@ enum TokenFormat {
                 lines.append(L("{0} without billing data use models without a usable list price and are not included.", calls(estimate.unpricedCalls)))
             }
         case .estimate, .partial:
-            lines.append(L("Estimated cost {0}", cost(estimate)))
-            lines.append(L("No Copilot billing data for these calls; estimated from API list prices."))
+            if estimate.pricedCalls > 0 {
+                lines.append(L("Estimated cost {0}", cost(estimate)))
+                lines.append(L("{0} without Copilot billing data estimated from API list prices.", calls(estimate.pricedCalls)))
+            } else {
+                lines.append(L("Cost unavailable"))
+            }
             if estimate.unpricedCalls > 0 {
                 lines.append(L("{0} use models without a usable list price and are not included.", calls(estimate.unpricedCalls)))
             }
@@ -433,8 +437,17 @@ enum TokenFormat {
         let day: Date
         let tokens: Int64
         let calls: Int64
+        let cost: CostEstimate
         /// 0 = no activity, 1…4 = quartile of the nonzero days' tokens.
         let level: Int
+
+        init(day: Date, tokens: Int64, calls: Int64, level: Int, cost: CostEstimate = CostEstimate()) {
+            self.day = day
+            self.tokens = tokens
+            self.calls = calls
+            self.cost = cost
+            self.level = level
+        }
     }
 
     /// Week columns (oldest first) × 7 weekday rows ordered from the
@@ -457,7 +470,8 @@ enum TokenFormat {
             }
             previous = point.day
             column[row] = HeatCell(day: point.day, tokens: point.tokens, calls: point.calls,
-                                   level: level(point.tokens, thresholds: thresholds, active: point.calls > 0))
+                                   level: level(point.tokens, thresholds: thresholds, active: point.calls > 0),
+                                   cost: point.cost)
         }
         columns.append(column)
         return columns
@@ -510,9 +524,17 @@ enum TokenFormat {
     }
 
     /// Accessibility text for one heatmap day.
-    static func heatCellAccessibility(_ cell: HeatCell, calendar: Calendar) -> String {
+    static func heatCellAccessibility(
+        _ cell: HeatCell, calendar: Calendar, updatingBilling: Bool = false
+    ) -> String {
         let date = shortDate(cell.day, calendar: calendar)
-        guard cell.calls > 0 || cell.tokens > 0 else { return L("{0}: no usage", date) }
-        return L("{0}: {1} tokens, {2}", date, grouped(cell.tokens), calls(cell.calls))
+        let activity: String
+        if cell.calls > 0 || cell.tokens > 0 {
+            activity = L("{0}: {1} tokens, {2}", date, grouped(cell.tokens), calls(cell.calls))
+        } else {
+            activity = L("{0}: no usage", date)
+        }
+        let cost = costDetails(cell.cost, updatingBilling: updatingBilling).joined(separator: ", ")
+        return activity + ", " + cost
     }
 }
