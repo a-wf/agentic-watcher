@@ -55,7 +55,44 @@
 // Tests: `Tests/CAMCoreTests` and the headless app-presentation checks in
 // `Tests/AppPresentationTests` (synthetic fixtures only); run with `swift test`.
 
+import Foundation
 import PackageDescription
+
+// Swift's link driver can forward -sdk to Clang as --sysroot. On Darwin,
+// Clang reads SDKSettings.json for the linked SDK version from -isysroot
+// (or SDKROOT), not --sysroot; without it, LC_BUILD_VERSION.sdk falls back
+// to the deployment minimum. That changes SwiftUI's native popover sizing
+// on newer macOS even when the executable's machine code is identical.
+// Supply the actual selected SDK to Clang, without changing the deployment
+// target or rewriting the executable after linking.
+let macOSSDKLinkerSettings: [LinkerSetting] = {
+    #if os(macOS)
+    let selectedSDK = Context.environment["SDKROOT"].flatMap { $0.isEmpty ? nil : $0 } ?? "macosx"
+    let resolver = Process()
+    resolver.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+    resolver.arguments = ["--sdk", selectedSDK, "--show-sdk-path"]
+    resolver.environment = Context.environment
+    let output = Pipe()
+    resolver.standardOutput = output
+    do {
+        try resolver.run()
+    } catch {
+        fatalError("Cannot resolve the selected macOS SDK with xcrun: \(error)")
+    }
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    resolver.waitUntilExit()
+    guard resolver.terminationStatus == 0,
+          let sdkPath = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          sdkPath.hasPrefix("/") else {
+        fatalError("Cannot resolve macOS SDK \(selectedSDK). Select Xcode with xcode-select/DEVELOPER_DIR or set SDKROOT.")
+    }
+    return [.unsafeFlags([
+        "-Xclang-linker", "-isysroot", "-Xclang-linker", sdkPath
+    ], .when(platforms: [.macOS]))]
+    #else
+    return []
+    #endif
+}()
 
 let package = Package(
     name: "CopilotAgentsMonitoring",
@@ -86,17 +123,20 @@ let package = Package(
         ),
         .executableTarget(
             name: "CopilotAgentsMonitoring",
-            dependencies: ["CAMCore", "CLlamaBridge"]
+            dependencies: ["CAMCore", "CLlamaBridge"],
+            linkerSettings: macOSSDKLinkerSettings
         ),
         .testTarget(
             name: "CAMCoreTests",
-            dependencies: ["CAMCore"]
+            dependencies: ["CAMCore"],
+            linkerSettings: macOSSDKLinkerSettings
         ),
         // Headless app-presentation checks (pet controller, floating pet,
         // multi-ZIP import, read failures); no rendered UI or GUI host.
         .testTarget(
             name: "AppPresentationTests",
-            dependencies: ["CopilotAgentsMonitoring", "CAMCore"]
+            dependencies: ["CopilotAgentsMonitoring", "CAMCore"],
+            linkerSettings: macOSSDKLinkerSettings
         )
     ]
 )
