@@ -478,6 +478,7 @@ private struct TokenBucketPopover: View {
                     .foregroundStyle(Theme.textSecondary)
             }
         }
+        .fixedSize(horizontal: false, vertical: true)
         .padding(12)
     }
 }
