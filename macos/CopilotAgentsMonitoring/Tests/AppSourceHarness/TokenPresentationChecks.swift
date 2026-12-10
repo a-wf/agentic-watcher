@@ -30,7 +30,7 @@ enum TokenPresentationChecks {
         assert(TokenFormat.aiCredits(estimate) == "0 AI credits", "Table estimates are not Copilot credits")
         assert(TokenFormat.costAccessibility(estimate) == "Estimated cost $1.23")
         assert(TokenFormat.costDetails(estimate).contains {
-            $0.contains("No Copilot billing data") && $0.contains("API list prices")
+            $0.contains("without Copilot billing data estimated from API list prices")
         })
         assert(TokenFormat.costNote(estimate, billingNote: "BILLING", pricingNote: "PRICING") == "PRICING")
         assert(TokenFormat.costDetails(estimate, updatingBilling: true).last
@@ -224,6 +224,57 @@ enum TokenPresentationChecks {
         assert(columns.allSatisfy { $0.count == 7 })
         assert(cells.first?.level == 0)
         assert(cells.dropFirst().allSatisfy { (1...4).contains($0.level) })
+    }
+
+    static func heatmapCost() {
+        let previousLanguage = Localization.language
+        defer { Localization.language = previousLanguage }
+        Localization.language = .english
+
+        var partial = CostEstimate()
+        partial.billedCalls = 1
+        partial.billedNanoAiu = 100_000_000_000
+        partial.pricedCalls = 1
+        partial.usd = 0.5
+        partial.unpricedCalls = 1
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let day = ISO8601DateFormatter().date(from: "2026-11-10T00:00:00Z")!
+        let point = TokenDayPoint(day: day, tokens: 120, calls: 3, cost: partial)
+        let cell = TokenFormat.heatmapColumns([point], calendar: calendar)
+            .flatMap { $0.compactMap { $0 } }.first!
+        assert(cell.cost == partial, "The heatmap cell must retain its day's cost coverage")
+
+        let accessibility = TokenFormat.heatCellAccessibility(cell, calendar: calendar)
+        assert(accessibility.contains("$1.00"), "Accessibility output includes the Copilot-billed amount")
+        assert(accessibility.contains("$0.50"), "Accessibility output includes the estimated amount")
+        assert(accessibility.contains("billed by Copilot for 1 of 3 calls"))
+        assert(accessibility.contains("estimated from API list prices for 1 call"))
+        assert(accessibility.contains("1 call without billing data use models without a usable list price and are not included"),
+               "Accessibility output must preserve unpriced-call coverage")
+
+        let defaultPoint = TokenDayPoint(day: day, tokens: 0, calls: 0)
+        assert(defaultPoint.cost.state == .unavailable,
+               "Older callers that omit optional day cost remain safe")
+        let emptyCell = TokenFormat.heatmapColumns([defaultPoint], calendar: calendar)
+            .flatMap { $0.compactMap { $0 } }.first!
+        assert(TokenFormat.heatCellAccessibility(emptyCell, calendar: calendar).contains("Cost unavailable"))
+
+        Localization.language = .simplifiedChinese
+        let chineseAccessibility = TokenFormat.heatCellAccessibility(cell, calendar: calendar)
+        assert(chineseAccessibility.contains("US$1.00"), "Chinese heatmap accessibility keeps the billed amount")
+        assert(chineseAccessibility.contains("US$0.50"), "Chinese heatmap accessibility keeps the estimate")
+        assert(chineseAccessibility.contains("由 Copilot"), "Chinese heatmap accessibility identifies billed coverage")
+        assert(chineseAccessibility.contains("按 API 标价估算"), "Chinese heatmap accessibility identifies estimates")
+        assert(chineseAccessibility.contains("没有可用标价") && chineseAccessibility.contains("未计入"),
+               "Chinese heatmap accessibility preserves unpriced coverage")
+
+        let chinesePopoverLines = TokenFormat.costDetails(partial)
+        assert(chinesePopoverLines.contains { $0.contains("US$1.00") })
+        assert(chinesePopoverLines.contains { $0.contains("US$0.50") })
+        assert(chinesePopoverLines.contains { $0.contains("按 API 标价估算") })
+        assert(chinesePopoverLines.contains { $0.contains("没有可用标价") && $0.contains("未计入") })
     }
 
     static func preferences() {

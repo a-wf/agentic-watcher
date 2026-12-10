@@ -1623,6 +1623,16 @@ enum SimplifiedChineseStrings {
     /// Native observer overlay (Sessions) and live observer preview (Tokens).
     private static let chunk13: [(String, String)] = [
         ("Top-level session", "顶层会话"),
+        ("Fusion: Not recorded · Unverified", "Fusion：未记录 · 未验证"),
+        ("Unverified: Workbench v3.0–v3.3 persistent run/task reports do not record actual Fusion participation; Auto, model name, and advisory pool/profile cannot establish it.", "未验证：Workbench v3.0–v3.3 的持久化运行/任务报告未记录实际的 Fusion 参与情况；Auto、模型名称和建议性池/配置文件无法证明是否使用了 Fusion。"),
+        ("Selected model (observed): {0}", "已观察到所选模型：{=0}"),
+        ("Observed from session.start or session.model_change selected-model records; this is not evidence of Fusion participation.", "观察到的 session.start 或 session.model_change 所选模型记录；这不能作为 Fusion 参与情况的证据。"),
+        ("Self-reported model: {0}", "自报模型：{=0}"),
+        ("Self-reported model; not a Fusion-selected model.", "子代理自报的模型；不是由 Fusion 选择的模型。"),
+        ("No sub-agent model was reported.", "未报告子代理模型。"),
+        ("Cost unavailable · unattributed", "费用不可用 · 未归属"),
+        ("Watcher cannot attribute cost to this sub-agent because no proven usage-call-to-invocation association is available.", "由于没有经过验证的用量调用与子代理运行关联，Watcher 无法将费用归属到此子代理。"),
+        ("{0} without Copilot billing data estimated from API list prices.", "无 Copilot 计费数据的 {0} 按 API 标价估算。"),
         ("Observer connected", "观察器已连接"),
         ("Observer now: {0}", "观察器当前：{0}"),
         ("A Copilot CLI observer is writing a fresh feed for this exact session (last heartbeat {0}). This only means an observer is connected: it does not prove that Copilot is running, working or succeeded. The recorded status comes from session logs only.", "Copilot CLI 观察器正在为这个会话写入最新数据流（最近心跳 {0}）。这只表示观察器已连接：不能证明 Copilot 正在运行、正在工作或已成功。记录的状态仅来自会话日志。"),

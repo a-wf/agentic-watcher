@@ -228,8 +228,8 @@ private struct ActivityHeatmapCard: View {
                     .frame(width: Self.cell, height: Self.cell)
             }
             .buttonStyle(.plain)
-            .help(TokenFormat.heatCellAccessibility(cell, calendar: calendar))
-            .accessibilityLabel(TokenFormat.heatCellAccessibility(cell, calendar: calendar))
+            .help(TokenFormat.heatCellAccessibility(cell, calendar: calendar, updatingBilling: usage.lane.isUpdatingBilling))
+            .accessibilityLabel(TokenFormat.heatCellAccessibility(cell, calendar: calendar, updatingBilling: usage.lane.isUpdatingBilling))
             .accessibilityHint(L("Shows day details"))
             .popover(isPresented: Binding(
                 get: { selectedDay == cell.day },
@@ -238,7 +238,8 @@ private struct ActivityHeatmapCard: View {
                 if let point = usage.heatmap.first(where: { $0.day == cell.day }) {
                     TokenBucketPopover(
                         label: tokenBucketLabel(point.day, timeZoneIdentifier: usage.timeZoneIdentifier),
-                        tokens: point.tokens, calls: point.calls
+                        tokens: point.tokens, calls: point.calls, cost: point.cost,
+                        updatingBilling: usage.lane.isUpdatingBilling
                     )
                 } else {
                     Text(L("Day no longer available")).padding()
@@ -449,6 +450,8 @@ private struct TokenBucketPopover: View {
     let label: String
     let tokens: Int64
     var calls: Int64? = nil
+    var cost: CostEstimate? = nil
+    var updatingBilling = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -460,6 +463,14 @@ private struct TokenBucketPopover: View {
                 Text(L("{0} model calls", TokenFormat.grouped(calls)))
                     .font(.system(size: 10.5, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
+            }
+            if let cost {
+                ForEach(Array(TokenFormat.costDetails(cost, updatingBilling: updatingBilling).enumerated()), id: \.offset) { _, line in
+                    Text(verbatim: line)
+                        .font(.system(size: 10, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             if tokens == 0 && (calls == nil || calls == 0) {
                 Text(calls == nil ? L("No reported tokens") : L("No reported activity"))

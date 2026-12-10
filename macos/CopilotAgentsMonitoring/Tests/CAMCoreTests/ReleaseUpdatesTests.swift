@@ -255,6 +255,8 @@ final class ReleaseUpdatesTests: XCTestCase {
         let overlongZeroSevenFourLabel = maximumZeroSevenFourLabel + "a"
         let maximumZeroSevenFiveLabel = "0.7.5-" + String(repeating: "a", count: 122)
         let overlongZeroSevenFiveLabel = maximumZeroSevenFiveLabel + "a"
+        let maximumZeroEightLabel = "0.8.0-" + String(repeating: "a", count: 122)
+        let overlongZeroEightLabel = maximumZeroEightLabel + "a"
         XCTAssertEqual(maximumZeroFourLabel.utf8.count, 128)
         XCTAssertEqual(overlongZeroFourLabel.utf8.count, 129)
         XCTAssertEqual(maximumZeroFiveLabel.utf8.count, 128)
@@ -275,7 +277,9 @@ final class ReleaseUpdatesTests: XCTestCase {
         XCTAssertEqual(overlongZeroSevenFourLabel.utf8.count, 129)
         XCTAssertEqual(maximumZeroSevenFiveLabel.utf8.count, 128)
         XCTAssertEqual(overlongZeroSevenFiveLabel.utf8.count, 129)
-        let advertisedCores = ["0.5.1", "0.6.0", "0.7.0", "0.7.1", "0.7.2", "0.7.3", "0.7.4", "0.7.5"]
+        XCTAssertEqual(maximumZeroEightLabel.utf8.count, 128)
+        XCTAssertEqual(overlongZeroEightLabel.utf8.count, 129)
+        let advertisedCores = ["0.5.1", "0.6.0", "0.7.0", "0.7.1", "0.7.2", "0.7.3", "0.7.4", "0.7.5", "0.8.0"]
         for (name, boundary) in scripts {
             let source = try String(contentsOf: package.appendingPathComponent("scripts/\(name)"), encoding: .utf8)
             let end = try XCTUnwrap(source.range(of: boundary), "Missing safe preamble boundary for \(name)")
@@ -324,7 +328,8 @@ final class ReleaseUpdatesTests: XCTestCase {
                 "0.7.2", "0.7.2-rc.1", "0.7.2-beta.1", maximumZeroSevenTwoLabel,
                 "0.7.3", "0.7.3-rc.1", "0.7.3-beta.1", maximumZeroSevenThreeLabel,
                 "0.7.4", "0.7.4-rc.1", maximumZeroSevenFourLabel,
-                "0.7.5", "0.7.5-rc.1", "0.7.5-0", "0.7.5-rc.01a", maximumZeroSevenFiveLabel
+                "0.7.5", "0.7.5-rc.1", "0.7.5-0", "0.7.5-rc.01a", maximumZeroSevenFiveLabel,
+                "0.8.0", "0.8.0-rc.1", "0.8.0-0", "0.8.0-rc.01a", maximumZeroEightLabel
             ] {
                 let result = try run(arguments(label))
                 let core = String(label.prefix(5))
@@ -360,7 +365,10 @@ final class ReleaseUpdatesTests: XCTestCase {
                 "0.7.3-", "0.7.3-rc.01", "0.7.3-rc..1", "0.7.3-β", overlongZeroSevenThreeLabel,
                 "0.7.04", "v0.7.4", "0.7.4+build", "0.7.4-rc.01", "0.7.4-β", overlongZeroSevenFourLabel,
                 "0.7.6", "0.7.6-rc.1", "0.7.05", "v0.7.5", "0.7.5+build", "0.7.5-rc.1+build",
-                "0.7.5-", "0.7.5-rc.01", "0.7.5-rc..1", "0.7.5-β", "0.7.5\n", overlongZeroSevenFiveLabel
+                "0.7.5-", "0.7.5-rc.01", "0.7.5-rc..1", "0.7.5-β", "0.7.5\n", overlongZeroSevenFiveLabel,
+                "0.8.1", "0.8.1-rc.1", "0.9.0", "0.8.00", "v0.8.0", "0.8.0+build.1",
+                "0.8.0-rc.1+build.1", "0.8.0-", "0.8.0-rc.01",
+                "0.8.0-rc..1", "0.8.0-β", "0.8.0\n", overlongZeroEightLabel
             ] {
                 let result = try run(arguments(label))
                 XCTAssertEqual(result.0, 1, "\(name) must reject \(label): \(result.1)")

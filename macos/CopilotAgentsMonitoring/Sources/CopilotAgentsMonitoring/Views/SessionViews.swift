@@ -282,8 +282,13 @@ struct SessionCard: View {
                     observerChip
                     todayUsageSummary
                 }
-                if let model = session.latestSelectedModel ?? session.models.first?.model {
-                    Chip(text: model, symbol: "cpu", tint: Theme.textSecondary)
+                HStack(spacing: 6) {
+                    if let model = session.latestSelectedModel {
+                        Chip(text: L("Selected model (observed): {0}", model), symbol: "cpu", tint: Theme.textSecondary)
+                            .help(L("Observed from session.start or session.model_change selected-model records; this is not evidence of Fusion participation."))
+                    }
+                    Chip(text: L("Fusion: Not recorded · Unverified"), symbol: "questionmark.circle", tint: Theme.textTertiary)
+                        .help(L("Unverified: Workbench v3.0–v3.3 persistent run/task reports do not record actual Fusion participation; Auto, model name, and advisory pool/profile cannot establish it."))
                 }
             }
         }
@@ -429,8 +434,14 @@ struct SessionCard: View {
 
     private var accessibilitySummary: String {
         let summary = L("Session {0}, name from {1}, ID {2}, last event {3}, {4}, {5} open, {6} active by follow-up evidence", session.resolvedTitle?.text ?? session.key, session.resolvedTitle.map { LD($0.source.displayName) } ?? L("session ID"), session.key, Format.relative(session.lastEventAt, now: now), Format.counted(session.invocations.count, "sub-agent"), session.openInvocations, session.followUpActiveInvocations)
-        guard let observer = session.observer, observer.isCurrent(now: now) else { return summary }
-        return summary + ", " + ObserverOverlayText.line(observer.activity(now: now, freshness: observerFreshness))
+        var details = [L("Fusion: Not recorded · Unverified")]
+        if let model = session.latestSelectedModel {
+            details.append(L("Selected model (observed): {0}", model))
+        }
+        if let observer = session.observer, observer.isCurrent(now: now) {
+            details.append(ObserverOverlayText.line(observer.activity(now: now, freshness: observerFreshness)))
+        }
+        return summary + ", " + details.joined(separator: ", ")
     }
 }
 
@@ -584,7 +595,8 @@ struct MainSessionRow: View {
     }
 
     private var modelText: String {
-        session.latestSelectedModel ?? L("selected model not observed")
+        guard let model = session.latestSelectedModel else { return L("selected model not observed") }
+        return L("Selected model (observed): {0}", model)
     }
 
     private var firstEventText: String {
@@ -704,6 +716,9 @@ struct InvocationRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 titleLine
                 Chip(text: modelLabel, symbol: "cpu", tint: Theme.textSecondary)
+                    .help(modelHelp)
+                Chip(text: L("Fusion: Not recorded · Unverified"), symbol: "questionmark.circle", tint: Theme.textTertiary)
+                    .help(L("Unverified: Workbench v3.0–v3.3 persistent run/task reports do not record actual Fusion participation; Auto, model name, and advisory pool/profile cannot establish it."))
                 metaLine
                 if case .observed(let title) = invocation.taskTitle {
                     Text(verbatim: title.text)
@@ -790,7 +805,14 @@ struct InvocationRow: View {
         guard let model = invocation.model.map({ TextSanitizer.singleLine($0) }), !model.isEmpty else {
             return L("model not reported")
         }
-        return model
+        return L("Self-reported model: {0}", model)
+    }
+
+    private var modelHelp: String {
+        guard let model = invocation.model.map({ TextSanitizer.singleLine($0) }), !model.isEmpty else {
+            return L("No sub-agent model was reported.")
+        }
+        return L("Self-reported model; not a Fusion-selected model.")
     }
 
     private var metaLine: some View {
@@ -805,10 +827,12 @@ struct InvocationRow: View {
         } else if let ended = invocation.endedAt {
             parts.append(L("ended {0}", Format.relative(ended, now: now)))
         }
-        return Text(verbatim: parts.isEmpty ? L("No usage reported") : parts.joined(separator: " · "))
+        let report = parts.isEmpty ? L("No usage reported") : parts.joined(separator: " · ")
+        return Text(verbatim: report + " · " + L("Cost unavailable · unattributed"))
             .font(.system(size: 10.5, design: .rounded))
             .foregroundStyle(Theme.textSecondary)
             .lineLimit(2)
+            .help(L("Watcher cannot attribute cost to this sub-agent because no proven usage-call-to-invocation association is available."))
     }
 
     @ViewBuilder
