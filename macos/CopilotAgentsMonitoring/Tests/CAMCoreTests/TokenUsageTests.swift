@@ -485,6 +485,74 @@ final class TokenUsageTests: XCTestCase {
         XCTAssertEqual(day.timeZoneIdentifier, "Asia/Kathmandu")
     }
 
+    func testHeatmapDayCostsKeepBilledEstimatedAndUnpricedCoverageExactlyOnce() throws {
+        let zone = try calendar("UTC")
+        let now = try date("2026-11-10T12:00:00Z")
+        let today = zone.startOfDay(for: now)
+        let yesterday = try XCTUnwrap(zone.date(byAdding: .day, value: -1, to: today))
+        func counts(input: Int64, output: Int64, billedNanoAiu: Int64 = 0) -> TokenCounts {
+            var value = TokenCounts()
+            value.calls = 1
+            value.input = TokenStat(sum: input, known: 1)
+            value.output = TokenStat(sum: output, known: 1)
+            value.cacheRead = TokenStat(sum: 0, known: 1)
+            value.cacheWrite = TokenStat(sum: 0, known: 1)
+            if billedNanoAiu > 0 {
+                value.billedCalls = 1
+                value.billedNanoAiu = billedNanoAiu
+                value.billedTokens = input + output
+            }
+            return value
+        }
+        func row(at date: Date, model: String, counts: TokenCounts) -> StoredRecordUsage {
+            StoredRecordUsage(
+                quarter: QuarterBucket.of(date), sessionKey: model,
+                provider: "OpenAI", model: model, counts: counts, latestAt: date
+            )
+        }
+        let rows = [
+            row(at: yesterday.addingTimeInterval(12 * 3_600), model: "billed-model",
+                counts: counts(input: 900, output: 100, billedNanoAiu: 100_000_000_000)),
+            row(at: now, model: "gpt-5.1", counts: counts(input: 10, output: 2)),
+            row(at: now, model: "unknown-model", counts: counts(input: 10, output: 2))
+        ]
+        let pricing = try pricingSnapshot(input: 2, fetchedAt: now)
+        let usage = TokenUsageBuilder(calendar: zone, now: now, period: .day, pricing: pricing).build(
+            rows: rows, tools: [], quotas: [], earliestQuarter: rows.map(\.quarter).min(),
+            hasAnyData: true, lane: TokenLaneStatus(), retentionDays: 180, title: { _ in nil }
+        )
+
+        XCTAssertEqual(usage.totals.calls, 2, "The selected-day period excludes yesterday")
+        XCTAssertEqual(usage.cost.billedCalls, 0)
+        XCTAssertEqual(usage.cost.pricedCalls, 1)
+        XCTAssertEqual(usage.cost.unpricedCalls, 1)
+        XCTAssertEqual(usage.cost.calls, 2)
+        XCTAssertEqual(usage.cost.state, .partial)
+        XCTAssertEqual(usage.cost.usd, 0.000036, accuracy: 1e-12)
+        XCTAssertEqual(usage.cost.billedNanoAiu, 0)
+
+        let yesterdayPoint = try XCTUnwrap(usage.heatmap.first { $0.day == yesterday })
+        XCTAssertEqual(yesterdayPoint.calls, 1)
+        XCTAssertEqual(yesterdayPoint.cost.state, .billed)
+        XCTAssertEqual(yesterdayPoint.cost.calls, 1)
+        XCTAssertEqual(yesterdayPoint.cost.billedCalls, 1)
+        XCTAssertEqual(yesterdayPoint.cost.pricedCalls, 0)
+        XCTAssertEqual(yesterdayPoint.cost.unpricedCalls, 0)
+        XCTAssertEqual(yesterdayPoint.cost.billedNanoAiu, 100_000_000_000,
+                       "A billed row outside the selected period is still represented once in the heatmap")
+
+        let todayPoint = try XCTUnwrap(usage.heatmap.first { $0.day == today })
+        XCTAssertEqual(todayPoint.calls, 2)
+        XCTAssertEqual(todayPoint.cost, usage.cost,
+                       "Heatmap pricing must not add the selected-period cost a second time")
+        XCTAssertEqual(todayPoint.cost.billedCalls, 0)
+        XCTAssertEqual(todayPoint.cost.pricedCalls, 1)
+        XCTAssertEqual(todayPoint.cost.unpricedCalls, 1)
+        XCTAssertEqual(todayPoint.cost.calls, 2)
+        XCTAssertEqual(todayPoint.cost.state, .partial)
+        XCTAssertEqual(todayPoint.cost.usd, 0.000036, accuracy: 1e-12)
+    }
+
     func testDSTDaysHave23And25HoursWithRepeatedHourKeptDistinctAndEndExclusive() throws {
         let zone = try calendar("America/Los_Angeles")
         for (nowText, times, hours) in [

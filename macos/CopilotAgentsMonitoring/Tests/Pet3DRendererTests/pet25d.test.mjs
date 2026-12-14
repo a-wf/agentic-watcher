@@ -9,7 +9,7 @@ import { createContext, Script } from 'node:vm';
 const packageRoot = new URL('../../', import.meta.url);
 const resourceRoot = new URL('Sources/CopilotAgentsMonitoring/Resources/Pet3D/', packageRoot);
 
-test('painted cat asset import reproduces the shipped modules byte for byte on both runs', () => {
+test('painted cat and dog asset imports reproduce the shipped modules byte for byte on both runs', () => {
   const root = mkdtempSync(join(tmpdir(), 'pet25d-import-'));
   try {
     const output = join(root, 'Sources/CopilotAgentsMonitoring/Resources/Pet3D');
@@ -19,27 +19,32 @@ test('painted cat asset import reproduces the shipped modules byte for byte on b
     mkdirSync(scripts);
     copyFileSync(new URL('scripts/import-pet25d-assets.mjs', packageRoot), importer);
     // The prototype pipeline isn't in the package. Rebuild its classic-script input from
-    // the shipped JSON for CI; set PET25D_PROTOTYPE_OUT to also check the original export.
+    // the shipped JSON for CI; set PET25D_PROTOTYPE_OUT to also check the original cat export.
     const original = process.env.PET25D_PROTOTYPE_OUT;
-    const input = original || join(root, 'out');
-    if (!original) mkdirSync(input);
-    const expected = new Map();
-    for (const [part, global] of Object.entries({
-      rigs: 'PET_RIGS', walk: 'CAT_WALK', trans: 'CAT_TRANS', totype: 'CAT_TOTYPE',
-    })) {
-      const module = `pet25d-cat-${part}.js`;
-      const shipped = readFileSync(new URL(module, resourceRoot));
-      expected.set(module, shipped);
-      if (!original) {
-        const data = /^export default (.+);$/m.exec(shipped.toString());
-        assert.ok(data, `${module} must export generated data`);
-        writeFileSync(join(input, `${part}.js`), `window.${global} = ${data[1]};\n`);
+    for (const species of ['cat', 'dog']) {
+      const input = species === 'cat' && original ? original : join(root, `out-${species}`);
+      if (!(species === 'cat' && original)) mkdirSync(input);
+      const expected = new Map();
+      for (const [part, global] of Object.entries({
+        rigs: 'PET_RIGS',
+        walk: `${species.toUpperCase()}_WALK`,
+        trans: `${species.toUpperCase()}_TRANS`,
+        totype: `${species.toUpperCase()}_TOTYPE`,
+      })) {
+        const module = `pet25d-${species}-${part}.js`;
+        const shipped = readFileSync(new URL(module, resourceRoot));
+        expected.set(module, shipped);
+        if (!(species === 'cat' && original)) {
+          const data = /^export default (.+);$/m.exec(shipped.toString());
+          assert.ok(data, `${module} must export generated data`);
+          writeFileSync(join(input, `${part}.js`), `window.${global} = ${data[1]};\n`);
+        }
       }
-    }
-    for (let run = 1; run <= 2; ++run) {
-      execFileSync(process.execPath, [importer, input, 'cat']);
-      for (const [module, shipped] of expected) {
-        assert.ok(readFileSync(join(output, module)).equals(shipped), `${module} differs on run ${run}`);
+      for (let run = 1; run <= 2; ++run) {
+        execFileSync(process.execPath, [importer, input, species]);
+        for (const [module, shipped] of expected) {
+          assert.ok(readFileSync(join(output, module)).equals(shipped), `${module} differs on run ${run}`);
+        }
       }
     }
   } finally {

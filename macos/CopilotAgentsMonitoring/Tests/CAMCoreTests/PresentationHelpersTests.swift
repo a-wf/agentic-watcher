@@ -13,6 +13,28 @@ final class PresentationHelpersTests: XCTestCase {
         try runPresentationChecks(groups: ["tokens-billing", "tokens-billing-cost-contract"])
     }
 
+    func testHeatmapCostTooltipPopoverAndAccessibilityCoverage() throws {
+        try runPresentationChecks(groups: ["tokens-heatmap-cost"])
+        let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: package.appendingPathComponent(
+            "Sources/CopilotAgentsMonitoring/Views/TokensSubviews.swift"
+        ))
+        let popoverStart = try XCTUnwrap(source.range(of: "private struct TokenBucketPopover: View {"))
+        let popoverEnd = try XCTUnwrap(source.range(of: "/// Provenance and coverage footnote.", range: popoverStart.upperBound..<source.endIndex))
+        let popover = source[popoverStart.lowerBound..<popoverEnd.lowerBound]
+        XCTAssertTrue(popover.contains("TokenFormat.costDetails(cost, updatingBilling: updatingBilling)"),
+                      "The day popover must render billed/estimated/unpriced coverage details")
+        XCTAssertTrue(source.contains("cost: point.cost"),
+                      "The popover receives the cost attached to that day")
+
+        let cellStart = try XCTUnwrap(source.range(of: "    private func cellView("))
+        let cell = source[cellStart.lowerBound..<popoverStart.lowerBound]
+        XCTAssertTrue(cell.contains(".help(TokenFormat.heatCellAccessibility(cell, calendar: calendar"))
+        XCTAssertTrue(cell.contains(".accessibilityLabel(TokenFormat.heatCellAccessibility(cell, calendar: calendar"),
+                      "Tooltip and accessibility label must use the cost-aware day formatter")
+    }
+
     func testTokenDetailTargetsAndSnapshotContracts() throws {
         try runPresentationChecks(groups: [
             "tokens-detail-targets", "tokens-detail-snapshots", "tokens-detail-session-bound"
@@ -34,6 +56,24 @@ final class PresentationHelpersTests: XCTestCase {
         let source = try String(contentsOf: package.appendingPathComponent(
             "Sources/CopilotAgentsMonitoring/Views/SessionViews.swift"
         ))
+        XCTAssertEqual(
+            source.components(separatedBy: "Chip(text: L(\"Fusion: Not recorded · Unverified\")").count - 1,
+            2,
+            "Both the parent session and invocation row label Fusion as unrecorded"
+        )
+        XCTAssertTrue(source.contains("Unverified: Workbench v3.0–v3.3 persistent run/task reports do not record actual Fusion participation; Auto, model name, and advisory pool/profile cannot establish it."),
+                      "The Fusion label must explain that participation is not verified")
+        XCTAssertTrue(source.contains("Observed from session.start or session.model_change selected-model records; this is not evidence of Fusion participation."),
+                      "The parent model must remain explicitly observed, not inferred as Fusion-selected")
+        XCTAssertTrue(source.contains("return L(\"Selected model (observed): {0}\", model)"))
+        XCTAssertTrue(source.contains("return L(\"Self-reported model: {0}\", model)"))
+        XCTAssertTrue(source.contains("return L(\"Self-reported model; not a Fusion-selected model.\")"))
+        XCTAssertTrue(source.contains("Cost unavailable · unattributed"))
+        XCTAssertTrue(source.contains("no proven usage-call-to-invocation association"),
+                      "Sub-agent cost stays unassigned without a proven association")
+        XCTAssertTrue(source.contains("if let tokens = invocation.selfReportedTotalTokens"))
+        XCTAssertTrue(source.contains("if let duration = invocation.selfReportedDurationMs"))
+        XCTAssertTrue(source.contains("Text(verbatim: report + \" · \" + L(\"Cost unavailable · unattributed\"))"))
         let treeStart = try XCTUnwrap(source.range(of: "struct TreeConnector: View {"))
         let treeEnd = try XCTUnwrap(source.range(of: "/// The main session itself", range: treeStart.upperBound..<source.endIndex))
         let rowStart = try XCTUnwrap(source.range(of: "struct InvocationRow: View {"))
@@ -41,7 +81,9 @@ final class PresentationHelpersTests: XCTestCase {
         let body = source[rowStart.upperBound..<titleStart.lowerBound].filter { !$0.isWhitespace }
         // Bounded source integration check: the same CPU chip is unconditional,
         // including open/unknown agents, and is not buried inside the meta line.
-        XCTAssertTrue(body.contains("titleLineChip(text:modelLabel,symbol:\"cpu\",tint:Theme.textSecondary)metaLine"))
+        XCTAssertTrue(body.contains("Chip(text:modelLabel,symbol:\"cpu\",tint:Theme.textSecondary)"))
+        XCTAssertTrue(body.contains("questionmark.circle"))
+        XCTAssertTrue(body.contains("metaLine"))
         let metaStart = try XCTUnwrap(source.range(of: "    private var metaLine:", range: rowStart.upperBound..<source.endIndex))
         let metaEnd = try XCTUnwrap(source.range(of: "    @ViewBuilder", range: metaStart.upperBound..<source.endIndex))
         XCTAssertFalse(source[metaStart.lowerBound..<metaEnd.lowerBound].contains("invocation.model"),
@@ -57,12 +99,14 @@ final class PresentationHelpersTests: XCTestCase {
 
         extension InvocationRow {
             func checkedModelLabel() -> String { modelLabel }
+            func checkedModelHelp() -> String { modelHelp }
         }
 
         """).write(to: probe, atomically: true, encoding: .utf8)
         let build = Bundle(for: PresentationHelpersTests.self).bundleURL.deletingLastPathComponent()
+        let coreBuild = try camCoreBuildDirectories(relativeTo: build)
         let objects = try FileManager.default.contentsOfDirectory(
-            at: build.appendingPathComponent("CAMCore.build"), includingPropertiesForKeys: nil
+            at: coreBuild.objects, includingPropertiesForKeys: nil
         ).filter { $0.pathExtension == "o" }.sorted { $0.path < $1.path }
         XCTAssertFalse(objects.isEmpty)
         guard !objects.isEmpty else { return }
@@ -70,7 +114,7 @@ final class PresentationHelpersTests: XCTestCase {
         let compiler = Process()
         compiler.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
         compiler.arguments = [
-            "swiftc", "-Onone", "-I", build.appendingPathComponent("Modules").path,
+            "swiftc", "-Onone", "-I", coreBuild.module.path,
             package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views/Format.swift").path,
             package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views/Theme.swift").path,
             probe.path,
@@ -157,8 +201,9 @@ final class PresentationHelpersTests: XCTestCase {
         // Use the active test build, not a hard-coded architecture or a second
         // copy of the core. CAMCore is built with testability by swift test.
         let build = Bundle(for: PresentationHelpersTests.self).bundleURL.deletingLastPathComponent()
+        let coreBuild = try camCoreBuildDirectories(relativeTo: build)
         let objects = try FileManager.default.contentsOfDirectory(
-            at: build.appendingPathComponent("CAMCore.build"), includingPropertiesForKeys: nil
+            at: coreBuild.objects, includingPropertiesForKeys: nil
         ).filter { $0.pathExtension == "o" }.sorted { $0.path < $1.path }
         XCTAssertFalse(objects.isEmpty, "The active CAMCore build must supply the harness objects")
         guard !objects.isEmpty else { return }
@@ -166,7 +211,7 @@ final class PresentationHelpersTests: XCTestCase {
         let compiler = Process()
         compiler.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
         var arguments: [String] = [
-            "swiftc", "-Onone", "-I", build.appendingPathComponent("Modules").path,
+            "swiftc", "-Onone", "-I", coreBuild.module.path,
             package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views/Format.swift").path,
             package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views/TokenFormat.swift").path,
             package.appendingPathComponent("Sources/CopilotAgentsMonitoring/Views/Theme.swift").path,
@@ -197,5 +242,31 @@ final class PresentationHelpersTests: XCTestCase {
             XCTAssertEqual(checks.terminationStatus, 0,
                            "Presentation checks failed: \(group); see assertion output")
         }
+    }
+
+    private func camCoreBuildDirectories(relativeTo productBuildDirectory: URL) throws
+        -> (objects: URL, module: URL) {
+        let fileManager = FileManager.default
+        let standard = productBuildDirectory.appendingPathComponent("CAMCore.build")
+        let standardModules = productBuildDirectory.appendingPathComponent("Modules")
+        if fileManager.fileExists(atPath: standard.path),
+           fileManager.fileExists(atPath: standardModules.path) {
+            return (standard, standardModules)
+        }
+
+        // SwiftPM/Xcode-style package builds place the testable CAMCore objects
+        // under Intermediates.noindex rather than beside the test product.
+        let outputRoot = productBuildDirectory.deletingLastPathComponent().deletingLastPathComponent()
+        let objectRoot = outputRoot.appendingPathComponent(
+            "Intermediates.noindex/CopilotAgentsMonitoring.build/\(productBuildDirectory.lastPathComponent)/CAMCore-t.build/Objects-normal"
+        )
+        let architectures = try fileManager.contentsOfDirectory(
+            at: objectRoot, includingPropertiesForKeys: [.isDirectoryKey]
+        )
+        let moduleDirectory = architectures.first {
+            fileManager.fileExists(atPath: $0.appendingPathComponent("CAMCore.swiftmodule").path)
+        }
+        let resolved = try XCTUnwrap(moduleDirectory, "Could not locate the active testable CAMCore module")
+        return (resolved, resolved)
     }
 }

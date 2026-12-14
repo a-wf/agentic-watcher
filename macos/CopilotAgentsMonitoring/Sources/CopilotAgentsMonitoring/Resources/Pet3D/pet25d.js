@@ -1,11 +1,16 @@
 // Mesh-skinned 2.5D pet engine (WebGL2).
 // Each pose is a set of textured triangle meshes deformed by smooth bone weights (CPU skinning);
 // legs are 2-bone IK chains whose feet stay planted during stance, so nothing cracks or slides.
+// The v5 dog uses pretransformed raster-part quads in that path, not deformable limbs or invented eyes.
 // Images arrive as data: URLs inside first-party modules and are decoded with createImageBitmap
 // (no <img>, so the page CSP keeps img-src 'none').
 const PETS = ["cat", "dog"];
 const VIEWS = { idle: "front", walk: "walk", type: "type" };
 const DEG = Math.PI / 180;
+const DOG_CUTOUT = "dog-v5";
+const isDogCutout = (rig) => rig && rig.d.cutout === DOG_CUTOUT;
+// A source sprite may be exposed for several action frames (dog walk: 3, turn: 4).
+const clipFps = (rig, fallback) => rig && rig.d.fps > 0 ? rig.d.fps / (rig.d.exposureFrames || 1) : fallback;
 // Transition timing (s, frames/s). Painted clips play quick like a real cat; dissolves only hide the hand-over.
 const MOTION = {
   clipFps: 20, // walk <-> sit clip (11 frames)
@@ -306,6 +311,26 @@ class Rig {
 }
 
 async function loadRigs(R, data, sprites = {}) {
+  // Fail closed on unsupported/incomplete dog packs instead of silently using
+  // cat timing, IK or the sit clip as a turn. Legacy cat packs are unchanged.
+  if (data.dog_front?.cutout || data.dog_type?.cutout) {
+    const required = [data.dog_front, data.dog_type, sprites.dog_walk, sprites.dog_turn, sprites.dog_trans, sprites.dog_totype];
+    if (required.some((d) => !d || d.cutout !== DOG_CUTOUT || d.w !== 900 || d.h !== 900
+        || !Number.isFinite(d.headPx) || d.headPx <= 0 || d.headPx !== data.dog_front.headPx
+        || !Number.isFinite(d.fps) || d.fps <= 0
+        || (d.ground ? d.ground[0] !== 460 || d.ground[1] !== 820 : d.groundX !== 460 || d.groundY !== 820))
+        || sprites.dog_turn.fullTurn !== true) throw new Error("Unsupported dog cutout pack");
+    for (const d of [data.dog_front, data.dog_type]) {
+      if (!d.bones?.length || !d.layers?.length || d.bones.some((b) => b.parent !== -1 || (b.anim
+          && (b.anim.type !== "dogCutoutRotate" || !(b.anim.period > 0)
+            || !Number.isFinite(b.anim.amp) || !Number.isFinite(b.anim.phase)
+            || !Array.isArray(b.anim.limits) || b.anim.limits.length !== 2
+            || !b.anim.limits.every(Number.isFinite))))) throw new Error("Unsupported dog cutout motion");
+    }
+    for (const sp of required.slice(2)) {
+      if (!sp.frames?.length || (sp.exposureFrames != null && !(sp.exposureFrames > 0))) throw new Error("Invalid dog cutout clip");
+    }
+  }
   const rigs = {};
   for (const [key, d] of Object.entries(data)) {
     rigs[key] = new Rig(d);
@@ -323,7 +348,8 @@ async function spriteRig(key, sp) {
     key, sprite: true, frames, legs: [], colliders,
     d: { key, state: "walk", facing: sp.facing, w: sp.w, h: sp.h, ground: [sp.groundX, sp.groundY],
          headPx: sp.headPx, shadow: sp.shadow, walk: sp.period ? { period: sp.period, speed: sp.speed } : null,
-         seatCx: sp.seatCx, cx: sp.cx },
+         seatCx: sp.seatCx, cx: sp.cx, turnMid: sp.turnMid,
+         cutout: sp.cutout, fps: sp.fps, exposureFrames: sp.exposureFrames, fullTurn: sp.fullTurn },
   };
 }
 
@@ -412,6 +438,9 @@ class Pet {
     this.burst = false;
     this.boost = 0;
     this.tapClock = 0;
+    // The dog starts each live action at its authored neutral endpoint. Cat
+    // motion continues using the original global/tap clocks.
+    this.cutoutClock = 0;
     // What the last render() drew: { rig, index, root, alpha } (hit circles follow the most opaque).
     this.drawn = [];
   }
@@ -451,6 +480,10 @@ class Pet {
     if (pet === this.pet && mode === this.mode) return;
     if (pet !== this.pet) { this.trans = { kind: "puff", t0: this.t, swapped: false, to: { pet, mode } }; return; }
     if (this.rig(pet, mode) === this.rig()) { this.enterMode(mode); return; }
+    if (this.calm && isDogCutout(this.rig()) && isDogCutout(this.rig(pet, mode))) {
+      this.enterMode(mode);
+      return;
+    }
     this.trans = this.planTransition(pet, mode);
   }
   // walk <-> idle plays the painted turn+sit clip; walk <-> type goes through idle; idle <-> type cross-dissolves.
@@ -477,6 +510,9 @@ class Pet {
   enterMode(mode) {
     this.mode = mode;
     this.targetX = null;
+    if (isDogCutout(this.rig())) {
+      this.cutoutClock = 0;
+    }
   }
   poke() {
     const t = this.t;
@@ -547,10 +583,21 @@ class Pet {
   }
 
   // ---- per-bone animation (rig px / radians)
-  boneAnim(rig, b, t) {
+  boneAnim(rig, b, t, cutoutMotion) {
     const o = { r: 0, dx: 0, dy: 0, sx: 1, sy: 1 };
     const a = b.anim;
     if (!a) return o;
+    if (isDogCutout(rig)) {
+      const motion = cutoutMotion || { time: this.cutoutClock, strength: 1 };
+      const sampled = Math.floor(motion.time * rig.d.fps + 1e-8) / rig.d.fps;
+      const phase = 2 * Math.PI * sampled / a.period + a.phase;
+      const strength = this.calm ? 0 : motion.strength;
+      const angle = clamp(Math.sin(phase) * a.amp, a.limits[0], a.limits[1]);
+      // Only the v5 manifest's rotation delta. Layers already contain their
+      // masks/placement; no root bob, rest offset or accelerated tap clock.
+      o.r = Math.abs(angle) < 1e-12 ? 0 : angle * DEG * strength;
+      return o;
+    }
     const wp = this.walkPhase, wb = this.walkBlend, look = this.look;
     switch (a.type) {
       case "root": {
@@ -602,13 +649,13 @@ class Pet {
     return o;
   }
 
-  pose(rig, t) {
+  pose(rig, t, cutoutMotion) {
     const B = rig.bones, mats = new Array(B.length), wb = this.walkBlend;
     const ik = {};
     for (let i = 0; i < B.length; i++) {
       const b = B[i];
       const parent = b.parent >= 0 ? mats[b.parent] : IDENT;
-      const o = this.boneAnim(rig, b, t);
+      const o = this.boneAnim(rig, b, t, cutoutMotion);
       const leg = rig.legs.find((L) => L.up === i);
       if (leg && wb > 0) {
         const tg = rig.legTarget(leg, this.walkPhase);
@@ -641,7 +688,7 @@ class Pet {
     const s = this.scaleFor(rig), W = this.size()[0];
     let jump = 0;
     const dj = this.t - this.jumpStart;
-    if (dj >= 0 && dj < 0.45) jump = -Math.sin((dj / 0.45) * Math.PI) * 24;
+    if (!(isDogCutout(rig) && this.calm) && dj >= 0 && dj < 0.45) jump = -Math.sin((dj / 0.45) * Math.PI) * 24;
     this.flip = this.flipFor(rig);
     return mul(
       [s * pop * squashX * this.flip, 0, 0, s * pop, (x ?? this.x) * W, this.groundY() + jump + dy],
@@ -649,10 +696,10 @@ class Pet {
     );
   }
 
-  drawRig(rig, t, root, alpha = 1) {
+  drawRig(rig, t, root, alpha = 1, cutoutMotion = null) {
     const R = this.R, dpr = this.dpr, cw = R.cv.width, ch = R.cv.height;
     const view = mul([(2 * dpr) / cw, 0, 0, (-2 * dpr) / ch, -1, 1], root);
-    const mats = this.pose(rig, t);
+    const mats = this.pose(rig, t, cutoutMotion);
     this.drawn.push({ rig, index: -1, root, alpha });
     const hide = (this.frozen && this.frozen.hide) || [];
     const eyesAfter = rig.d.eyesAfter || "body";
@@ -779,6 +826,12 @@ class Pet {
     }
     this.boost += ((this.burst ? 1 : 0) - this.boost) * (1 - Math.exp(-dt * 12));
     this.tapClock += dt * (1 + 0.8 * this.boost);
+    if (isDogCutout(this.rig())) {
+      if (this.halt && isDogCutout(this.trans?.clip)) this.trans.t0 += dt;
+      if (!this.trans && !this.halt && !this.calm) {
+        this.cutoutClock += dt;
+      }
+    }
 
     if (!f) {
       if (t > this.blinkAt) { this.blinkStart = t; this.doubleBlink = Math.random() < 0.25; this.blinkAt = t + 2.2 + Math.random() * 4; }
@@ -786,7 +839,8 @@ class Pet {
       if (t > this.nextTilt) { this.tiltStart = t; this.nextTilt = t + 6 + Math.random() * 6; }
     }
 
-    // Walking: the body travels exactly as fast as planted feet move backward.
+    // IK walking derives travel from planted feet; sprite packs provide their
+    // authored (or, for the cutout dog, explicitly estimated) travel speed instead.
     if (f) {
       this.walkPhase = f.walk ?? 0;
       this.walkBlend = this.mode === "walk" ? (f.blend ?? 1) : 0;
@@ -796,13 +850,21 @@ class Pet {
       this.targetX = clamp(this.targetX, m, 1 - m);
       const dx = this.targetX - this.x, want = Math.sign(dx) || this.dir;
       if (want !== this.dir) {
-        // Turn around in place: settle the legs, then flip through a squash.
-        this.walkBlend = Math.max(0, this.walkBlend - dt * MOTION.stopRate);
-        if (this.walkBlend === 0) {
-          const clip = this.rigs[`${this.pet}_trans`];
-          this.trans = clip
-            ? { kind: "uturn", clip, t0: t, swapped: false, to: { pet: this.pet, mode: this.mode } }
-            : { kind: "flip", t0: t, swapped: false, to: { pet: this.pet, mode: this.mode } };
+        const turn = this.rigs[`${this.pet}_turn`];
+        if (isDogCutout(turn) && turn.d.fullTurn) {
+          // The dog has a complete left-to-right action, not the cat's
+          // half-turn mirrored around the front frame. Finish the current
+          // stride before playing it once at its own exposure rate.
+          this.trans = { kind: "uturn", clip: turn, t0: t, swapped: false, to: { pet: this.pet, mode: this.mode } };
+        } else {
+          // Turn around in place: settle the legs, then flip through a squash.
+          this.walkBlend = Math.max(0, this.walkBlend - dt * MOTION.stopRate);
+          if (this.walkBlend === 0) {
+            const clip = this.rigs[`${this.pet}_trans`];
+            this.trans = clip
+              ? { kind: "uturn", clip, t0: t, swapped: false, to: { pet: this.pet, mode: this.mode } }
+              : { kind: "flip", t0: t, swapped: false, to: { pet: this.pet, mode: this.mode } };
+          }
         }
       } else {
         this.walkBlend = Math.min(1, this.walkBlend + dt * MOTION.startRate);
@@ -880,7 +942,8 @@ class Pet {
 
   // Painted clip (turn to the viewer + sit, or its reverse) handing over to the live mesh by a short dissolve.
   renderTransition(tr, t) {
-    const FPS = MOTION.clipFps, X = MOTION.dissolve;
+    if (isDogCutout(tr.clip)) { this.renderCutoutTransition(tr, t); return; }
+    const FPS = clipFps(tr.clip, MOTION.clipFps), X = MOTION.dissolve;
     const e = t - tr.t0;
     if (tr.kind === "fade") {
       const D = MOTION.fade, k = ease(clamp(e / D, 0, 1));
@@ -906,7 +969,7 @@ class Pet {
     }
     if (tr.kind === "totype") { this.renderToType(tr, t, e); return; }
     const clip = tr.clip, n = clip.frames.length, T = n / FPS;
-    if (tr.kind === "uturn") { this.renderUturn(tr, t, e, MOTION.turnFps); return; }
+    if (tr.kind === "uturn") { this.renderUturn(tr, t, e, clipFps(clip, MOTION.turnFps)); return; }
     const mesh = this.rig(tr.to.pet, "idle");
     if (tr.kind === "sit") {
       if (tr.sx == null) { tr.sx = this.x; tr.flip = this.flipFor(this.rig()); }
@@ -959,7 +1022,7 @@ class Pet {
   }
   // Painted in-betweens of the cat reaching for the keyboard, dissolving to/from the two live meshes.
   renderToType(tr, t, e) {
-    const clip = tr.clip, n = clip.frames.length, FPS = MOTION.typeFps, X = MOTION.typeDissolve, T = n / FPS;
+    const clip = tr.clip, n = clip.frames.length, FPS = clipFps(clip, MOTION.typeFps), X = MOTION.typeDissolve, T = n / FPS;
     const idle = this.rig(tr.to.pet, "idle"), type = this.rig(tr.to.pet, "type");
     const [a, b] = tr.fwd ? [idle, type] : [type, idle];
     const flip = this.faceFlip;
@@ -981,9 +1044,83 @@ class Pet {
     }
   }
 
+  // Dog v5 clips share one 900px coordinate system, [460,820] anchor and
+  // head scale with both live rigs. Draw one pose only: no overlapping walk
+  // frames, cross-fade ghosts, midpoint mirror, or whole-root scale ramp.
+  renderCutoutTransition(tr, t) {
+    const clip = tr.clip, walk = this.rig(tr.to.pet, "walk");
+    const fps = clipFps(clip, MOTION.clipFps), n = clip.frames.length, duration = n / fps;
+    const walking = tr.kind === "sit" || tr.kind === "uturn";
+    const W = this.size()[0], margin = this.margin(walk);
+    if (tr.cutoutStart == null) {
+      tr.cutoutStart = this.x;
+      tr.startDir = this.dir;
+      tr.flip = walking ? this.flipFor(walk) : this.faceFlip;
+      tr.phase = frac(this.walkPhase);
+      const blend = walking ? clamp(this.walkBlend, 0, 1) : 0;
+      // Freeze one cadence for both feet and root throughout preparation.
+      // A stopped walk has no remaining stride to advance.
+      tr.phaseRate = walking ? blend / walk.d.walk.period : 0;
+      tr.prepare = walking ? (tr.phase > 1e-8 && tr.phaseRate > 0 ? (1 - tr.phase) / tr.phaseRate : 0) : MOTION.settle;
+      tr.speed = walking ? this.walkSpeedPx(walk) * blend : 0;
+      tr.motion = { time: this.cutoutClock, strength: 1 };
+    }
+    const elapsed = Math.max(0, t - tr.t0);
+    if (!this.calm && elapsed < tr.prepare) {
+      if (walking) {
+        this.x = clamp(tr.cutoutStart + tr.startDir * tr.speed * elapsed / W, margin, 1 - margin);
+        const phase = tr.phase + elapsed * tr.phaseRate;
+        this.drawShadow(walk, 1);
+        this.drawSprite(walk, this.rootMatrixSprite(walk, tr.flip), Math.min(walk.frames.length - 1, Math.floor(phase * walk.frames.length)));
+      } else {
+        // Bring only the small part deltas back to the authored frame-zero
+        // pose before handing over; never fade two silhouettes together.
+        const rig = this.rig();
+        this.drawShadow(rig, 1);
+        this.drawRig(rig, t, this.rootMatrix(rig), 1, { ...tr.motion, strength: 1 - ease(elapsed / tr.prepare) });
+      }
+      return;
+    }
+    if (walking && !this.calm) {
+      this.x = clamp(tr.cutoutStart + tr.startDir * tr.speed * tr.prepare / W, margin, 1 - margin);
+    }
+    const e = elapsed - tr.prepare;
+    if (!this.calm && e < duration) {
+      const index = Math.min(n - 1, Math.floor(Math.max(0, e) * fps));
+      const reverse = tr.kind === "stand" || (tr.kind === "totype" && !tr.fwd);
+      this.drawShadow(clip, 1);
+      this.drawSprite(clip, this.rootMatrixSprite(clip, tr.flip), reverse ? n - 1 - index : index);
+      return;
+    }
+    this.pet = tr.to.pet;
+    if (tr.kind === "uturn") {
+      this.dir = -tr.startDir;
+      this.walkPhase = 0;
+      this.walkBlend = 0;
+    } else {
+      if (tr.kind === "sit") this.faceFlip = tr.flip;
+      if (tr.kind === "stand") {
+        this.dir = tr.flip * walk.d.facing;
+        this.walkPhase = 0;
+        this.walkBlend = 0;
+      }
+      this.enterMode(tr.to.mode);
+    }
+    this.finishTransition();
+    const rig = this.rig();
+    this.drawShadow(rig, 1);
+    if (rig.sprite) this.drawSprite(rig, this.rootMatrix(rig));
+    else this.drawRig(rig, t, this.rootMatrix(rig));
+  }
+
   // Turn around like a real cat: swing the head toward the viewer, then on round to the other side.
   renderUturn(tr, t, e, FPS) {
-    const clip = tr.clip, mid = 6, half = (mid + 1) / FPS, W = this.size()[0], s = this.scaleFor(clip), X = 0.08;
+    const clip = tr.clip;
+    // Each species can reach its front-facing standing pose at a different
+    // frame. Existing cat assets omit this and retain the original index 6.
+    const mid = Number.isInteger(clip.d.turnMid)
+      ? clamp(clip.d.turnMid, 0, clip.frames.length - 1) : Math.min(6, clip.frames.length - 1);
+    const half = (mid + 1) / FPS, W = this.size()[0], s = this.scaleFor(clip), X = 0.08;
     if (tr.f == null) {
       tr.f = this.flipFor(this.rig(tr.to.pet, "walk"));
       tr.x0 = this.x;
@@ -1020,7 +1157,11 @@ class Pet {
   rootMatrixSprite(clip, flip) {
     const s = this.scaleFor(clip), W = this.size()[0];
     this.flip = flip;
-    return mul([s * flip, 0, 0, s, this.x * W, this.groundY()], [1, 0, 0, 1, -clip.d.ground[0], -clip.d.ground[1]]);
+    // Dog clip/part handoffs must also agree during an intentional click hop.
+    // Leave the legacy cat sprite behavior unchanged.
+    const dj = this.t - this.jumpStart;
+    const jump = isDogCutout(clip) && !this.calm && dj >= 0 && dj < 0.45 ? -Math.sin((dj / 0.45) * Math.PI) * 24 : 0;
+    return mul([s * flip, 0, 0, s, this.x * W, this.groundY() + jump], [1, 0, 0, 1, -clip.d.ground[0], -clip.d.ground[1]]);
   }
 
   hit(x, y) {

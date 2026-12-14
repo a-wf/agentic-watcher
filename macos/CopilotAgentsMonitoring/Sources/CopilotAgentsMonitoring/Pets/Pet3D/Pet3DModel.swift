@@ -33,7 +33,7 @@ enum Pet3DSpecies: String, CaseIterable, Hashable, Sendable {
     /// panel to stroll in); the others use the procedural 3D renderer. Keep
     /// in sync with `PET25D_SPECIES` in `Resources/Pet3D/pet-boot.js`.
     var rendersPainted: Bool {
-        self == .cat
+        self == .cat || self == .dog
     }
 }
 

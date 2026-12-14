@@ -400,11 +400,11 @@ final class Pet3DTests: XCTestCase {
         XCTAssertEqual(Pet3DHitTester.decide(point: point, viewSize: panel.size, geometry: nil, now: 10), .noGeometry)
     }
 
-    func testPanelSizeUsesWiderPaintedViewportOnlyForCat() {
+    func testPanelSizeUsesWiderViewportForPaintedSpeciesOnly() {
         let legacySize = CGSize(width: 240, height: 200)
         XCTAssertEqual(Pet3DPlacement.panelSize, legacySize)
         for species in Pet3DSpecies.allCases {
-            let expected = species == .cat ? CGSize(width: 420, height: 220) : legacySize
+            let expected = species.rendersPainted ? CGSize(width: 420, height: 220) : legacySize
             XCTAssertEqual(Pet3DPlacement.panelSize(for: species), expected, species.rawValue)
         }
     }

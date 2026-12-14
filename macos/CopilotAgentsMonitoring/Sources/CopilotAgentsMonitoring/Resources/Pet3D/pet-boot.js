@@ -12,6 +12,19 @@ const PET25D_SPECIES = Object.freeze({
     rigs: rigs.default,
     sprites: { cat_walk: walk.default, cat_trans: trans.default, cat_totype: totype.default },
   })),
+  dog: () => Promise.all([
+    import('./pet25d-dog-rigs.js'),
+    import('./pet25d-dog-walk.js'),
+    import('./pet25d-dog-trans.js'),
+    import('./pet25d-dog-totype.js'),
+  ]).then(([rigs, walk, trans, totype]) => {
+    const turn = walk.default.turn;
+    if (!turn || turn.fullTurn !== true) throw new Error('Missing dog turn action');
+    return {
+      rigs: rigs.default,
+      sprites: { dog_walk: walk.default, dog_turn: turn, dog_trans: trans.default, dog_totype: totype.default },
+    };
+  }),
 });
 
 const species = window.pet3dSpecies;

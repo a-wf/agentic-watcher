@@ -28,6 +28,10 @@ const PARTS = [
   ['trans.js', `${SPECIES}_TRANS`, 'trans', 512 * 1024],
   ['totype.js', `${SPECIES}_TOTYPE`, 'totype', 512 * 1024],
 ];
+// V5 keeps the dog's positioned layers lossless at source resolution and
+// uses lossless 384px flipbooks. Keep these bounded overrides in sync with
+// Pet3DResourceManifest; other species retain their existing caps.
+const DOG_CAPS = { rigs: 2 * 1024 * 1024, walk: 1536 * 1024, trans: 3 * 1024 * 1024, totype: 1536 * 1024 };
 const IMAGE = /^data:image\/webp;base64,[A-Za-z0-9+/]+=*$/;
 
 function fail(message) {
@@ -46,7 +50,8 @@ function checkImages(value, path) {
   }
 }
 
-for (const [file, global, suffix, cap] of PARTS) {
+for (const [file, global, suffix, defaultCap] of PARTS) {
+  const cap = species === 'dog' ? DOG_CAPS[suffix] : defaultCap;
   const text = readFileSync(join(source, file), 'utf8').trim();
   const prefix = `window.${global} = `;
   if (!text.startsWith(prefix) || !text.endsWith(';')) fail(`${file}: expected "${prefix}{...};"`);

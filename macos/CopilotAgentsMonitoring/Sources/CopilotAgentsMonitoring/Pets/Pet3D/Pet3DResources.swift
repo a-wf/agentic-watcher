@@ -47,6 +47,20 @@ enum Pet3DResourceManifest {
         Pet3DResourceFile(
             path: "pet25d-cat-totype.js", mimeType: "text/javascript; charset=utf-8", maxBytes: 512 * 1024, sha256: nil
         ),
+        // Rebound v5 raster-cutout dog (pet2-5/build_dog_atlas_runtime.py,
+        // then scripts/import-pet25d-assets.mjs). Turn is nested in walk.
+        Pet3DResourceFile(
+            path: "pet25d-dog-rigs.js", mimeType: "text/javascript; charset=utf-8", maxBytes: 2 * 1024 * 1024, sha256: nil
+        ),
+        Pet3DResourceFile(
+            path: "pet25d-dog-walk.js", mimeType: "text/javascript; charset=utf-8", maxBytes: 1536 * 1024, sha256: nil
+        ),
+        Pet3DResourceFile(
+            path: "pet25d-dog-trans.js", mimeType: "text/javascript; charset=utf-8", maxBytes: 3 * 1024 * 1024, sha256: nil
+        ),
+        Pet3DResourceFile(
+            path: "pet25d-dog-totype.js", mimeType: "text/javascript; charset=utf-8", maxBytes: 1536 * 1024, sha256: nil
+        ),
         Pet3DResourceFile(
             path: "vendor/three.module.js", mimeType: "text/javascript; charset=utf-8", maxBytes: 2 * 1024 * 1024,
             sha256: "104f56145899722094556490d787aae0617cc2fc3382f31df02d724ea1aee341"
@@ -57,7 +71,9 @@ enum Pet3DResourceManifest {
         ),
     ]
 
-    static let totalMaxBytes = 8 * 1024 * 1024
+    // Includes the v5 dog's lossless layers/flipbooks; individual files remain
+    // bounded above and third-party pins are unchanged.
+    static let totalMaxBytes = 12 * 1024 * 1024
 
     /// The allowlisted file for a raw, still percent-encoded URL path ("/x"
     /// form, e.g. `URLComponents.percentEncodedPath`; never the decoded

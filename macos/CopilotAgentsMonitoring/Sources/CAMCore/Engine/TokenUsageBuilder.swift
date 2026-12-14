@@ -123,28 +123,35 @@ struct TokenUsageBuilder {
         var byModel: [ModelKey: TokenCounts] = [:]
         var modelCosts: [ModelKey: CostEstimate] = [:]
         var sessions: [String: SessionAccumulator] = [:]
-        var daily: [Date: (tokens: Int64, calls: Int64)] = [:]
+        var daily: [Date: (tokens: Int64, calls: Int64, cost: CostEstimate)] = [:]
         var trendBuckets: [Date: Int64] = [:]
 
         for row in rows {
             let rowDay = day(of: row.quarter)
             let tokens = row.counts.displayedTokens
-            var dayEntry = daily[rowDay] ?? (0, 0)
+            let inRequestedPeriod = inPeriod(row.quarter)
+            let inHeatmap = rowDay >= heatmapStart && rowDay <= today
+            // Price each canonical stored row once, then reuse that result
+            // for the selected-period totals and the fixed heatmap window.
+            // Observer previews and other diagnostic sources never enter
+            // this accounting path.
+            let rowCost = inRequestedPeriod || inHeatmap ? pricer.cost(row) : CostEstimate()
+            var dayEntry = daily[rowDay] ?? (0, 0, CostEstimate())
             dayEntry.tokens = TokenStat.saturatingAdd(dayEntry.tokens, tokens)
             dayEntry.calls = TokenStat.saturatingAdd(dayEntry.calls, row.counts.calls)
+            if inHeatmap { dayEntry.cost.merge(rowCost) }
             daily[rowDay] = dayEntry
 
-            guard inPeriod(row.quarter) else { continue }
+            guard inRequestedPeriod else { continue }
             totals.merge(row.counts)
             let key = ModelKey(provider: row.provider, model: row.model)
-            let cost = pricer.cost(row)
             byModel[key, default: TokenCounts()].merge(row.counts)
-            modelCosts[key, default: CostEstimate()].merge(cost)
+            modelCosts[key, default: CostEstimate()].merge(rowCost)
             var session = sessions[row.sessionKey] ?? SessionAccumulator()
             session.counts.merge(row.counts)
             session.byModel[key, default: TokenCounts()].merge(row.counts)
-            if includeSessionLookup { session.modelCosts[key, default: CostEstimate()].merge(cost) }
-            session.cost.merge(cost)
+            if includeSessionLookup { session.modelCosts[key, default: CostEstimate()].merge(rowCost) }
+            session.cost.merge(rowCost)
             if let latest = row.latestAt, session.latest.map({ latest > $0 }) ?? true { session.latest = latest }
             sessions[row.sessionKey] = session
 
@@ -219,7 +226,8 @@ struct TokenUsageBuilder {
 
         // Heatmap: fixed window ending today.
         let heatmap = days(from: heatmapStart, through: today).map { date in
-            TokenDayPoint(day: date, tokens: daily[date]?.tokens ?? 0, calls: daily[date]?.calls ?? 0)
+            TokenDayPoint(day: date, tokens: daily[date]?.tokens ?? 0, calls: daily[date]?.calls ?? 0,
+                          cost: daily[date]?.cost ?? CostEstimate())
         }
 
         // Trend for the period.

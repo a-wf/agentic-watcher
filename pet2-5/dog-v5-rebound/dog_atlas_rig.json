@@ -1,0 +1,1537 @@
+{
+  "schema": "pet25d-dog-atlas-rig-v5-rebound",
+  "canvas": {
+    "width": 900,
+    "height": 900,
+    "groundY": 820,
+    "origin": "top-left"
+  },
+  "components": "assets/components",
+  "poses": {
+    "idle": [
+      {
+        "name": "tail",
+        "asset": "tail",
+        "pivotPx": [
+          40,
+          300
+        ],
+        "worldPivot": [
+          612,
+          654
+        ],
+        "scale": 0.61,
+        "clockwiseDeg": 5,
+        "z": 0,
+        "layer": "layers/idle/tail.png"
+      },
+      {
+        "name": "far",
+        "asset": "hindleg_L",
+        "pivotPx": [
+          95,
+          569
+        ],
+        "worldPivot": [
+          351,
+          793
+        ],
+        "scale": 0.54,
+        "clockwiseDeg": 0,
+        "z": 10,
+        "mask": "masks/idle_far.png",
+        "keepPolygon": [
+          [
+            0,
+            419
+          ],
+          [
+            290,
+            419
+          ],
+          [
+            290,
+            570
+          ],
+          [
+            0,
+            570
+          ]
+        ],
+        "featherPx": 10,
+        "layer": "layers/idle/far.png"
+      },
+      {
+        "name": "far_fold",
+        "asset": "hindleg_L",
+        "pivotPx": [
+          110,
+          304
+        ],
+        "worldPivot": [
+          370,
+          694
+        ],
+        "scale": 0.87,
+        "clockwiseDeg": -15,
+        "z": 20,
+        "mask": "masks/idle_far_fold.png",
+        "keepPolygon": [
+          [
+            62,
+            188
+          ],
+          [
+            70,
+            218
+          ],
+          [
+            190,
+            257
+          ],
+          [
+            290,
+            253
+          ],
+          [
+            290,
+            378
+          ],
+          [
+            177,
+            406
+          ],
+          [
+            135,
+            402
+          ],
+          [
+            99,
+            383
+          ],
+          [
+            0,
+            368
+          ],
+          [
+            29,
+            290
+          ]
+        ],
+        "featherPx": 3,
+        "layer": "layers/idle/far_fold.png"
+      },
+      {
+        "name": "near_toes",
+        "asset": "hindleg_R",
+        "pivotPx": [
+          193,
+          590
+        ],
+        "worldPivot": [
+          554,
+          805
+        ],
+        "scale": 0.54,
+        "clockwiseDeg": 0,
+        "z": 30,
+        "mask": "masks/idle_near_toes.png",
+        "keepPolygon": [
+          [
+            0,
+            358
+          ],
+          [
+            292,
+            358
+          ],
+          [
+            292,
+            590
+          ],
+          [
+            0,
+            590
+          ]
+        ],
+        "featherPx": 12,
+        "layer": "layers/idle/near_toes.png"
+      },
+      {
+        "name": "body",
+        "asset": "body",
+        "pivotPx": [
+          390,
+          460
+        ],
+        "worldPivot": [
+          506,
+          590
+        ],
+        "scale": 0.64,
+        "clockwiseDeg": 17,
+        "z": 40,
+        "mask": "masks/idle_body.png",
+        "keepPolygon": [
+          [
+            0,
+            0
+          ],
+          [
+            751,
+            0
+          ],
+          [
+            751,
+            449
+          ],
+          [
+            572,
+            658
+          ],
+          [
+            482,
+            737
+          ],
+          [
+            0,
+            737
+          ]
+        ],
+        "featherPx": 7,
+        "layer": "layers/idle/body.png"
+      },
+      {
+        "name": "haunch",
+        "asset": "hindleg_R",
+        "pivotPx": [
+          146,
+          146
+        ],
+        "worldPivot": [
+          605,
+          689
+        ],
+        "scale": 0.68,
+        "clockwiseDeg": 186,
+        "z": 50,
+        "mask": "masks/idle_haunch.png",
+        "keepPolygon": [
+          [
+            0,
+            0
+          ],
+          [
+            292,
+            0
+          ],
+          [
+            292,
+            313
+          ],
+          [
+            163,
+            313
+          ],
+          [
+            63,
+            265
+          ],
+          [
+            0,
+            180
+          ]
+        ],
+        "featherPx": 16,
+        "layer": "layers/idle/haunch.png"
+      },
+      {
+        "name": "foreleg_L",
+        "asset": "foreleg_L",
+        "pivotPx": [
+          110,
+          160
+        ],
+        "worldPivot": [
+          339,
+          566
+        ],
+        "scale": 0.57,
+        "clockwiseDeg": 6,
+        "z": 60,
+        "mask": "masks/idle_foreleg_L.png",
+        "keepPolygon": [
+          [
+            0,
+            129
+          ],
+          [
+            115,
+            155
+          ],
+          [
+            196,
+            193
+          ],
+          [
+            210,
+            291
+          ],
+          [
+            230,
+            375
+          ],
+          [
+            230,
+            611
+          ],
+          [
+            0,
+            611
+          ]
+        ],
+        "featherPx": 19,
+        "layer": "layers/idle/foreleg_L.png"
+      },
+      {
+        "name": "foreleg_R",
+        "asset": "foreleg_R",
+        "pivotPx": [
+          116,
+          160
+        ],
+        "worldPivot": [
+          494,
+          560
+        ],
+        "scale": 0.58,
+        "clockwiseDeg": 2,
+        "z": 70,
+        "mask": "masks/idle_foreleg_R.png",
+        "keepPolygon": [
+          [
+            0,
+            198
+          ],
+          [
+            98,
+            162
+          ],
+          [
+            232,
+            99
+          ],
+          [
+            232,
+            610
+          ],
+          [
+            0,
+            610
+          ]
+        ],
+        "featherPx": 16,
+        "layer": "layers/idle/foreleg_R.png"
+      },
+      {
+        "name": "head",
+        "asset": "head",
+        "pivotPx": [
+          311,
+          540
+        ],
+        "worldPivot": [
+          406,
+          497.0
+        ],
+        "scale": 0.68,
+        "clockwiseDeg": 0,
+        "z": 80,
+        "layer": "layers/idle/head.png"
+      }
+    ],
+    "type": [
+      {
+        "name": "tail",
+        "asset": "tail",
+        "pivotPx": [
+          40,
+          300
+        ],
+        "worldPivot": [
+          612,
+          564
+        ],
+        "scale": 0.61,
+        "clockwiseDeg": 5,
+        "z": 0,
+        "layer": "layers/type/tail.png"
+      },
+      {
+        "name": "far",
+        "asset": "hindleg_L",
+        "pivotPx": [
+          95,
+          569
+        ],
+        "worldPivot": [
+          351,
+          703
+        ],
+        "scale": 0.54,
+        "clockwiseDeg": 0,
+        "z": 10,
+        "mask": "masks/type_far.png",
+        "keepPolygon": [
+          [
+            0,
+            419
+          ],
+          [
+            290,
+            419
+          ],
+          [
+            290,
+            570
+          ],
+          [
+            0,
+            570
+          ]
+        ],
+        "featherPx": 10,
+        "layer": "layers/type/far.png"
+      },
+      {
+        "name": "far_fold",
+        "asset": "hindleg_L",
+        "pivotPx": [
+          110,
+          304
+        ],
+        "worldPivot": [
+          370,
+          604
+        ],
+        "scale": 0.87,
+        "clockwiseDeg": -15,
+        "z": 20,
+        "mask": "masks/type_far_fold.png",
+        "keepPolygon": [
+          [
+            0,
+            117
+          ],
+          [
+            70,
+            218
+          ],
+          [
+            190,
+            257
+          ],
+          [
+            290,
+            253
+          ],
+          [
+            290,
+            378
+          ],
+          [
+            177,
+            406
+          ],
+          [
+            135,
+            402
+          ],
+          [
+            99,
+            383
+          ],
+          [
+            0,
+            368
+          ],
+          [
+            0,
+            300
+          ]
+        ],
+        "featherPx": 3,
+        "layer": "layers/type/far_fold.png"
+      },
+      {
+        "name": "near_toes",
+        "asset": "hindleg_R",
+        "pivotPx": [
+          193,
+          590
+        ],
+        "worldPivot": [
+          554,
+          715
+        ],
+        "scale": 0.54,
+        "clockwiseDeg": 0,
+        "z": 30,
+        "mask": "masks/type_near_toes.png",
+        "keepPolygon": [
+          [
+            0,
+            358
+          ],
+          [
+            292,
+            358
+          ],
+          [
+            292,
+            590
+          ],
+          [
+            0,
+            590
+          ]
+        ],
+        "featherPx": 12,
+        "layer": "layers/type/near_toes.png"
+      },
+      {
+        "name": "body",
+        "asset": "body",
+        "pivotPx": [
+          390,
+          460
+        ],
+        "worldPivot": [
+          506,
+          500
+        ],
+        "scale": 0.64,
+        "clockwiseDeg": 17,
+        "z": 40,
+        "mask": "masks/type_body.png",
+        "keepPolygon": [
+          [
+            0,
+            0
+          ],
+          [
+            751,
+            0
+          ],
+          [
+            751,
+            449
+          ],
+          [
+            572,
+            658
+          ],
+          [
+            482,
+            737
+          ],
+          [
+            0,
+            737
+          ]
+        ],
+        "featherPx": 7,
+        "layer": "layers/type/body.png"
+      },
+      {
+        "name": "haunch",
+        "asset": "hindleg_R",
+        "pivotPx": [
+          146,
+          146
+        ],
+        "worldPivot": [
+          605,
+          599
+        ],
+        "scale": 0.68,
+        "clockwiseDeg": 186,
+        "z": 50,
+        "mask": "masks/type_haunch.png",
+        "keepPolygon": [
+          [
+            0,
+            0
+          ],
+          [
+            292,
+            0
+          ],
+          [
+            292,
+            313
+          ],
+          [
+            163,
+            313
+          ],
+          [
+            63,
+            265
+          ],
+          [
+            0,
+            180
+          ]
+        ],
+        "featherPx": 16,
+        "layer": "layers/type/haunch.png"
+      },
+      {
+        "name": "keyboard",
+        "asset": "keyboard",
+        "pivotPx": [
+          0,
+          0
+        ],
+        "worldPivot": [
+          220,
+          674
+        ],
+        "scale": 0.51,
+        "clockwiseDeg": 0,
+        "z": 60,
+        "layer": "layers/type/keyboard.png"
+      },
+      {
+        "name": "mouse",
+        "asset": "mouse",
+        "pivotPx": [
+          0,
+          0
+        ],
+        "worldPivot": [
+          96,
+          673
+        ],
+        "scale": 0.56,
+        "clockwiseDeg": 0,
+        "z": 70,
+        "layer": "layers/type/mouse.png"
+      },
+      {
+        "name": "foreleg_L",
+        "asset": "foreleg_L",
+        "pivotPx": [
+          110,
+          160
+        ],
+        "worldPivot": [
+          306,
+          480
+        ],
+        "scale": 0.6,
+        "clockwiseDeg": 34,
+        "z": 80,
+        "mask": "masks/type_foreleg_L.png",
+        "keepPolygon": [
+          [
+            0,
+            129
+          ],
+          [
+            115,
+            155
+          ],
+          [
+            196,
+            193
+          ],
+          [
+            210,
+            291
+          ],
+          [
+            230,
+            375
+          ],
+          [
+            230,
+            611
+          ],
+          [
+            0,
+            611
+          ]
+        ],
+        "featherPx": 19,
+        "layer": "layers/type/foreleg_L.png"
+      },
+      {
+        "name": "foreleg_R",
+        "asset": "foreleg_R",
+        "pivotPx": [
+          116,
+          160
+        ],
+        "worldPivot": [
+          494,
+          445
+        ],
+        "scale": 0.58,
+        "clockwiseDeg": 2,
+        "z": 90,
+        "mask": "masks/type_foreleg_R.png",
+        "keepPolygon": [
+          [
+            0,
+            198
+          ],
+          [
+            98,
+            162
+          ],
+          [
+            232,
+            99
+          ],
+          [
+            232,
+            610
+          ],
+          [
+            0,
+            610
+          ]
+        ],
+        "featherPx": 16,
+        "layer": "layers/type/foreleg_R.png"
+      },
+      {
+        "name": "head",
+        "asset": "head",
+        "pivotPx": [
+          311,
+          540
+        ],
+        "worldPivot": [
+          406,
+          443.0
+        ],
+        "scale": 0.68,
+        "clockwiseDeg": 0,
+        "z": 100,
+        "layer": "layers/type/head.png"
+      }
+    ]
+  },
+  "sources": {
+    "componentAtlas": {
+      "filename": "Gemini_Generated_Image_nyera2nyera2nyer.jpeg",
+      "sha256": "493171209864cb703ffb762bd28328c7b5d36fe96bee5d403f4bee14b7ef3ede"
+    },
+    "originalIdentity": {
+      "filename": "Gemini_Generated_Image_ripnsjripnsjripn (5).png",
+      "sha256": "5029e9eb7013224083e4f0c096042ece47cdcdb8298d9fc506f98a495d1c970b"
+    },
+    "walkSheet": {
+      "filename": "Gemini_Generated_Image_18p5ky18p5ky18p5.jpeg",
+      "sha256": "5ad030f508f7ef0a4410cf9fbcc7660f8a0c70fddbc4fd14c35f230e738916ab"
+    },
+    "turnSheet": {
+      "filename": "Gemini_Generated_Image_vciu2fvciu2fvciu.jpeg",
+      "sha256": "938d0177f53f95835e7425c598176120e29860b635d212533d593fb7f4d762e6"
+    }
+  },
+  "poseScaleNormalization": {
+    "appliesTo": [
+      "AN_Dog2D_Walk",
+      "AN_Dog2D_Turn"
+    ],
+    "canonicalSilhouetteHeightPx": 640,
+    "perSourceFrameDisplayScaleMultiplier": {
+      "walk": [
+        1.2950316169828364,
+        1.2950316169828364,
+        1.2950316169828364,
+        1.2950316169828364,
+        1.2845878136200715,
+        1.2897885739991002,
+        1.2897885739991002,
+        1.2897885739991002
+      ],
+      "turn": [
+        1.2950316169828364,
+        1.2347975882859603,
+        1.23003003003003,
+        1.2347975882859603,
+        1.2396022481625593,
+        1.2897885739991002
+      ]
+    },
+    "commonCanvasPx": [
+      900,
+      900
+    ],
+    "commonGroundY": 820,
+    "commonSilhouetteCenterX": 460.0,
+    "registrationRule": "uniform per-frame scale; center each source silhouette at x=460 and bottom-align to y=820",
+    "sourceSpriteFilesUnmodified": true,
+    "perFrameRegistrationMatrices": {
+      "walk": [
+        [
+          [
+            2.601625919342041,
+            0.0,
+            -46.01626205444336
+          ],
+          [
+            0.0,
+            2.601625919342041,
+            -12.520325660705566
+          ]
+        ],
+        [
+          [
+            2.601625919342041,
+            0.0,
+            -39.5121955871582
+          ],
+          [
+            0.0,
+            2.601625919342041,
+            -12.520325660705566
+          ]
+        ],
+        [
+          [
+            2.601625919342041,
+            0.0,
+            -38.21138381958008
+          ],
+          [
+            0.0,
+            2.601625919342041,
+            -12.520325660705566
+          ]
+        ],
+        [
+          [
+            2.601625919342041,
+            0.0,
+            -36.91056823730469
+          ],
+          [
+            0.0,
+            2.601625919342041,
+            -12.520325660705566
+          ]
+        ],
+        [
+          [
+            2.5806450843811035,
+            0.0,
+            -41.935482025146484
+          ],
+          [
+            0.0,
+            2.5806450843811035,
+            -5.806451797485352
+          ]
+        ],
+        [
+          [
+            2.591093063354492,
+            0.0,
+            -38.785423278808594
+          ],
+          [
+            0.0,
+            2.591093063354492,
+            -9.149797439575195
+          ]
+        ],
+        [
+          [
+            2.591093063354492,
+            0.0,
+            -45.26315689086914
+          ],
+          [
+            0.0,
+            2.591093063354492,
+            -9.149797439575195
+          ]
+        ],
+        [
+          [
+            2.591093063354492,
+            0.0,
+            -40.080970764160156
+          ],
+          [
+            0.0,
+            2.591093063354492,
+            -9.149797439575195
+          ]
+        ]
+      ],
+      "turn": [
+        [
+          [
+            2.601625919342041,
+            0.0,
+            -126.95175170898438
+          ],
+          [
+            0.0,
+            2.601625919342041,
+            -12.520325660705566
+          ]
+        ],
+        [
+          [
+            2.4806201457977295,
+            0.0,
+            -74.33527374267578
+          ],
+          [
+            0.0,
+            2.4806201457977295,
+            26.201549530029297
+          ]
+        ],
+        [
+          [
+            2.4710423946380615,
+            0.0,
+            -82.4985122680664
+          ],
+          [
+            0.0,
+            2.4710423946380615,
+            29.266408920288086
+          ]
+        ],
+        [
+          [
+            2.4806201457977295,
+            0.0,
+            -117.98224639892578
+          ],
+          [
+            0.0,
+            2.4806201457977295,
+            26.201549530029297
+          ]
+        ],
+        [
+          [
+            2.490272283554077,
+            0.0,
+            -120.67240905761719
+          ],
+          [
+            0.0,
+            2.490272283554077,
+            23.11284065246582
+          ]
+        ],
+        [
+          [
+            2.591093063354492,
+            0.0,
+            -120.40486145019531
+          ],
+          [
+            0.0,
+            2.591093063354492,
+            -9.149797439575195
+          ]
+        ]
+      ]
+    }
+  },
+  "sourcePolicy": "User atlas keyed components from v1, unmodified walk and turn sprites and registration from v4; originalIdentity for comparison only.",
+  "revision": "atlas-rig-v5-rebound",
+  "rest": {
+    "origin": [
+      0,
+      0
+    ],
+    "scale": 1,
+    "rotationDeg": 0,
+    "translation": [
+      0,
+      0
+    ],
+    "pretransformed": true,
+    "pivotField": "worldPivot",
+    "drawOrder": "ascending z"
+  },
+  "planes": {
+    "idleForefeetY": 820,
+    "typeSeatOffsetY": -90,
+    "keyboardOrigin": [
+      220,
+      674
+    ],
+    "mouseOrigin": [
+      96,
+      673
+    ],
+    "clipPropsToGround": false
+  },
+  "actions": {
+    "AN_Dog2D_Idle_BreatheTail": {
+      "fps": 24,
+      "frames": [
+        1,
+        48
+      ],
+      "loop": true,
+      "neutral": "idle.png",
+      "motion": {
+        "rootBobPx": 0,
+        "formula": "amplitudeDeg * sin(2*pi*t/periodSec + phaseRad)",
+        "layers": {
+          "tail": {
+            "pivot": [
+              612,
+              654
+            ],
+            "amplitudeDeg": 3.5,
+            "limitsDeg": [
+              -3.5,
+              3.5
+            ],
+            "restDeg": 0,
+            "periodSec": 2,
+            "phaseRad": 0
+          },
+          "far": {
+            "pivot": [
+              351,
+              793
+            ],
+            "amplitudeDeg": 0,
+            "limitsDeg": [
+              0,
+              0
+            ],
+            "restDeg": 0,
+            "periodSec": 2,
+            "phaseRad": 0
+          },
+          "far_fold": {
+            "pivot": [
+              370,
+              694
+            ],
+            "amplitudeDeg": 0,
+            "limitsDeg": [
+              0,
+              0
+            ],
+            "restDeg": 0,
+            "periodSec": 2,
+            "phaseRad": 0
+          },
+          "near_toes": {
+            "pivot": [
+              554,
+              805
+            ],
+            "amplitudeDeg": 0,
+            "limitsDeg": [
+              0,
+              0
+            ],
+            "restDeg": 0,
+            "periodSec": 2,
+            "phaseRad": 0
+          },
+          "body": {
+            "pivot": [
+              506,
+              590
+            ],
+            "amplitudeDeg": 0,
+            "limitsDeg": [
+              0,
+              0
+            ],
+            "restDeg": 0,
+            "periodSec": 2,
+            "phaseRad": 0
+          },
+          "haunch": {
+            "pivot": [
+              605,
+              689
+            ],
+            "amplitudeDeg": 0,
+            "limitsDeg": [
+              0,
+              0
+            ],
+            "restDeg": 0,
+            "periodSec": 2,
+            "phaseRad": 0
+          },
+          "foreleg_L": {
+            "pivot": [
+              339,
+              566
+            ],
+            "amplitudeDeg": 0,
+            "limitsDeg": [
+              0,
+              0
+            ],
+            "restDeg": 0,
+            "periodSec": 1,
+            "phaseRad": 0
+          },
+          "foreleg_R": {
+            "pivot": [
+              494,
+              560
+            ],
+            "amplitudeDeg": 0,
+            "limitsDeg": [
+              0,
+              0
+            ],
+            "restDeg": 0,
+            "periodSec": 1,
+            "phaseRad": 3.141592653589793
+          },
+          "head": {
+            "pivot": [
+              406,
+              497.0
+            ],
+            "amplitudeDeg": 0.6,
+            "limitsDeg": [
+              -0.6,
+              0.6
+            ],
+            "restDeg": 0,
+            "periodSec": 2,
+            "phaseRad": 0
+          }
+        }
+      }
+    },
+    "AN_Dog2D_Type": {
+      "fps": 24,
+      "frames": [
+        1,
+        48
+      ],
+      "loop": true,
+      "neutral": "type.png",
+      "motion": {
+        "rootBobPx": 0,
+        "formula": "amplitudeDeg * sin(2*pi*t/periodSec + phaseRad)",
+        "layers": {
+          "tail": {
+            "pivot": [
+              612,
+              564
+            ],
+            "amplitudeDeg": 2.5,
+            "limitsDeg": [
+              -2.5,
+              2.5
+            ],
+            "restDeg": 0,
+            "periodSec": 2,
+            "phaseRad": 0
+          },
+          "far": {
+            "pivot": [
+              351,
+              703
+            ],
+            "amplitudeDeg": 0,
+            "limitsDeg": [
+              0,
+              0
+            ],
+            "restDeg": 0,
+            "periodSec": 2,
+            "phaseRad": 0
+          },
+          "far_fold": {
+            "pivot": [
+              370,
+              604
+            ],
+            "amplitudeDeg": 0,
+            "limitsDeg": [
+              0,
+              0
+            ],
+            "restDeg": 0,
+            "periodSec": 2,
+            "phaseRad": 0
+          },
+          "near_toes": {
+            "pivot": [
+              554,
+              715
+            ],
+            "amplitudeDeg": 0,
+            "limitsDeg": [
+              0,
+              0
+            ],
+            "restDeg": 0,
+            "periodSec": 2,
+            "phaseRad": 0
+          },
+          "body": {
+            "pivot": [
+              506,
+              500
+            ],
+            "amplitudeDeg": 0,
+            "limitsDeg": [
+              0,
+              0
+            ],
+            "restDeg": 0,
+            "periodSec": 2,
+            "phaseRad": 0
+          },
+          "haunch": {
+            "pivot": [
+              605,
+              599
+            ],
+            "amplitudeDeg": 0,
+            "limitsDeg": [
+              0,
+              0
+            ],
+            "restDeg": 0,
+            "periodSec": 2,
+            "phaseRad": 0
+          },
+          "keyboard": {
+            "pivot": [
+              220,
+              674
+            ],
+            "amplitudeDeg": 0,
+            "limitsDeg": [
+              0,
+              0
+            ],
+            "restDeg": 0,
+            "periodSec": 2,
+            "phaseRad": 0
+          },
+          "mouse": {
+            "pivot": [
+              96,
+              673
+            ],
+            "amplitudeDeg": 0,
+            "limitsDeg": [
+              0,
+              0
+            ],
+            "restDeg": 0,
+            "periodSec": 2,
+            "phaseRad": 0
+          },
+          "foreleg_L": {
+            "pivot": [
+              306,
+              480
+            ],
+            "amplitudeDeg": 0.85,
+            "limitsDeg": [
+              -0.85,
+              0.85
+            ],
+            "restDeg": 0,
+            "periodSec": 1,
+            "phaseRad": 0
+          },
+          "foreleg_R": {
+            "pivot": [
+              494,
+              445
+            ],
+            "amplitudeDeg": 1.1,
+            "limitsDeg": [
+              -1.1,
+              1.1
+            ],
+            "restDeg": 0,
+            "periodSec": 1,
+            "phaseRad": 3.141592653589793
+          },
+          "head": {
+            "pivot": [
+              406,
+              443.0
+            ],
+            "amplitudeDeg": 0.4,
+            "limitsDeg": [
+              -0.4,
+              0.4
+            ],
+            "restDeg": 0,
+            "periodSec": 2,
+            "phaseRad": 0
+          }
+        }
+      }
+    },
+    "AN_Dog2D_Walk": {
+      "fps": 24,
+      "frames": [
+        1,
+        24
+      ],
+      "loop": true,
+      "exposureFrames": 3,
+      "sourceSpriteCount": 8,
+      "sprites": [
+        "assets/walk/frame_00.png",
+        "assets/walk/frame_01.png",
+        "assets/walk/frame_02.png",
+        "assets/walk/frame_03.png",
+        "assets/walk/frame_04.png",
+        "assets/walk/frame_05.png",
+        "assets/walk/frame_06.png",
+        "assets/walk/frame_07.png"
+      ]
+    },
+    "AN_Dog2D_Turn": {
+      "fps": 24,
+      "frames": [
+        1,
+        24
+      ],
+      "loop": false,
+      "exposureFrames": 4,
+      "sourceSpriteCount": 6,
+      "sprites": [
+        "assets/turn/frame_00.png",
+        "assets/turn/frame_01.png",
+        "assets/turn/frame_02.png",
+        "assets/turn/frame_03.png",
+        "assets/turn/frame_04.png",
+        "assets/turn/frame_05.png"
+      ]
+    },
+    "AN_Dog2D_WalkToSit": {
+      "fps": 24,
+      "frames": [
+        1,
+        32
+      ],
+      "loop": false,
+      "reversible": true,
+      "sequence": [
+        "assets/transitions/walk_to_sit/frame_00.png",
+        "assets/transitions/walk_to_sit/frame_01.png",
+        "assets/transitions/walk_to_sit/frame_02.png",
+        "assets/transitions/walk_to_sit/frame_03.png",
+        "assets/transitions/walk_to_sit/frame_04.png",
+        "assets/transitions/walk_to_sit/frame_05.png",
+        "assets/transitions/walk_to_sit/frame_06.png",
+        "assets/transitions/walk_to_sit/frame_07.png",
+        "assets/transitions/walk_to_sit/frame_08.png",
+        "assets/transitions/walk_to_sit/frame_09.png",
+        "assets/transitions/walk_to_sit/frame_10.png",
+        "assets/transitions/walk_to_sit/frame_11.png",
+        "assets/transitions/walk_to_sit/frame_12.png",
+        "assets/transitions/walk_to_sit/frame_13.png",
+        "assets/transitions/walk_to_sit/frame_14.png",
+        "assets/transitions/walk_to_sit/frame_15.png",
+        "assets/transitions/walk_to_sit/frame_16.png",
+        "assets/transitions/walk_to_sit/frame_17.png",
+        "assets/transitions/walk_to_sit/frame_18.png",
+        "assets/transitions/walk_to_sit/frame_19.png",
+        "assets/transitions/walk_to_sit/frame_20.png",
+        "assets/transitions/walk_to_sit/frame_21.png",
+        "assets/transitions/walk_to_sit/frame_22.png",
+        "assets/transitions/walk_to_sit/frame_23.png",
+        "assets/transitions/walk_to_sit/frame_24.png",
+        "assets/transitions/walk_to_sit/frame_25.png",
+        "assets/transitions/walk_to_sit/frame_26.png",
+        "assets/transitions/walk_to_sit/frame_27.png",
+        "assets/transitions/walk_to_sit/frame_28.png",
+        "assets/transitions/walk_to_sit/frame_29.png",
+        "assets/transitions/walk_to_sit/frame_30.png",
+        "assets/transitions/walk_to_sit/frame_31.png"
+      ],
+      "wholeFrameSequence": "assets/transitions/walk_to_sit/frame_XX.png",
+      "sourceState": "AN_Dog2D_Walk",
+      "targetState": "AN_Dog2D_Idle_BreatheTail"
+    },
+    "AN_Dog2D_IdleToType": {
+      "fps": 24,
+      "frames": [
+        1,
+        12
+      ],
+      "loop": false,
+      "reversible": true,
+      "sequence": [
+        "assets/transitions/idle_to_type/frame_00.png",
+        "assets/transitions/idle_to_type/frame_01.png",
+        "assets/transitions/idle_to_type/frame_02.png",
+        "assets/transitions/idle_to_type/frame_03.png",
+        "assets/transitions/idle_to_type/frame_04.png",
+        "assets/transitions/idle_to_type/frame_05.png",
+        "assets/transitions/idle_to_type/frame_06.png",
+        "assets/transitions/idle_to_type/frame_07.png",
+        "assets/transitions/idle_to_type/frame_08.png",
+        "assets/transitions/idle_to_type/frame_09.png",
+        "assets/transitions/idle_to_type/frame_10.png",
+        "assets/transitions/idle_to_type/frame_11.png"
+      ],
+      "wholeFrameSequence": "assets/transitions/idle_to_type/frame_XX.png",
+      "sourceState": "AN_Dog2D_Idle_BreatheTail",
+      "targetState": "AN_Dog2D_Type"
+    }
+  },
+  "walkEntry": {
+    "registeredSprites": [
+      [
+        "walk",
+        0
+      ],
+      [
+        "turn",
+        0
+      ],
+      [
+        "turn",
+        1
+      ],
+      [
+        "turn",
+        2
+      ]
+    ],
+    "exposureFrames": 3,
+    "componentStartIndex": 12
+  },
+  "sha256": {
+    "assets/components/body.png": "c3c030c534104bdc18c876bf558d800c9defa6968c4c8e052beceaf650faab1e",
+    "assets/components/foreleg_L.png": "b29c7af47e60108fbf7e5ca1002f4a51da24d8e2f4b6f8a8df85e84f99ef2e5e",
+    "assets/components/foreleg_R.png": "96fde636e09dca70aa1882d16f5f65f1bbfc3510d75296f2e272e78c8632db72",
+    "assets/components/head.png": "78a535a5a627e1ea733f1dfaaa39a7ef15c2ca84314ff1b35087f8f0d062ab52",
+    "assets/components/hindleg_L.png": "8b102c0f7b214f223f4f3a38c864715de851011030ce3b8463bee6e7f2967b01",
+    "assets/components/hindleg_R.png": "87a17835b836ea96bea3bf744264e51fb00aea0b08e34dfd264955ad79311d70",
+    "assets/components/keyboard.png": "b73f33921254a54284eb43544df0adbad2dfabcebd3e96d33465c377fad63fe6",
+    "assets/components/mouse.png": "47e3a9b5b3f31632f2aae0f1495df12890245a92db6bab0d9b7e1dd99e5cce9a",
+    "assets/components/tail.png": "92853d93e0741d6ab952fd3bd927ffc953934827ecdbadc45e536bc61c5b912b",
+    "assets/transitions/idle_to_type/frame_00.png": "88be883856ba270d715ceb87c39392487ee87829dcacddeae6b5c0d75f283f29",
+    "assets/transitions/idle_to_type/frame_01.png": "ce058ad12621edefc34ff272ed7827d24406e9ad3a3ffa140ed29d37bf01b7e6",
+    "assets/transitions/idle_to_type/frame_02.png": "97539b52658b05f246776e12df961732ab9b2ee801ea1fe2e3cef39d3851d5ce",
+    "assets/transitions/idle_to_type/frame_03.png": "990e26d28a4434adda6ef9327d99533afb1745cfa33680e62ee11e8b82508e6c",
+    "assets/transitions/idle_to_type/frame_04.png": "17e51f53401f0e003760b199b989a16a97bd439565631233fc52077a2517dcd1",
+    "assets/transitions/idle_to_type/frame_05.png": "d307bbc2785f285a7bfbb4ee2611b44f80095c0cc08e594fffdc81ac158add33",
+    "assets/transitions/idle_to_type/frame_06.png": "8bd4dd17d50be7b3c9b5a706bce77bed82f2461b75994cd529e0cf121f8dd4e5",
+    "assets/transitions/idle_to_type/frame_07.png": "ac9c1617c68de0808ac67f044a85d548f37cb53ba9ae3bd62f04153f9b686406",
+    "assets/transitions/idle_to_type/frame_08.png": "e60c909a056d29f9bd4a7ac9270000382ede53ba7c2c36fda1841e76582735dd",
+    "assets/transitions/idle_to_type/frame_09.png": "d8157e85e6111fae005c6de14a575530b7019151935f2a8523882bbaffb05581",
+    "assets/transitions/idle_to_type/frame_10.png": "f9246ba953063e4cda88ff91b6498cad29fd5d15d293d51b9c5f60f5a2dd0856",
+    "assets/transitions/idle_to_type/frame_11.png": "88395870bd2766f24fb2592642841ae8d4a2f6994f46d52c92f756464b64573b",
+    "assets/transitions/walk_to_sit/frame_00.png": "ee534c5b4e69f305ff4aaa7c9f39e9aa09941892434bafaa19a8defa844d02e5",
+    "assets/transitions/walk_to_sit/frame_01.png": "ee534c5b4e69f305ff4aaa7c9f39e9aa09941892434bafaa19a8defa844d02e5",
+    "assets/transitions/walk_to_sit/frame_02.png": "ee534c5b4e69f305ff4aaa7c9f39e9aa09941892434bafaa19a8defa844d02e5",
+    "assets/transitions/walk_to_sit/frame_03.png": "6b16c2805002f82e594bcdf6d1210fe444777a28fae0be7df7659f584e4b4e0c",
+    "assets/transitions/walk_to_sit/frame_04.png": "6b16c2805002f82e594bcdf6d1210fe444777a28fae0be7df7659f584e4b4e0c",
+    "assets/transitions/walk_to_sit/frame_05.png": "6b16c2805002f82e594bcdf6d1210fe444777a28fae0be7df7659f584e4b4e0c",
+    "assets/transitions/walk_to_sit/frame_06.png": "74cbbcd717b924270ffa58268114c2d3b8b9e255ac1577fb7b6e8aef26f08bc3",
+    "assets/transitions/walk_to_sit/frame_07.png": "74cbbcd717b924270ffa58268114c2d3b8b9e255ac1577fb7b6e8aef26f08bc3",
+    "assets/transitions/walk_to_sit/frame_08.png": "74cbbcd717b924270ffa58268114c2d3b8b9e255ac1577fb7b6e8aef26f08bc3",
+    "assets/transitions/walk_to_sit/frame_09.png": "b67e78382a5eb2077b155e43a72e583b2da7d187c369cabbca00943b06250168",
+    "assets/transitions/walk_to_sit/frame_10.png": "b67e78382a5eb2077b155e43a72e583b2da7d187c369cabbca00943b06250168",
+    "assets/transitions/walk_to_sit/frame_11.png": "b67e78382a5eb2077b155e43a72e583b2da7d187c369cabbca00943b06250168",
+    "assets/transitions/walk_to_sit/frame_12.png": "2360de4b323e8b54028f5e847f95bd75c6a1ca036fa930377b849b8c93ad7ca2",
+    "assets/transitions/walk_to_sit/frame_13.png": "d4f3855435845672a02148b1df753e423f1984a5a7cae38de965072f4138e124",
+    "assets/transitions/walk_to_sit/frame_14.png": "9cc1faf29493cbca6a6c73d23160e11cfad36bd2304c493da05022118888e289",
+    "assets/transitions/walk_to_sit/frame_15.png": "2e833a8ef6250988ccbd0aff1d1f35df932ce2f54718fe7dc2b70e56de6417f2",
+    "assets/transitions/walk_to_sit/frame_16.png": "b82b196ec607fd9902e369e313acb9b9279d66a9569e8043a2a12e96d1900750",
+    "assets/transitions/walk_to_sit/frame_17.png": "69f9f05b5f98797c21c444e19b0e84c7ab5bfd4e948d22d3f470e914f565f5e1",
+    "assets/transitions/walk_to_sit/frame_18.png": "a6bf4f828eacfcb0fa42b0c4afc433008d243584d74dd92ded47b4f5322f15ff",
+    "assets/transitions/walk_to_sit/frame_19.png": "5f424ceb5bef8da7d5b8c3500c06858de59249d19e02599ca4e9b3485b10337b",
+    "assets/transitions/walk_to_sit/frame_20.png": "d24318757dddd73aec4972c23aaa02040e7055197124cbbdcdc085c3bf8beceb",
+    "assets/transitions/walk_to_sit/frame_21.png": "2db13ecdceed2252d3e107e0c9bc72f7804c55522372e67c8e2b421022e62466",
+    "assets/transitions/walk_to_sit/frame_22.png": "0be8e3d666f6dd16b3a52a79a226bb55083d912fa360f5328535da0f03447e61",
+    "assets/transitions/walk_to_sit/frame_23.png": "d10eb523f4063e1ec4b69941049cd9b54bf4d94451ddefa33a0586fbc385988d",
+    "assets/transitions/walk_to_sit/frame_24.png": "b08bd4d72076baee9aafc3c19736e6a56409bc5ba957703ab42452291520e3fa",
+    "assets/transitions/walk_to_sit/frame_25.png": "081fffc05f1f5e5ac017741b591d9cec92fcadd27c01c985e89706205fa2187c",
+    "assets/transitions/walk_to_sit/frame_26.png": "e1195a080a513a82078100045156c62769bc2590bc3cc0df34244b53a3b08fae",
+    "assets/transitions/walk_to_sit/frame_27.png": "5316206c3e3e771f99b8236e5b884f8a20d7f9adf26df984b29f3f221a59a611",
+    "assets/transitions/walk_to_sit/frame_28.png": "4cb060ff40abf8e71b71ca6ef730df25929aa4b4c1d20a6ffc82872aa695cfb6",
+    "assets/transitions/walk_to_sit/frame_29.png": "90d3f9e7b7938e98eb22f32b1a45a4d6dea9a53ebf2d6f618cf701b07ebc824d",
+    "assets/transitions/walk_to_sit/frame_30.png": "67e3a5b414c83c3f1dd4dbfdf5a542f47b2725a2e3605f64dcadc4a5c964e5ee",
+    "assets/transitions/walk_to_sit/frame_31.png": "88be883856ba270d715ceb87c39392487ee87829dcacddeae6b5c0d75f283f29",
+    "assets/turn/frame_00.png": "5c5b7461f2c74d2ab87e93202f71bf2f467deb6cab74d44069c6efec0e830633",
+    "assets/turn/frame_01.png": "e957f35add084ae313481d7b202e0e02af69eb2dc993c0cc22bf66a9b33c3542",
+    "assets/turn/frame_02.png": "01c84d9ce144db72fa4bb5c56f866a10e44cc4dd4ca38259d078fb2f97a458da",
+    "assets/turn/frame_03.png": "4a141debe68538ef5b2adb78ed04d157539865892077d510ec6590cc14d5b129",
+    "assets/turn/frame_04.png": "1b3ca9a743c6284bfe5410985d564084ffac7d1226a3916e2d2bbae2bf266efa",
+    "assets/turn/frame_05.png": "f900f05fd10eac4bcf3713af3edf6b0a10f1b40a0dd4990c708973e854101373",
+    "assets/walk/frame_00.png": "0f521b72df1fadf2da8802ca45040aaf234e15d5fb4d128a5c196650d2bff3a4",
+    "assets/walk/frame_01.png": "ef130ba66319c2acc0d3c22ebe2103fa8cbdd32a4f2d3e26dd265dfe68591973",
+    "assets/walk/frame_02.png": "fc1176fd2a7b6ff4f3f2d711d2efef0129b23e7a688058887f44286868f968b1",
+    "assets/walk/frame_03.png": "cd8de1049a8e7bcff9cc513d6f6e743984066282cffd24c94dde4643e687b058",
+    "assets/walk/frame_04.png": "7adad439464583b55e514c413b7009a960db3fc298445accced96e2eab5e60c7",
+    "assets/walk/frame_05.png": "e53beeb9f19f4f81f1fef21cd77697f4af8f51b64e6632a47979e6f764c98a50",
+    "assets/walk/frame_06.png": "5b5392fc8aeefa2cb64e7c927812e34bc9da4cee3284504199bde152ee2b933d",
+    "assets/walk/frame_07.png": "67c57d6e466e17baf62e8f9f79c7abd1fe66a0f8ee8f11b5db0e67c2eca3a1d9",
+    "build.py": "feb890a081916ffc24309a09e324d8e7dd68525f535b1dd43ccf019849d2e6f6",
+    "idle.png": "88be883856ba270d715ceb87c39392487ee87829dcacddeae6b5c0d75f283f29",
+    "layers/idle/body.png": "ee435ddb7a2b9cefe6ab23e1cf91544eeb50b10ddeec53b7c5ec24fe77641aa8",
+    "layers/idle/far.png": "8e5360ca30e3f2cd53b6fc50248fbdfaf185cbcf317e99f0e9e257f03400931f",
+    "layers/idle/far_fold.png": "7f482f51ab69af1c88c20fd892541d5a8a28886b8cbcb1431b311574d532222f",
+    "layers/idle/foreleg_L.png": "a4bbb63995c0bb252483dda74a7a834c12257141ff5cc635c9b376693f93d3ea",
+    "layers/idle/foreleg_R.png": "c8f060192956ab3a8af5b1600e187e4ae6c83664f8fffe85770eaa86700a9e4f",
+    "layers/idle/haunch.png": "7abb5ba32e1feda1b22cb2004d3b6d90a1e64761e97ee9c3e1ca400d873d0286",
+    "layers/idle/head.png": "ec712c5c2d46a59f46af84f5cdb81eeba2ccc7b77913719fea1f4137202700af",
+    "layers/idle/near_toes.png": "4fefd3b82cb952344e358c34ceab5e7651bd3c2436cccf68c7efd7a480bf2938",
+    "layers/idle/tail.png": "d822670d300334e453370d094f2e23fa9b6d776224bfbde29652c2a5eec2adc1",
+    "layers/type/body.png": "7218d6a187ae3b02d853e35f3dcfc41f2ea9288a59637fbac3d23efd9ea4bef9",
+    "layers/type/far.png": "4e056cd71f8e15649c8ef5e38f334a7a972ceb11273487023f1ae0f4b6de47aa",
+    "layers/type/far_fold.png": "9c37bbb016449f10c12ac3512efe479173d7c342a037328baafbc7b8bb5db78f",
+    "layers/type/foreleg_L.png": "e0912a2a7abc07137bf61418d36d3e9020a1de8b4f38a4e8392bf567e32c469a",
+    "layers/type/foreleg_R.png": "71643d1d0d290bc59060bb6caa6c499cb8866fd7ca7f81ec45df2ef4a6a236c3",
+    "layers/type/haunch.png": "75b08a89e65dbd54533c42244dfbbaf51d053e18e96d085ff17c9c9ba420db04",
+    "layers/type/head.png": "af528dd37f346c1e7799f9688554a903938add9dd6c338855c3fa7145f724a16",
+    "layers/type/keyboard.png": "978345e37686dc68a3e69a96606176f759a73ef2a365e9e0df9302db9a9ddf49",
+    "layers/type/mouse.png": "a232483ed13cbe9a9b03857f9209a8a31d37887066245a42f8cda73d8a52e35f",
+    "layers/type/near_toes.png": "826845710377dd5b0b08c335fb84ce37677ed7883e4f9a0f219f81bbb72348f9",
+    "layers/type/tail.png": "dfc0ac1ea661e9824ef41107efd99ed5061862be5eed585df7ba86bf98d92e17",
+    "masks/idle_body.png": "d355379f4b88699e63d03a7e1e08aac5574a4aec29d1271a49c3a377a8e99174",
+    "masks/idle_far.png": "dc1180ee0e524e819ba7b5dc3cbaa6df02f1f960ce3b9a17c8306f104c3297b0",
+    "masks/idle_far_fold.png": "d3b209cc27cbf48d5255050fbcdfe167249158626f4666a2ef8b493b0d13375a",
+    "masks/idle_foreleg_L.png": "17283e71d3e18e0afd2ce0b26dfd53f167ab540d34e56b112aab684204be5e5b",
+    "masks/idle_foreleg_R.png": "0dcb170610f96a223ca2433c203cced0c07b0c5327f74cc3cc2dafc1a24113cd",
+    "masks/idle_haunch.png": "5bd5e5d7f7be82bf9794da00d6ff7a8ba39e67052eb9195cb440c5a536406597",
+    "masks/idle_near_toes.png": "36572f8f2bc4d0e9f016ee1baa9a70285c1fffb8626e25af0f1ad714b1558ee2",
+    "masks/type_body.png": "d355379f4b88699e63d03a7e1e08aac5574a4aec29d1271a49c3a377a8e99174",
+    "masks/type_far.png": "dc1180ee0e524e819ba7b5dc3cbaa6df02f1f960ce3b9a17c8306f104c3297b0",
+    "masks/type_far_fold.png": "fd927a4dc8bc3a95b03a2f0730df0e91b065a2fc01efb3a7a4e3c983325c17d2",
+    "masks/type_foreleg_L.png": "17283e71d3e18e0afd2ce0b26dfd53f167ab540d34e56b112aab684204be5e5b",
+    "masks/type_foreleg_R.png": "0dcb170610f96a223ca2433c203cced0c07b0c5327f74cc3cc2dafc1a24113cd",
+    "masks/type_haunch.png": "5bd5e5d7f7be82bf9794da00d6ff7a8ba39e67052eb9195cb440c5a536406597",
+    "masks/type_near_toes.png": "36572f8f2bc4d0e9f016ee1baa9a70285c1fffb8626e25af0f1ad714b1558ee2",
+    "motion.py": "3c310c24a87b0aef70a0e5c7d6007660e5faf575a97499e881202d6df8671dfd",
+    "source_registration.json": "2aa9d08321ef66903747b62465979ea624331dfe65bd9a287baaef808d289889",
+    "type.png": "88395870bd2766f24fb2592642841ae8d4a2f6994f46d52c92f756464b64573b"
+  }
+}
