@@ -422,6 +422,10 @@ final class SubagentFollowUpTests: XCTestCase {
             + (["4", "5"].contains(version) ? tokenTables : [])
             + (version == "5" ? AggregateStore.followUpTableNames : [])
         for table in tables {
+            if table == "invocations" {
+                try legacy.execute(releasedV7InvocationsSQL)
+                continue
+            }
             var schema: String?
             try source.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
                 .query([.text(table)]) { schema = $0.text(0) }

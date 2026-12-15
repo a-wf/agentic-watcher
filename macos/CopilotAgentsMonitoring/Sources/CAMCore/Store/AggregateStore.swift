@@ -35,6 +35,11 @@ struct StoredInvocation {
     let agentName: String?
     let displayName: String?
     let model: String?
+    let startRecordModel: String?
+    let startSelectionOrigin: ModelSelectionOrigin?
+    /// A start record was captured for this row (fields may still be absent);
+    /// false for rows whose start was never read by a provenance-aware build.
+    let startMetadataObserved: Bool
     let starts: Int64
     let completions: Int64
     let failures: Int64
@@ -77,6 +82,17 @@ final class AggregateStore {
     /// `usage_receipts.billing`) and the `billing_backfill` markers;
     /// v7 adds main-session lifecycle evidence (`session_lifecycle`) and the
     /// `lifecycle_backfill` checkpoints (see `LifecycleStore.swift`).
+    ///
+    /// Start-record model selection metadata is deliberately **not** a
+    /// version bump: released v7 builds reset any unknown version (`dropAll`),
+    /// so a bump would wipe history on downgrade. It is added as nullable
+    /// `invocations` columns (`addInvocationMetadataColumns`) that every v7
+    /// statement ignores: v7 creates `invocations` with `IF NOT EXISTS`,
+    /// writes it only through an explicit-column UPSERT whose conflict branch
+    /// assigns its own columns, reads it with an explicit column list, and
+    /// deletes whole rows (prune by session, Reset history). A v7-written row
+    /// therefore keeps the defaults (metadata not observed) or the values a
+    /// newer build already stored for that same key.
     static let schemaVersion = "7"
     /// Older layouts upgraded in place (non-destructively) by `migrate()`.
     /// Any other stored version is an unknown layout and is reset.
@@ -152,13 +168,15 @@ final class AggregateStore {
         }
         // One transaction: a known older layout (v3–v6) keeps every
         // existing aggregate and cursor (all older statements are `IF NOT
-        // EXISTS` no-ops, v6 columns are added with `ADD COLUMN`) and gains
+        // EXISTS` no-ops, v6 columns and the v7-compatible start-metadata
+        // columns are added with `ADD COLUMN`) and gains
         // the newer tables/columns, the upgrade markers and the version bump
         // atomically; a crash leaves the older store intact for the next
         // attempt.
         let upgradingFrom = version.flatMap { $0 != Self.schemaVersion && Self.upgradableVersions.contains($0) ? $0 : nil }
         try db.transaction {
             try createCoreTables()
+            try addInvocationMetadataColumns()
             try createTokenTables()
             try createFollowUpTables()
             try createLifecycleTables()
@@ -173,6 +191,25 @@ final class AggregateStore {
                 try seedLifecycleBackfill(now: Date())
             }
             try db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '\(Self.schemaVersion)')")
+        }
+    }
+
+    /// Add nullable provenance without rewriting existing invocation rows.
+    /// The flag distinguishes a captured start with missing fields from an
+    /// older row for which this metadata was never read. Runs on every open
+    /// (idempotent): a store created or reset by a v7 build is still version
+    /// "7" and may lack the columns. Rows inserted by a v7 build get the
+    /// defaults (not observed → unknown); its updates never touch them.
+    private func addInvocationMetadataColumns() throws {
+        for (column, definition) in [
+            ("start_metadata_observed", "INTEGER NOT NULL DEFAULT 0"),
+            ("start_record_model", "TEXT"),
+            ("start_selection_origin", "TEXT")
+        ] {
+            var exists = false
+            try db.prepare("SELECT 1 FROM pragma_table_info('invocations') WHERE name = ?")
+                .query([.text(column)]) { _ in exists = true }
+            if !exists { try db.execute("ALTER TABLE invocations ADD COLUMN \(column) \(definition)") }
         }
     }
 
@@ -381,8 +418,9 @@ final class AggregateStore {
         guard !delta.invocations.isEmpty else { return }
         let upsert = try db.prepare("""
         INSERT INTO invocations(session_key, call_digest, agent_name, display_name, model, starts, completions, failures,
-                                started_at, ended_at, self_total_tokens, duration_ms, updated_at)
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                started_at, ended_at, self_total_tokens, duration_ms, updated_at,
+                                start_metadata_observed, start_record_model, start_selection_origin)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(session_key, call_digest) DO UPDATE SET
             agent_name = COALESCE(agent_name, excluded.agent_name),
             display_name = COALESCE(display_name, excluded.display_name),
@@ -394,6 +432,11 @@ final class AggregateStore {
             ended_at = COALESCE(MAX(ended_at, excluded.ended_at), ended_at, excluded.ended_at),
             self_total_tokens = COALESCE(excluded.self_total_tokens, self_total_tokens),
             duration_ms = COALESCE(excluded.duration_ms, duration_ms),
+            start_record_model = CASE WHEN start_metadata_observed = 0 AND excluded.start_metadata_observed = 1
+                                      THEN excluded.start_record_model ELSE start_record_model END,
+            start_selection_origin = CASE WHEN start_metadata_observed = 0 AND excluded.start_metadata_observed = 1
+                                          THEN excluded.start_selection_origin ELSE start_selection_origin END,
+            start_metadata_observed = MAX(start_metadata_observed, excluded.start_metadata_observed),
             updated_at = excluded.updated_at
         """)
         // `InvocationDelta.spawnObserved` is per-run evidence and is
@@ -410,7 +453,10 @@ final class AggregateStore {
                 .int(Int64(invocation.starts)), .int(Int64(invocation.completions)), .int(Int64(invocation.failures)),
                 .optional(invocation.startedAt), .optional(invocation.endedAt),
                 .optional(invocation.selfReportedTotalTokens), .optional(invocation.durationMs),
-                .double(now.timeIntervalSince1970), .optional(invocation.model)
+                .double(now.timeIntervalSince1970),
+                .int(invocation.startMetadataObserved ? 1 : 0),
+                .optional(invocation.startRecordModel), .optional(invocation.startSelectionOrigin?.rawValue),
+                .optional(invocation.model)
             ])
         }
     }
@@ -562,12 +608,16 @@ final class AggregateStore {
         var out: [StoredInvocation] = []
         try db.prepare("""
         SELECT session_key, call_digest, agent_name, display_name, model, starts, completions, failures,
-               started_at, ended_at, self_total_tokens, duration_ms
+               started_at, ended_at, self_total_tokens, duration_ms, start_record_model, start_selection_origin,
+               start_metadata_observed
         FROM invocations ORDER BY session_key, COALESCE(started_at, ended_at), rowid
         """).query { row in
             out.append(StoredInvocation(
                 key: InvocationKey(sessionKey: row.text(0), callDigest: row.text(1)),
                 agentName: row.optionalText(2), displayName: row.optionalText(3), model: row.optionalText(4),
+                startRecordModel: row.optionalText(12),
+                startSelectionOrigin: row.optionalText(13).map { ModelSelectionOrigin(rawValue: $0) ?? .unknown },
+                startMetadataObserved: row.int(14) != 0,
                 starts: row.int(5), completions: row.int(6), failures: row.int(7),
                 startedAt: row.date(8), endedAt: row.date(9),
                 selfReportedTotalTokens: row.optionalInt(10), durationMs: row.optionalInt(11)

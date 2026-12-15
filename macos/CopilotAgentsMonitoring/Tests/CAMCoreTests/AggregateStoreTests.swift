@@ -174,29 +174,221 @@ final class AggregateStoreTests: XCTestCase {
         var session = SessionDelta()
         session.observe(at: home.now)
         delta.sessions["session-a"] = session
-        try store.commit(delta: delta, cursor: syntheticCursor(), key: syntheticCursorKey, at: home.now)
+        let invocationKey = InvocationKey(sessionKey: "session-a", callDigest: "synthetic-unknown-schema-digest")
+        delta.invocations[invocationKey] = InvocationDelta(startedModel: "auto", startMetadataObserved: true,
+                                                           startRecordModel: "auto", startSelectionOrigin: .explicitOverride)
+        let cursor = syntheticCursor()
+        try store.commit(delta: delta, cursor: cursor, key: syntheticCursorKey, at: home.now)
         try seedFollowUp(store, session: "session-a", updatedAt: home.now)
         try seedBootstrap(store, path: "session-a/events.jsonl")
         XCTAssertEqual(try store.allFollowUps()["session-a"]?.count, 1)
         XCTAssertEqual(try store.followUpBootstraps().count, 1)
         try store.resetAll()
         XCTAssertTrue(try store.sessions().isEmpty)
+        XCTAssertTrue(try store.invocations().isEmpty)
         XCTAssertTrue(try store.loadCursors().isEmpty)
         XCTAssertTrue(try store.allFollowUps().isEmpty)
         XCTAssertTrue(try store.followUpBootstraps().isEmpty)
         try store.commit(delta: delta, cursor: syntheticCursor(), key: syntheticCursorKey, at: home.now)
         try seedFollowUp(store, session: "session-a", updatedAt: home.now)
         try seedBootstrap(store, path: "session-a/events.jsonl")
+        XCTAssertEqual(try store.invocations().first?.startSelectionOrigin, .explicitOverride)
         XCTAssertEqual(try store.allFollowUps()["session-a"]?.count, 1)
         XCTAssertEqual(try store.followUpBootstraps().count, 1)
-        let db = try SQLiteDatabase(path: home.storeURL.appendingPathComponent(AggregateStore.fileName).path)
-        try db.execute("UPDATE meta SET value = 'synthetic-future-version' WHERE key = 'schema_version'")
+        try store.db.execute("UPDATE meta SET value = 'synthetic-future-version' WHERE key = 'schema_version'")
         let rebuilt = try AggregateStore(location: .directory(home.storeURL))
+        try assertCompatibleInvocationLayout(rebuilt.db)
         XCTAssertTrue(try rebuilt.sessions().isEmpty)
+        XCTAssertTrue(try rebuilt.invocations().isEmpty)
         XCTAssertTrue(try rebuilt.loadCursors().isEmpty)
         XCTAssertTrue(try rebuilt.allFollowUps().isEmpty)
         XCTAssertTrue(try rebuilt.followUpBootstraps().isEmpty)
         XCTAssertEqual(try Data(contentsOf: source), original)
+    }
+
+    func testV7MigrationPreservesHistoryAndCursorsAndDoesNotInventStartEvidence() throws {
+        let home = try SyntheticHome()
+        let agent = "synthetic-background"
+        let now = home.now.addingTimeInterval(10)
+        var start = event("subagent.started", [
+            "toolCallId": "legacy", "agentName": "legacy",
+            "model": "legacy-start", "modelSelectionSource": "configured_required"
+        ])
+        start["agentId"] = agent
+        let source = try home.events("session-a", [
+            event("session.start", ["selectedModel": "parent-model"]),
+            start,
+            event("subagent.completed", [
+                "toolCallId": "legacy", "model": "legacy-terminal", "totalTokens": 42, "durationMs": 750
+            ], timestamp: "2026-11-10T12:00:01Z"),
+            event("tool.execution_start", [
+                "toolName": "write_agent", "toolCallId": "resume", "arguments": ["agent_id": agent]
+            ], timestamp: "2026-11-10T12:00:05Z"),
+            usageRecord([
+                "apiCallId": "SYNTHETIC_V7_BILLED_API", "accounting": ["usageId": "SYNTHETIC_V7_BILLED_USAGE"],
+                "model": "gpt-5", "inputTokens": 10, "outputTokens": 2, "aiCreditsStatus": "complete",
+                "copilotUsage": ["totalNanoAiu": 12_300_000_000 as Int64]
+            ])
+        ])
+        let otel = try home.otel("v7", [chatSpan("v7-span", session: "session-a")])
+        let originalLog = try Data(contentsOf: source)
+        let originalOTel = try Data(contentsOf: otel)
+        do {
+            let seed = home.collector(persistent: true)
+            let initial = seed.runPass(now: now)
+            XCTAssertFalse(initial.moreWorkPending)
+            XCTAssertEqual(initial.snapshot.store, .persistent)
+            XCTAssertEqual(initial.snapshot.sessions.first?.invocations.first?.startSelectionOrigin, .configuredRequired)
+            XCTAssertEqual(initial.snapshot.sessions.first?.followUpActiveInvocations, 1)
+            XCTAssertEqual(seed.tokenUsage(period: .total, now: now).cost.billedNanoAiu, 12_300_000_000)
+        }
+
+        let path = home.storeURL.appendingPathComponent(AggregateStore.fileName)
+        let before = try AggregateStore(location: .directory(home.storeURL))
+        let cursors = try before.loadCursors()
+        let usageCursors = try before.loadUsageLaneCursors()
+        let lifecycle = try before.sessionLifecycles()
+        let followUps = try before.allFollowUps()
+        XCTAssertEqual(cursors[syntheticCursorKey]?.offset, Int64(originalLog.count))
+        XCTAssertEqual(cursors.values.count, 2)
+        XCTAssertEqual(usageCursors.count, 1)
+        XCTAssertEqual(lifecycle.count, 1)
+        XCTAssertEqual(followUps["session-a"]?.count, 1)
+        try before.db.transaction {
+            try restoreReleasedV7InvocationLayout(before.db)
+        }
+        let rawV7 = try SQLiteDatabase(path: path.path)
+        var columns: [String] = []
+        try rawV7.prepare("PRAGMA table_info(invocations)").query { columns.append($0.text(1)) }
+        XCTAssertEqual(columns, ["session_key", "call_digest", "agent_name", "display_name", "model", "starts",
+                                 "completions", "failures", "started_at", "ended_at", "self_total_tokens",
+                                 "duration_ms", "updated_at"])
+        try rawV7.prepare("SELECT value FROM meta WHERE key = 'schema_version'")
+            .query { XCTAssertEqual($0.text(0), "7") }
+
+        let upgraded = try AggregateStore(location: .directory(home.storeURL))
+        try assertCompatibleInvocationLayout(upgraded.db)
+        let legacy = try XCTUnwrap(upgraded.invocations().first)
+        XCTAssertEqual(legacy.model, "legacy-terminal")
+        XCTAssertEqual(legacy.starts, 1, "The released build already counted a start without capturing its metadata")
+        XCTAssertEqual(legacy.selfReportedTotalTokens, 42)
+        XCTAssertEqual(legacy.durationMs, 750)
+        XCTAssertNil(legacy.startRecordModel)
+        XCTAssertNil(legacy.startSelectionOrigin)
+        XCTAssertFalse(legacy.startMetadataObserved)
+        try upgraded.db.prepare("SELECT start_metadata_observed FROM invocations")
+            .query { XCTAssertEqual($0.int(0), 0) }
+        XCTAssertEqual(try upgraded.loadCursors(), cursors)
+        XCTAssertEqual(try upgraded.loadUsageLaneCursors(), usageCursors)
+        XCTAssertEqual(try upgraded.sessionLifecycles(), lifecycle)
+        XCTAssertEqual(try upgraded.allFollowUps(), followUps)
+        XCTAssertEqual(try upgraded.usageReceiptCount(), 1)
+        XCTAssertTrue(try upgraded.followUpBootstraps().isEmpty)
+        XCTAssertTrue(try upgraded.lifecycleBackfills().isEmpty)
+        XCTAssertTrue(try upgraded.billingBackfills().isEmpty)
+
+        let collector = home.collector(persistent: true)
+        let eof = collector.runPass(now: now)
+        XCTAssertFalse(eof.committedNewData, "Migrating at EOF must not replay old records")
+        let session = try XCTUnwrap(eof.snapshot.sessions.first)
+        XCTAssertEqual(session.records, 5)
+        XCTAssertEqual(session.invocations.first?.model, "legacy-terminal")
+        XCTAssertNil(session.invocations.first?.startSelectionOrigin)
+        XCTAssertFalse(try XCTUnwrap(session.invocations.first).startMetadataObserved)
+        XCTAssertEqual(session.followUpActiveInvocations, 1)
+        XCTAssertEqual(try upgraded.loadCursors(), cursors)
+        XCTAssertEqual(try upgraded.loadUsageLaneCursors(), usageCursors)
+        let usage = collector.tokenUsage(period: .total, now: now)
+        XCTAssertEqual(usage.totals.calls, 1, "The OTel span must not become a billed usage-record call")
+        XCTAssertEqual(usage.cost.billedUSD, 0.123, accuracy: 1e-12)
+        XCTAssertEqual(try Data(contentsOf: source), originalLog)
+        XCTAssertEqual(try Data(contentsOf: otel), originalOTel)
+
+        try home.append(source, jsonLines([
+            event("subagent.started", [
+                "toolCallId": "new", "agentName": "new", "model": "auto",
+                "modelSelectionSource": "configured_preference"
+            ])
+        ]))
+        let append = collector.runPass(now: now)
+        XCTAssertTrue(append.committedNewData)
+        let reopened = home.collector(persistent: true).runPass(now: now)
+        XCTAssertEqual(reopened.snapshot.store, .persistent)
+        XCTAssertFalse(reopened.committedNewData)
+        let after = try XCTUnwrap(reopened.snapshot.sessions.first)
+        XCTAssertEqual(after.records, 6)
+        XCTAssertEqual(after.followUpActiveInvocations, 1)
+        XCTAssertEqual(after.invocations.count, 2)
+        let legacyAfterRestart = try XCTUnwrap(after.invocations.first { $0.agentName == "legacy" })
+        XCTAssertNil(legacyAfterRestart.startSelectionOrigin)
+        XCTAssertFalse(legacyAfterRestart.startMetadataObserved)
+        let added = try XCTUnwrap(after.invocations.first { $0.agentName == "new" })
+        XCTAssertEqual(added.model, "auto")
+        XCTAssertEqual(added.startRecordModel, "auto")
+        XCTAssertEqual(added.startSelectionOrigin, .configuredPreference)
+        XCTAssertTrue(added.startMetadataObserved)
+        XCTAssertEqual(try upgraded.loadCursors()[syntheticCursorKey]?.offset, Int64(try Data(contentsOf: source).count))
+        XCTAssertEqual(try upgraded.usageReceiptCount(), 1)
+    }
+
+    func testCompatibleInvocationColumnsRollBackTogetherIfStoreOpenFails() throws {
+        let home = try SyntheticHome()
+        let store = try AggregateStore(location: .directory(home.storeURL))
+        try assertCompatibleInvocationLayout(store.db) // New, empty database.
+        var delta = IngestDelta()
+        var session = SessionDelta()
+        session.observe(at: home.now)
+        delta.sessions["session-a"] = session
+        delta.invocations[InvocationKey(sessionKey: "session-a", callDigest: "legacy")] =
+            InvocationDelta(startedModel: "legacy", starts: 1)
+        try store.commit(delta: delta, cursor: syntheticCursor(), key: syntheticCursorKey, at: home.now)
+        let cursors = try store.loadCursors()
+        try store.db.transaction {
+            try restoreReleasedV7InvocationLayout(store.db)
+            try store.db.execute("""
+            CREATE TRIGGER reject_schema_write BEFORE INSERT ON meta WHEN NEW.key = 'schema_version'
+            BEGIN SELECT RAISE(ABORT, 'synthetic schema write failure'); END;
+            """)
+        }
+
+        XCTAssertThrowsError(try AggregateStore(location: .directory(home.storeURL))) { error in
+            XCTAssertTrue(String(describing: error).contains("synthetic schema write failure"))
+        }
+        var count: Int64?
+        try store.db.prepare("SELECT count(*) FROM pragma_table_info('invocations') WHERE name GLOB 'start_*'")
+            .query { count = $0.int(0) }
+        XCTAssertEqual(count, 0, "DDL before the failed schema write must roll back, not leave partial columns")
+        try store.db.prepare("SELECT value FROM meta WHERE key = 'schema_version'")
+            .query { XCTAssertEqual($0.text(0), "7") }
+        XCTAssertEqual(try store.loadCursors(), cursors)
+        XCTAssertEqual(try store.sessions().first?.records, 1)
+
+        try store.db.execute("DROP TRIGGER reject_schema_write")
+        for _ in 0..<2 {
+            let reopened = try AggregateStore(location: .directory(home.storeURL))
+            try assertCompatibleInvocationLayout(reopened.db)
+            let invocation = try XCTUnwrap(reopened.invocations().first)
+            XCTAssertEqual(invocation.model, "legacy")
+            XCTAssertNil(invocation.startSelectionOrigin)
+            XCTAssertEqual(try reopened.loadCursors(), cursors)
+        }
+    }
+
+    private func assertCompatibleInvocationLayout(
+        _ db: SQLiteDatabase, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        var version: String?
+        try db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").query { version = $0.text(0) }
+        XCTAssertEqual(version, "7", "Released v7 drops history if this marker changes", file: file, line: line)
+        var columns: [String] = []
+        try db.prepare("""
+        SELECT name, type, "notnull", dflt_value
+        FROM pragma_table_info('invocations') WHERE name GLOB 'start_*' ORDER BY cid
+        """).query { row in
+            columns.append("\(row.text(0))|\(row.text(1))|\(row.int(2))|\(row.optionalText(3) ?? "NULL")")
+        }
+        XCTAssertEqual(columns, ["start_metadata_observed|INTEGER|1|0", "start_record_model|TEXT|0|NULL",
+                                 "start_selection_origin|TEXT|0|NULL"], file: file, line: line)
     }
 
     func testPruneRemovesStaleAggregatesAndUnseenCursorsButKeepsRecentHistory() throws {

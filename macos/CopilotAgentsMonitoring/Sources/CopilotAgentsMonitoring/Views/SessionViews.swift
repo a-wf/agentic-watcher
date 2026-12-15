@@ -287,8 +287,6 @@ struct SessionCard: View {
                         Chip(text: L("Selected model (observed): {0}", model), symbol: "cpu", tint: Theme.textSecondary)
                             .help(L("Observed from session.start or session.model_change selected-model records; this is not evidence of Fusion participation."))
                     }
-                    Chip(text: L("Fusion: Not recorded · Unverified"), symbol: "questionmark.circle", tint: Theme.textTertiary)
-                        .help(L("Unverified: Workbench v3.0–v3.3 persistent run/task reports do not record actual Fusion participation; Auto, model name, and advisory pool/profile cannot establish it."))
                 }
             }
         }
@@ -434,14 +432,14 @@ struct SessionCard: View {
 
     private var accessibilitySummary: String {
         let summary = L("Session {0}, name from {1}, ID {2}, last event {3}, {4}, {5} open, {6} active by follow-up evidence", session.resolvedTitle?.text ?? session.key, session.resolvedTitle.map { LD($0.source.displayName) } ?? L("session ID"), session.key, Format.relative(session.lastEventAt, now: now), Format.counted(session.invocations.count, "sub-agent"), session.openInvocations, session.followUpActiveInvocations)
-        var details = [L("Fusion: Not recorded · Unverified")]
+        var details: [String] = []
         if let model = session.latestSelectedModel {
             details.append(L("Selected model (observed): {0}", model))
         }
         if let observer = session.observer, observer.isCurrent(now: now) {
             details.append(ObserverOverlayText.line(observer.activity(now: now, freshness: observerFreshness)))
         }
-        return summary + ", " + details.joined(separator: ", ")
+        return details.isEmpty ? summary : summary + ", " + details.joined(separator: ", ")
     }
 }
 
@@ -717,8 +715,13 @@ struct InvocationRow: View {
                 titleLine
                 Chip(text: modelLabel, symbol: "cpu", tint: Theme.textSecondary)
                     .help(modelHelp)
-                Chip(text: L("Fusion: Not recorded · Unverified"), symbol: "questionmark.circle", tint: Theme.textTertiary)
-                    .help(L("Unverified: Workbench v3.0–v3.3 persistent run/task reports do not record actual Fusion participation; Auto, model name, and advisory pool/profile cannot establish it."))
+                    .accessibilityHint(modelHelp)
+                Text(verbatim: selectionOriginLabel)
+                    .font(.system(size: 10.5, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(selectionOriginHelp)
+                    .accessibilityHint(selectionOriginHelp)
                 metaLine
                 if case .observed(let title) = invocation.taskTitle {
                     Text(verbatim: title.text)
@@ -805,14 +808,38 @@ struct InvocationRow: View {
         guard let model = invocation.model.map({ TextSanitizer.singleLine($0) }), !model.isEmpty else {
             return L("model not reported")
         }
-        return L("Self-reported model: {0}", model)
+        return L("Observed model: {0}", model)
     }
 
     private var modelHelp: String {
-        guard let model = invocation.model.map({ TextSanitizer.singleLine($0) }), !model.isEmpty else {
-            return L("No sub-agent model was reported.")
+        return L("Reported by sub-agent events: the latest observed terminal model takes precedence over a start model. Auto alone does not identify a concrete model. Historical configuration match is unavailable.")
+    }
+
+    private var selectionOriginLabel: String {
+        guard invocation.startMetadataObserved else {
+            return L("Start-event details not observed · selection origin unknown")
         }
-        return L("Self-reported model; not a Fusion-selected model.")
+        let origin: String
+        switch invocation.startSelectionOrigin {
+        case .sessionInheritance: origin = L("Session inheritance")
+        case .explicitOverride: origin = L("Explicit override")
+        case .configuredRequired: origin = L("Configured requirement")
+        case .configuredPreference: origin = L("Configured preference")
+        case .agentDefinitionDefault: origin = L("Agent definition default")
+        case .unknown: origin = L("Unknown")
+        case nil: origin = L("Not recorded")
+        }
+        if let model = invocation.startRecordModel.map({ TextSanitizer.singleLine($0) }), !model.isEmpty {
+            return L("Start event observed · selection origin for {0}: {1}", model, origin)
+        }
+        return L("Start event observed · selection origin: {0}", origin)
+    }
+
+    private var selectionOriginHelp: String {
+        if !invocation.startMetadataObserved {
+            return L("Start-event selection details were not captured; this does not establish whether a start event occurred.")
+        }
+        return L("The start event was observed. Any selection origin applies only to its start model; a different terminal model may be shown above. This does not prove the historical configuration or Fusion participation.")
     }
 
     private var metaLine: some View {

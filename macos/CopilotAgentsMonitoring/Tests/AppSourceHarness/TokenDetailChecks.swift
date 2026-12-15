@@ -1,9 +1,37 @@
 import Foundation
+import SwiftUI
 @testable import CAMCore
 
 /// Exercises the actual route declaration and the snapshot contracts consumed
 /// by details. This is not a test of SwiftUI gestures, @State, or view rendering.
 enum TokenDetailChecks {
+    static func toolkitCoverage() {
+        let previousLanguage = Localization.language
+        defer { Localization.language = previousLanguage }
+        let usage = build(Date(timeIntervalSince1970: 1_800_000_000), rows: [])
+        for (language, phrases) in [
+            (UILanguage.english, ["1 billion = $0.01", "unbilled calls at API list prices",
+                                  "OpenTelemetry chat spans", "per-token prices and checkpoints", "coverage can differ"]),
+            (.simplifiedChinese, ["10 亿等于 0.01 美元", "按 API 标价估算未计费的调用",
+                                   "OpenTelemetry 聊天跨度", "价格和检查点", "覆盖范围可能不同"])
+        ] {
+            Localization.language = language
+            let text = viewText(TokensDetailView(usage: usage, destination: .cost).body)
+            assert(text.contains { line in line.contains("session.usage_record") && phrases.allSatisfy(line.contains) },
+                   "Cost detail must explain both sources, pricing and coverage (\(language)); got \(text)")
+        }
+    }
+
+    // Read stored view-builder values only, not a rendered SwiftUI host.
+    private static func viewText(_ value: Any, underText: Bool = false, depth: Int = 24) -> [String] {
+        if underText, let string = value as? String { return [string] }
+        guard depth > 0 else { return [] }
+        let withinText = underText || value is Text
+        return Mirror(reflecting: value).children.flatMap {
+            viewText($0.value, underText: withinText, depth: depth - 1)
+        }
+    }
+
     static func targets() {
         let day = Date(timeIntervalSince1970: 1_794_312_000)
         let cases: [(TokenDetailDestination, String)] = [

@@ -35,16 +35,18 @@ final class MainLifecycleRegressionTests: XCTestCase {
         return result
     }
 
-    /// v6 has exactly the current non-lifecycle table definitions/columns.
-    /// Remove v7's tables, rather than relabeling a database that still has
-    /// the feature under test. Existing billing/follow-up data is retained.
+    /// Remove v7's lifecycle tables and the new optional invocation columns, rather
+    /// than just relabeling the store. Billing/follow-up data is retained.
     private func downgradeToV6(_ home: SyntheticHome) throws {
         let db = try SQLiteDatabase(path: home.storeURL.appendingPathComponent(AggregateStore.fileName).path)
-        try db.execute("""
-        DROP TABLE session_lifecycle;
-        DROP TABLE lifecycle_backfill;
-        UPDATE meta SET value = '6' WHERE key = 'schema_version';
-        """)
+        try db.transaction {
+            try restoreReleasedV7InvocationLayout(db)
+            try db.execute("""
+            DROP TABLE session_lifecycle;
+            DROP TABLE lifecycle_backfill;
+            UPDATE meta SET value = '6' WHERE key = 'schema_version';
+            """)
+        }
     }
 
     private func upgradedFixture(paddingRecords: Int = 0) throws -> (
@@ -77,11 +79,14 @@ final class MainLifecycleRegressionTests: XCTestCase {
 
     /// Compare real persisted rows, including NULLs and billing/receipt
     /// columns, not just row counts or a subset of token totals.
-    private func rows(_ db: SQLiteDatabase, tables: [String]) throws -> [String: [String]] {
+    private func rows(
+        _ db: SQLiteDatabase, tables: [String], excludingInvocationColumns excluded: Set<String> = []
+    ) throws -> [String: [String]] {
         var result: [String: [String]] = [:]
         for table in tables {
             var columns: [String] = []
             try db.prepare("PRAGMA table_info(\(table))").query { columns.append($0.text(1)) }
+            if table == "invocations" { columns.removeAll(where: excluded.contains) }
             let expression = columns.map { "quote(\"\($0)\")" }.joined(separator: " || '|' || ")
             var values: [String] = []
             try db.prepare("SELECT \(expression) FROM \(table) ORDER BY 1").query { values.append($0.text(0)) }
@@ -255,7 +260,9 @@ final class MainLifecycleRegressionTests: XCTestCase {
         let before = try rows(db, tables: tables)
         XCTAssertFalse(try rows(db, tables: ["record_usage"])["record_usage"]!.isEmpty)
         let upgraded = try AggregateStore(location: .directory(home.storeURL))
-        XCTAssertEqual(try rows(upgraded.db, tables: tables), before)
+        XCTAssertEqual(try rows(upgraded.db, tables: tables, excludingInvocationColumns: [
+            "start_metadata_observed", "start_record_model", "start_selection_origin"
+        ]), before)
         let marker = try XCTUnwrap(upgraded.lifecycleBackfills()["session-a/events.jsonl"])
         let cursor = try XCTUnwrap(upgraded.loadCursors()[syntheticCursorKey])
         XCTAssertEqual(marker.boundary, cursor.offset)

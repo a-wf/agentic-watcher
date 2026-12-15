@@ -108,6 +108,7 @@ struct TokensDetailView: View {
             sessionList
         case .cost:
             costCard(usage.cost)
+            note(L("Watcher uses session.usage_record billing (nano-AIU; 1 billion = $0.01) and estimates unbilled calls at API list prices. The CLI toolkit report instead estimates from OpenTelemetry chat spans, recorded per-token prices and checkpoints; coverage can differ."))
             modelList(usage.models)
             sessionList
         case .models:

@@ -49,8 +49,13 @@ final class GettingStartedHelpTests: XCTestCase {
             let paragraphs = values(of: [(offset: Int, element: String)].self, in: content).flatMap { $0.map(\.element) }
             let guidance = locale == .english
                 ? ["gear at the bottom of Agents or Tokens to open Agents settings", "not whether all logs were read",
-                   "No telemetry is uploaded.", "only when you ask it to"]
-                : ["底部的齿轮打开“代理”页设置", "并不表示所有日志都已读取", "不会上传任何遥测数据", "只在你要求时使用网络"]
+                   "No telemetry is uploaded.", "only when you ask it to",
+                   "not proof of historical configuration or Fusion participation",
+                   "Auto alone does not identify a concrete model; configuration match is unavailable",
+                   "OpenTelemetry chat spans, recorded per-token prices and checkpoints; coverage can differ"]
+                : ["底部的齿轮打开“代理”页设置", "并不表示所有日志都已读取", "不会上传任何遥测数据", "只在你要求时使用网络",
+                   "不能证明历史配置或 Fusion 是否参与", "仅凭 Auto 无法确定具体模型；无法判断配置是否匹配",
+                   "OpenTelemetry 聊天跨度、记录的每 token 价格和检查点进行估算；覆盖范围可能不同"]
             for phrase in guidance {
                 XCTAssertTrue(paragraphs.contains { $0.contains(phrase) }, "Missing Help guidance: \(phrase)")
             }

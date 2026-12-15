@@ -25,6 +25,22 @@ enum SimplifiedChineseStrings {
 
     /// Panel state, navigation, and Pets status wording.
     private static let chunk14: [(String, String)] = [
+        ("Observed model: {0}", "运行模型：{=0}"),
+        ("Reported by sub-agent events: the latest observed terminal model takes precedence over a start model. Auto alone does not identify a concrete model. Historical configuration match is unavailable.", "由子代理事件报告：最新观察到的结束事件模型优先于开始事件模型。仅凭 Auto 无法确定具体模型。无法判断与历史配置是否匹配。"),
+        ("Session inheritance", "继承会话"),
+        ("Explicit override", "显式覆盖"),
+        ("Configured requirement", "配置的必选项"),
+        ("Configured preference", "配置的偏好项"),
+        ("Agent definition default", "代理定义默认值"),
+        ("Unknown", "未知"),
+        ("Not recorded", "未记录"),
+        ("Start-event details not observed · selection origin unknown", "未观察到开始事件详情 · 选择来源未知"),
+        ("Start event observed · selection origin for {0}: {1}", "已观察到开始事件 · {=0} 的选择来源：{1}"),
+        ("Start event observed · selection origin: {0}", "已观察到开始事件 · 选择来源：{0}"),
+        ("Start-event selection details were not captured; this does not establish whether a start event occurred.", "未采集到开始事件的选择详情；这不能确定是否发生过开始事件。"),
+        ("The start event was observed. Any selection origin applies only to its start model; a different terminal model may be shown above. This does not prove the historical configuration or Fusion participation.", "已观察到开始事件。任何选择来源仅适用于该事件中的模型；上方可能显示不同的结束事件模型。这不能证明历史配置或 Fusion 是否参与。"),
+        ("A sub-agent's selection origin is reported by its start event, not proof of historical configuration or Fusion participation. Auto alone does not identify a concrete model; configuration match is unavailable.", "子代理的选择来源由其开始事件报告，不能证明历史配置或 Fusion 是否参与。仅凭 Auto 无法确定具体模型；无法判断配置是否匹配。"),
+        ("Watcher uses session.usage_record billing (nano-AIU; 1 billion = $0.01) and estimates unbilled calls at API list prices. The CLI toolkit report instead estimates from OpenTelemetry chat spans, recorded per-token prices and checkpoints; coverage can differ.", "Watcher 使用 session.usage_record 计费记录（nano-AIU；10 亿等于 0.01 美元），并按 API 标价估算未计费的调用。CLI 工具包报告则根据 OpenTelemetry 聊天跨度、记录的每 token 价格和检查点进行估算；覆盖范围可能不同。"),
         ("{0} unavailable: stored usage records could not be read.", "“{0}”不可用：无法读取已存储的用量记录。"),
         ("Open Agents settings", "打开“代理”页设置"),
         ("Waiting for the first session scan…", "正在等待首次会话扫描…"),

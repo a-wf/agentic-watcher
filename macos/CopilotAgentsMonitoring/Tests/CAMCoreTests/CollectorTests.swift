@@ -93,10 +93,13 @@ final class CollectorTests: XCTestCase {
         try home.events("session-a", [
             event("session.start", ["selectedModel": "parent-model"]),
             event("subagent.started", [
-                "toolCallId": "reported", "agentName": "reported", "model": "  child-model \n"
+                "toolCallId": "reported", "agentName": "reported", "model": " auto \n",
+                "modelSelectionSource": "session_inheritance"
             ]),
             event("tool.execution_start", [
-                "toolCallId": "unknown", "arguments": ["model": "requested-model", "prompt": "Synthetic task"]
+                "toolCallId": "unknown", "arguments": [
+                    "model": "requested-model", "modelSelectionSource": "explicit_override", "prompt": "Synthetic task"
+                ]
             ]),
             event("subagent.started", ["toolCallId": "unknown", "agentName": "unknown"])
         ])
@@ -104,9 +107,12 @@ final class CollectorTests: XCTestCase {
         XCTAssertEqual(first.snapshot.store, .persistent)
         XCTAssertEqual(first.snapshot.sessions.first?.latestSelectedModel, "parent-model")
         XCTAssertEqual(first.snapshot.openInvocations, 2)
-        XCTAssertEqual(try modelInvocation(first, named: "reported").model, "child-model")
+        XCTAssertEqual(try modelInvocation(first, named: "reported").model, "auto")
+        XCTAssertEqual(try modelInvocation(first, named: "reported").startSelectionOrigin, .sessionInheritance)
         XCTAssertNil(try modelInvocation(first, named: "unknown").model,
                      "Neither the parent selection nor the task's requested model reports what this child used")
+        XCTAssertNil(try modelInvocation(first, named: "unknown").startSelectionOrigin)
+        XCTAssertTrue(try modelInvocation(first, named: "unknown").startMetadataObserved)
         let store = try AggregateStore(location: .directory(home.storeURL))
         let cursors = try store.loadCursors()
 
@@ -114,8 +120,14 @@ final class CollectorTests: XCTestCase {
         XCTAssertFalse(restarted.committedNewData, "Known models must survive without replaying historical events")
         XCTAssertEqual(restarted.snapshot.sessions.first?.records, 4)
         XCTAssertEqual(restarted.snapshot.openInvocations, 2)
-        XCTAssertEqual(try modelInvocation(restarted, named: "reported").model, "child-model")
+        XCTAssertEqual(try modelInvocation(restarted, named: "reported").model, "auto")
+        XCTAssertEqual(try modelInvocation(restarted, named: "reported").startRecordModel, "auto")
+        XCTAssertEqual(try modelInvocation(restarted, named: "reported").startSelectionOrigin, .sessionInheritance)
         XCTAssertNil(try modelInvocation(restarted, named: "unknown").model)
+        XCTAssertNil(try modelInvocation(restarted, named: "unknown").startRecordModel)
+        XCTAssertNil(try modelInvocation(restarted, named: "unknown").startSelectionOrigin)
+        XCTAssertTrue(try modelInvocation(restarted, named: "unknown").startMetadataObserved,
+                      "An observed start with both fields absent must survive restart")
         XCTAssertEqual(try store.loadCursors(), cursors)
     }
 
@@ -124,10 +136,12 @@ final class CollectorTests: XCTestCase {
             for terminalFirst in [false, true] {
                 let home = try SyntheticHome()
                 let start = event("subagent.started", [
-                    "toolCallId": "call", "agentName": "tester", "model": "start-model"
+                    "toolCallId": "call", "agentName": "tester", "model": "start-model",
+                    "modelSelectionSource": "agent_definition_default"
                 ])
                 let terminal = event(terminalType, [
-                    "toolCallId": "call", "agentName": "tester", "model": "  terminal-model \n"
+                    "toolCallId": "call", "agentName": "tester", "model": "  terminal-model \n",
+                    "modelSelectionSource": "explicit_override"
                 ])
                 try home.events("session-a", terminalFirst ? [terminal, start] : [start, terminal])
                 let result = home.collector().runPass(now: home.now)
@@ -135,6 +149,8 @@ final class CollectorTests: XCTestCase {
                 XCTAssertFalse(result.moreWorkPending)
                 XCTAssertEqual(result.snapshot.sessions.first?.records, 2)
                 XCTAssertEqual(invocation.model, "terminal-model", "\(terminalType), terminalFirst=\(terminalFirst)")
+                XCTAssertEqual(invocation.startRecordModel, "start-model")
+                XCTAssertEqual(invocation.startSelectionOrigin, .agentDefinitionDefault)
                 XCTAssertEqual(invocation.state, terminalType == "subagent.completed" ? .completed : .failed)
             }
         }
@@ -145,7 +161,8 @@ final class CollectorTests: XCTestCase {
             for terminalFirst in [false, true] {
                 let home = try SyntheticHome()
                 let start = event("subagent.started", [
-                    "toolCallId": "call", "agentName": "tester", "model": "start-model"
+                    "toolCallId": "call", "agentName": "tester", "model": "start-model",
+                    "modelSelectionSource": "configured_preference"
                 ])
                 let terminal = event(terminalType, [
                     "toolCallId": "call", "agentName": "tester", "model": "terminal-model"
@@ -155,6 +172,9 @@ final class CollectorTests: XCTestCase {
                 XCTAssertEqual(first.snapshot.store, .persistent)
                 XCTAssertEqual(try modelInvocation(first, named: "tester").model,
                                terminalFirst ? "terminal-model" : "start-model")
+                XCTAssertEqual(try modelInvocation(first, named: "tester").startSelectionOrigin,
+                               terminalFirst ? nil : .configuredPreference)
+                XCTAssertEqual(try modelInvocation(first, named: "tester").startMetadataObserved, !terminalFirst)
 
                 try home.append(source, jsonLines([terminalFirst ? start : terminal]))
                 let second = home.collector(persistent: true).runPass(now: home.now.addingTimeInterval(1))
@@ -165,7 +185,8 @@ final class CollectorTests: XCTestCase {
                 try home.append(source, jsonLines([
                     start,
                     event("subagent.started", [
-                        "toolCallId": "call", "agentName": "tester", "model": "late-conflicting-start-model"
+                        "toolCallId": "call", "agentName": "tester", "model": "late-conflicting-start-model",
+                        "modelSelectionSource": "configured_required"
                     ])
                 ]))
                 let late = home.collector(persistent: true).runPass(now: home.now.addingTimeInterval(2))
@@ -176,12 +197,57 @@ final class CollectorTests: XCTestCase {
                 let restarted = home.collector(persistent: true).runPass(now: home.now.addingTimeInterval(3))
                 XCTAssertFalse(restarted.committedNewData)
                 XCTAssertEqual(try modelInvocation(restarted, named: "tester").model, "terminal-model")
+                XCTAssertEqual(try modelInvocation(restarted, named: "tester").startRecordModel, "start-model")
+                XCTAssertEqual(try modelInvocation(restarted, named: "tester").startSelectionOrigin, .configuredPreference)
+                XCTAssertTrue(try modelInvocation(restarted, named: "tester").startMetadataObserved)
                 XCTAssertEqual(restarted.snapshot.sessions.first?.records, 4)
                 XCTAssertEqual(try coverage(restarted.snapshot, .sessionEvents).generationResets, 0)
                 let store = try AggregateStore(location: .directory(home.storeURL))
                 XCTAssertEqual(try store.loadCursors()[syntheticCursorKey]?.offset,
                                Int64(try Data(contentsOf: source).count))
             }
+        }
+    }
+
+    func testDuplicateStartDoesNotCombineEvidenceFromDifferentRecords() throws {
+        for acrossCommits in [false, true] {
+            let home = try SyntheticHome()
+            let sentinel = "UNRECOGNIZED_SELECTION_\u{1B}\u{202E}" + String(repeating: "x", count: 4_096)
+            let firstStarts = [
+                event("subagent.started", ["toolCallId": "missing", "agentName": "missing", "model": "first-model"]),
+                event("subagent.started", [
+                    "toolCallId": "unknown", "agentName": "unknown",
+                    "modelSelectionSource": sentinel
+                ])
+            ]
+            let duplicates = ["missing", "unknown"].map { id in
+                event("subagent.started", [
+                    "toolCallId": id, "agentName": id, "model": "later-model",
+                    "modelSelectionSource": "configured_required"
+                ])
+            }
+            let source = try home.events("session-a", acrossCommits ? firstStarts : firstStarts + duplicates)
+            if acrossCommits {
+                XCTAssertTrue(home.collector(persistent: true).runPass(now: home.now).committedNewData)
+                try home.append(source, jsonLines(duplicates))
+            }
+            let result = home.collector(persistent: true).runPass(now: home.now.addingTimeInterval(1))
+            let missing = try modelInvocation(result, named: "missing")
+            XCTAssertTrue(missing.repeatedLifecycleRecords)
+            XCTAssertEqual(missing.startRecordModel, "first-model")
+            XCTAssertNil(missing.startSelectionOrigin, "Do not give the first model a later record's origin")
+            XCTAssertTrue(missing.startMetadataObserved)
+            let unknown = try modelInvocation(result, named: "unknown")
+            XCTAssertTrue(unknown.repeatedLifecycleRecords)
+            XCTAssertEqual(unknown.model, "later-model", "A later valid reported model can still be displayed")
+            XCTAssertNil(unknown.startRecordModel, "Do not give the first origin a later record's model")
+            XCTAssertEqual(unknown.startSelectionOrigin, .unknown)
+            XCTAssertTrue(unknown.startMetadataObserved, "An unrecognized source still came from an observed start")
+            let db = try AggregateStore(location: .directory(home.storeURL)).db
+            var storedSources: [String] = []
+            try db.prepare("SELECT start_selection_origin FROM invocations WHERE start_selection_origin IS NOT NULL")
+                .query { storedSources.append($0.text(0)) }
+            XCTAssertEqual(storedSources, ["unknown"], "Do not persist raw source text")
         }
     }
 

@@ -10,7 +10,7 @@ final class PresentationHelpersTests: XCTestCase {
     }
 
     func testCopilotBillingPresentationAndHeaderStatus() throws {
-        try runPresentationChecks(groups: ["tokens-billing", "tokens-billing-cost-contract"])
+        try runPresentationChecks(groups: ["tokens-billing", "tokens-billing-cost-contract", "tokens-toolkit-coverage"])
     }
 
     func testHeatmapCostTooltipPopoverAndAccessibilityCoverage() throws {
@@ -56,18 +56,11 @@ final class PresentationHelpersTests: XCTestCase {
         let source = try String(contentsOf: package.appendingPathComponent(
             "Sources/CopilotAgentsMonitoring/Views/SessionViews.swift"
         ))
-        XCTAssertEqual(
-            source.components(separatedBy: "Chip(text: L(\"Fusion: Not recorded · Unverified\")").count - 1,
-            2,
-            "Both the parent session and invocation row label Fusion as unrecorded"
-        )
-        XCTAssertTrue(source.contains("Unverified: Workbench v3.0–v3.3 persistent run/task reports do not record actual Fusion participation; Auto, model name, and advisory pool/profile cannot establish it."),
-                      "The Fusion label must explain that participation is not verified")
         XCTAssertTrue(source.contains("Observed from session.start or session.model_change selected-model records; this is not evidence of Fusion participation."),
                       "The parent model must remain explicitly observed, not inferred as Fusion-selected")
         XCTAssertTrue(source.contains("return L(\"Selected model (observed): {0}\", model)"))
-        XCTAssertTrue(source.contains("return L(\"Self-reported model: {0}\", model)"))
-        XCTAssertTrue(source.contains("return L(\"Self-reported model; not a Fusion-selected model.\")"))
+        XCTAssertFalse(source.contains("not a Fusion-selected model"),
+                       "The row must not infer that Fusion did or did not select the model")
         XCTAssertTrue(source.contains("Cost unavailable · unattributed"))
         XCTAssertTrue(source.contains("no proven usage-call-to-invocation association"),
                       "Sub-agent cost stays unassigned without a proven association")
@@ -81,8 +74,10 @@ final class PresentationHelpersTests: XCTestCase {
         let body = source[rowStart.upperBound..<titleStart.lowerBound].filter { !$0.isWhitespace }
         // Bounded source integration check: the same CPU chip is unconditional,
         // including open/unknown agents, and is not buried inside the meta line.
-        XCTAssertTrue(body.contains("Chip(text:modelLabel,symbol:\"cpu\",tint:Theme.textSecondary)"))
-        XCTAssertTrue(body.contains("questionmark.circle"))
+        XCTAssertTrue(body.contains("Chip(text:modelLabel,symbol:\"cpu\",tint:Theme.textSecondary)"
+                                    + ".help(modelHelp).accessibilityHint(modelHelp)"))
+        XCTAssertTrue(body.contains("Text(verbatim:selectionOriginLabel)"))
+        XCTAssertTrue(body.contains(".help(selectionOriginHelp).accessibilityHint(selectionOriginHelp)"))
         XCTAssertTrue(body.contains("metaLine"))
         let metaStart = try XCTUnwrap(source.range(of: "    private var metaLine:", range: rowStart.upperBound..<source.endIndex))
         let metaEnd = try XCTUnwrap(source.range(of: "    @ViewBuilder", range: metaStart.upperBound..<source.endIndex))
@@ -90,7 +85,7 @@ final class PresentationHelpersTests: XCTestCase {
                        "The model must not be duplicated in the usage/timing metadata")
         let probe = home.path("InvocationRow.swift")
         // Compile the actual complete row and its connector, exposing only the
-        // pure model formatter. Do not initialize AppModel or render a window.
+        // pure model/provenance formatters. Do not initialize AppModel or render a window.
         try ("""
         import SwiftUI
         import CAMCore
@@ -100,6 +95,8 @@ final class PresentationHelpersTests: XCTestCase {
         extension InvocationRow {
             func checkedModelLabel() -> String { modelLabel }
             func checkedModelHelp() -> String { modelHelp }
+            func checkedSelectionOriginLabel() -> String { selectionOriginLabel }
+            func checkedSelectionOriginHelp() -> String { selectionOriginHelp }
         }
 
         """).write(to: probe, atomically: true, encoding: .utf8)

@@ -163,6 +163,17 @@ public struct MainSessionLifecycle: Sendable, Equatable {
     }
 }
 
+/// Values reported on a sub-agent start record, not proof of the
+/// configuration in effect or of Fusion participation.
+public enum ModelSelectionOrigin: String, Sendable {
+    case sessionInheritance = "session_inheritance"
+    case explicitOverride = "explicit_override"
+    case configuredRequired = "configured_required"
+    case configuredPreference = "configured_preference"
+    case agentDefinitionDefault = "agent_definition_default"
+    case unknown
+}
+
 public struct InvocationSnapshot: Identifiable, Sendable {
     public let id: String
     /// 1-based order within the session (by observed start time, then first
@@ -193,6 +204,13 @@ public struct InvocationSnapshot: Identifiable, Sendable {
     /// see `SubagentFollowUp`). Only on non-open invocations; `state` keeps
     /// the original lifecycle.
     public var followUp: SubagentFollowUp? = nil
+    /// Both fields are from the same start record. They are separate from
+    /// `model`, which a later terminal record may replace.
+    public var startRecordModel: String? = nil
+    public var startSelectionOrigin: ModelSelectionOrigin? = nil
+    /// Whether start-event metadata was captured, including absent fields.
+    /// False does not establish that no start event occurred.
+    public var startMetadataObserved: Bool = false
 
     /// Terminal lifecycle but active again by follow-up evidence.
     public var isFollowUpActive: Bool { followUp != nil && state != .open }

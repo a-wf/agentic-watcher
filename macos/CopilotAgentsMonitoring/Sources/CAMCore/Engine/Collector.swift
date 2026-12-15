@@ -1747,7 +1747,10 @@ public final class Collector {
                 agentDescription: detail.description,
                 taskTitle: detail.title,
                 assignment: detail.assignment,
-                followUp: followUp
+                followUp: followUp,
+                startRecordModel: row.startRecordModel,
+                startSelectionOrigin: row.startSelectionOrigin,
+                startMetadataObserved: row.startMetadataObserved
             )
         }
         let modelObservations = models

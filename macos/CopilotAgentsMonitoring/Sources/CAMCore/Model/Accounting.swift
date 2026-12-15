@@ -257,6 +257,10 @@ struct InvocationDelta {
     var model: String?
     /// Start-record fallback only. Never replaces an already stored model.
     var startedModel: String?
+    /// Capture one start record atomically, including absent fields.
+    var startMetadataObserved = false
+    var startRecordModel: String?
+    var startSelectionOrigin: ModelSelectionOrigin?
     var starts = 0
     var completions = 0
     var failures = 0

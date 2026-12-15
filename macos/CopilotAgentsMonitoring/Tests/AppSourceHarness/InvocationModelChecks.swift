@@ -10,11 +10,11 @@ enum InvocationModelChecks {
         defer { Localization.language = previousLanguage }
         Localization.language = .english
 
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
         let cases: [(String?, String)] = [
-            ("child-model", "Self-reported model: child-model"),
-            ("  child-model \n", "Self-reported model: child-model"),
-            ("**literal-model**", "Self-reported model: **literal-model**"),
+            ("child-model", "Observed model: child-model"),
+            ("  child-model \n", "Observed model: child-model"),
+            ("**literal-model**", "Observed model: **literal-model**"),
+            ("auto", "Observed model: auto"),
             (nil, "model not reported"),
             ("", "model not reported"),
             (" \n\t ", "model not reported"),
@@ -22,33 +22,69 @@ enum InvocationModelChecks {
         ]
         for state in InvocationState.allCases {
             for (model, expected) in cases {
-                let invocation = InvocationSnapshot(
-                    id: "synthetic-child", ordinal: 1, agentName: "tester", agentDisplayName: nil, model: model,
-                    state: state, shutdownRecordedAfterStart: false, repeatedLifecycleRecords: false,
-                    startedAt: now, endedAt: state == .open ? nil : now,
-                    selfReportedDurationMs: nil, selfReportedTotalTokens: nil, spawningToolStartObserved: false,
-                    agentDescription: .notCaptured, taskTitle: .notCaptured, assignment: .notCaptured
-                )
-                let row = InvocationRow(invocation: invocation, isLast: true, now: now)
+                let row = invocationRow(state: state, model: model)
                 assert(row.checkedModelLabel() == expected,
                        "\(state): the chip must use only this invocation's model, or report its absence")
-                if expected == "model not reported" {
-                    assert(row.checkedModelHelp() == "No sub-agent model was reported.")
-                } else {
-                    assert(row.checkedModelHelp() == "Self-reported model; not a Fusion-selected model.")
-                }
+                assert(row.checkedModelHelp().contains("Auto alone does not identify a concrete model."))
+                assert(row.checkedModelHelp().contains("Historical configuration match is unavailable."))
             }
         }
 
-        Localization.language = .simplifiedChinese
+        let origins: [(ModelSelectionOrigin, String, String)] = [
+            (.sessionInheritance, "Session inheritance", "继承会话"),
+            (.explicitOverride, "Explicit override", "显式覆盖"),
+            (.configuredRequired, "Configured requirement", "配置的必选项"),
+            (.configuredPreference, "Configured preference", "配置的偏好项"),
+            (.agentDefinitionDefault, "Agent definition default", "代理定义默认值"),
+            (.unknown, "Unknown", "未知")
+        ]
+        for (locale, isEnglish) in [(UILanguage.english, true), (.simplifiedChinese, false)] {
+            Localization.language = locale
+            for (origin, en, zh) in origins {
+                let row = invocationRow(state: .completed, model: "terminal-model", startObserved: true,
+                                        startModel: " auto\n", origin: origin)
+                assert(row.checkedModelLabel() == (isEnglish
+                       ? "Observed model: terminal-model" : "运行模型：terminal-model"))
+                assert(row.checkedSelectionOriginLabel() == (isEnglish
+                       ? "Start event observed · selection origin for auto: \(en)"
+                       : "已观察到开始事件 · auto 的选择来源：\(zh)"),
+                       "Origin and literal auto must be attached to the start, not the terminal model")
+                assert(row.checkedSelectionOriginHelp().contains(isEnglish
+                       ? "does not prove the historical configuration or Fusion participation"
+                       : "不能证明历史配置或 Fusion 是否参与"))
+                assert(row.checkedSelectionOriginHelp().contains(isEnglish
+                       ? "a different terminal model may be shown above" : "上方可能显示不同的结束事件模型"))
+                assert(row.checkedModelHelp().contains(isEnglish
+                       ? "terminal model takes precedence" : "结束事件模型优先"))
+                assert(row.checkedModelHelp().contains(isEnglish
+                       ? "Historical configuration match is unavailable" : "无法判断与历史配置是否匹配"))
+            }
+            for state in [InvocationState.completed, .unmatchedCompleted] {
+                let uncaptured = invocationRow(state: state, model: "legacy-terminal")
+                assert(uncaptured.checkedSelectionOriginLabel() == (isEnglish
+                       ? "Start-event details not observed · selection origin unknown"
+                       : "未观察到开始事件详情 · 选择来源未知"))
+                assert(uncaptured.checkedSelectionOriginHelp().contains(isEnglish
+                       ? "does not establish whether a start event occurred" : "不能确定是否发生过开始事件"))
+            }
+            let emptyStart = invocationRow(state: .completed, model: "legacy-terminal", startObserved: true)
+            assert(emptyStart.checkedSelectionOriginLabel() == (isEnglish
+                   ? "Start event observed · selection origin: Not recorded" : "已观察到开始事件 · 选择来源：未记录"),
+                   "With the same lifecycle and nil fields, only the captured flag distinguishes these cases")
+            assert(emptyStart.checkedSelectionOriginHelp().contains(isEnglish
+                   ? "The start event was observed." : "已观察到开始事件。"))
+            let originWithoutModel = invocationRow(state: .open, model: nil, startObserved: true,
+                                                   startModel: "\0\n", origin: .explicitOverride)
+            assert(originWithoutModel.checkedModelLabel() == (isEnglish ? "model not reported" : "未报告模型"))
+            assert(originWithoutModel.checkedSelectionOriginLabel() == (isEnglish
+                   ? "Start event observed · selection origin: Explicit override" : "已观察到开始事件 · 选择来源：显式覆盖"))
+            let modelWithoutOrigin = invocationRow(state: .open, model: "auto", startObserved: true, startModel: "auto")
+            assert(modelWithoutOrigin.checkedModelLabel() == (isEnglish ? "Observed model: auto" : "运行模型：auto"))
+            assert(modelWithoutOrigin.checkedSelectionOriginLabel() == (isEnglish
+                   ? "Start event observed · selection origin for auto: Not recorded" : "已观察到开始事件 · auto 的选择来源：未记录"))
+        }
+
         let observedModel = "gpt-5.3"
-        assert(
-            L("Fusion: Not recorded · Unverified") == "Fusion：未记录 · 未验证"
-        )
-        assert(
-            L("Unverified: Workbench v3.0–v3.3 persistent run/task reports do not record actual Fusion participation; Auto, model name, and advisory pool/profile cannot establish it.")
-                == "未验证：Workbench v3.0–v3.3 的持久化运行/任务报告未记录实际的 Fusion 参与情况；Auto、模型名称和建议性池/配置文件无法证明是否使用了 Fusion。"
-        )
         assert(
             L("Selected model (observed): {0}", observedModel) == "已观察到所选模型：\(observedModel)"
         )
@@ -56,33 +92,27 @@ enum InvocationModelChecks {
             L("Observed from session.start or session.model_change selected-model records; this is not evidence of Fusion participation.")
                 == "观察到的 session.start 或 session.model_change 所选模型记录；这不能作为 Fusion 参与情况的证据。"
         )
-
-        let localizedInvocation = InvocationSnapshot(
-            id: "localized-child", ordinal: 1, agentName: "tester", agentDisplayName: nil, model: observedModel,
-            state: .completed, shutdownRecordedAfterStart: false, repeatedLifecycleRecords: false,
-            startedAt: now, endedAt: now, selfReportedDurationMs: nil, selfReportedTotalTokens: nil,
-            spawningToolStartObserved: false, agentDescription: .notCaptured, taskTitle: .notCaptured,
-            assignment: .notCaptured
-        )
-        let localizedRow = InvocationRow(invocation: localizedInvocation, isLast: true, now: now)
-        assert(localizedRow.checkedModelLabel() == "自报模型：\(observedModel)")
-        assert(localizedRow.checkedModelHelp() == "子代理自报的模型；不是由 Fusion 选择的模型。")
-
-        let missingModel = InvocationSnapshot(
-            id: "missing-model", ordinal: 2, agentName: "tester", agentDisplayName: nil, model: nil,
-            state: .open, shutdownRecordedAfterStart: false, repeatedLifecycleRecords: false,
-            startedAt: nil, endedAt: nil, selfReportedDurationMs: nil, selfReportedTotalTokens: nil,
-            spawningToolStartObserved: false, agentDescription: .notCaptured, taskTitle: .notCaptured,
-            assignment: .notCaptured
-        )
-        let missingRow = InvocationRow(invocation: missingModel, isLast: true, now: now)
-        assert(missingRow.checkedModelLabel() == "未报告模型")
-        assert(missingRow.checkedModelHelp() == "未报告子代理模型。")
         assert(L("Cost unavailable · unattributed") == "费用不可用 · 未归属")
         assert(
             L("Watcher cannot attribute cost to this sub-agent because no proven usage-call-to-invocation association is available.")
                 == "由于没有经过验证的用量调用与子代理运行关联，Watcher 无法将费用归属到此子代理。"
         )
         print("PASS invocation-model")
+    }
+
+    private static func invocationRow(
+        state: InvocationState, model: String?, startObserved: Bool = false,
+        startModel: String? = nil, origin: ModelSelectionOrigin? = nil
+    ) -> InvocationRow {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let invocation = InvocationSnapshot(
+            id: "synthetic-child", ordinal: 1, agentName: "tester", agentDisplayName: nil, model: model,
+            state: state, shutdownRecordedAfterStart: false, repeatedLifecycleRecords: false,
+            startedAt: now, endedAt: state == .open ? nil : now,
+            selfReportedDurationMs: nil, selfReportedTotalTokens: nil, spawningToolStartObserved: false,
+            agentDescription: .notCaptured, taskTitle: .notCaptured, assignment: .notCaptured,
+            startRecordModel: startModel, startSelectionOrigin: origin, startMetadataObserved: startObserved
+        )
+        return InvocationRow(invocation: invocation, isLast: true, now: now)
     }
 }

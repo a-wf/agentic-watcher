@@ -230,11 +230,18 @@ final class AdapterAndAccountingTests: XCTestCase {
                 "toolCallId": "same", "arguments": "{\"description\":\"synthetic title\",\"prompt\":\"synthetic assignment\"}"
             ]),
             event("subagent.started", [
-                "toolCallId": "same", "agentName": "tester", "agentDescription": "synthetic description"
+                "toolCallId": "same", "agentName": "tester", "agentDescription": "synthetic description",
+                "model": "auto", "modelSelectionSource": "session_inheritance"
             ]),
-            event("subagent.completed", ["toolCallId": "same", "totalTokens": 33, "model": "reported-model"]),
+            event("subagent.completed", [
+                "toolCallId": "same", "totalTokens": 33, "model": "reported-model",
+                "modelSelectionSource": "configured_required"
+            ]),
             event("subagent.completed", ["toolCallId": "same", "totalTokens": 44]),
-            event("subagent.failed", ["toolCallId": "different", "agentName": "tester", "totalTokens": 88]),
+            event("subagent.failed", [
+                "toolCallId": "different", "agentName": "tester", "totalTokens": 88,
+                "modelSelectionSource": "configured_required"
+            ]),
             event("subagent.started", ["agentName": "tester"])
         ]
         for object in objects {
@@ -242,7 +249,9 @@ final class AdapterAndAccountingTests: XCTestCase {
                                       details: &details, counters: &counters)
         }
         SessionEventAdapter.apply(
-            event("subagent.started", ["toolCallId": "same"]), sessionKey: "session-b",
+            event("subagent.started", [
+                "toolCallId": "same", "model": "other-model", "modelSelectionSource": "explicit_override"
+            ]), sessionKey: "session-b",
             delta: &delta, details: &details, counters: &counters
         )
         let key = InvocationKey(sessionKey: "session-a",
@@ -252,6 +261,11 @@ final class AdapterAndAccountingTests: XCTestCase {
         XCTAssertEqual(invocation.starts, 1)
         XCTAssertEqual(invocation.completions, 2)
         XCTAssertEqual(invocation.selfReportedTotalTokens, 44, "Terminal totals replace, never sum")
+        XCTAssertEqual(invocation.model, "reported-model")
+        XCTAssertTrue(invocation.startMetadataObserved)
+        XCTAssertEqual(invocation.startRecordModel, "auto")
+        XCTAssertEqual(invocation.startSelectionOrigin, .sessionInheritance,
+                       "Origin is taken from the joined start, not a terminal field")
         XCTAssertTrue(invocation.spawnObserved)
         XCTAssertEqual(counters.missingIdentifier, 1)
         let observed = details.details(for: key, startEverObserved: true)
@@ -266,7 +280,51 @@ final class AdapterAndAccountingTests: XCTestCase {
         XCTAssertNotEqual(key.callDigest, otherKey.callDigest)
         XCTAssertEqual(details.details(for: otherKey, startEverObserved: true).assignment, .notCaptured)
         XCTAssertFalse(delta.invocations[otherKey]?.spawnObserved ?? true)
+        XCTAssertEqual(delta.invocations[otherKey]?.startRecordModel, "other-model")
+        XCTAssertEqual(delta.invocations[otherKey]?.startSelectionOrigin, .explicitOverride)
+        let terminalOnly = try XCTUnwrap(delta.invocations.first { $0.value.failures == 1 }?.value)
+        XCTAssertFalse(terminalOnly.startMetadataObserved, "Even a terminal origin field is not start evidence")
+        XCTAssertNil(terminalOnly.startRecordModel)
+        XCTAssertNil(terminalOnly.startSelectionOrigin)
         XCTAssertTrue(delta.usage.isEmpty, "Self-reports are not measured/per-call usage")
+    }
+
+    func testStartSelectionSourceOnlyAcceptsKnownValuesAndBoundsStartModel() throws {
+        let cases: [(String, Any?, ModelSelectionOrigin?)] = [
+            ("inheritance", "session_inheritance", .sessionInheritance),
+            ("override", "explicit_override", .explicitOverride),
+            ("required", "configured_required", .configuredRequired),
+            ("preference", "configured_preference", .configuredPreference),
+            ("definition", "agent_definition_default", .agentDefinitionDefault),
+            ("absent", nil, nil),
+            ("null", NSNull(), .unknown), ("integer", 1, .unknown), ("boolean", true, .unknown),
+            ("object", ["source": "explicit_override"], .unknown), ("array", ["explicit_override"], .unknown),
+            ("unrecognized", "future_source", .unknown), ("empty", "", .unknown),
+            ("whitespace", " explicit_override ", .unknown), ("case", "EXPLICIT_OVERRIDE", .unknown),
+            ("controls", "explicit_override\u{0}\n\u{202E}", .unknown),
+            ("long", "explicit_override" + String(repeating: "x", count: 4_096), .unknown)
+        ]
+        let rawModel = " \t\u{1B}\u{202E}" + String(repeating: "界", count: 60) + "\n"
+        var delta = IngestDelta()
+        var details = TransientDetailCache()
+        var counters = SourceCounters()
+        for (id, source, expected) in cases {
+            var data: [String: Any] = ["toolCallId": id, "model": rawModel]
+            if let source { data["modelSelectionSource"] = source }
+            let line = try JSONSerialization.data(withJSONObject: event("subagent.started", data))
+            guard case .object(let object) = JSONFields.parse(line) else {
+                return XCTFail("Could not parse synthetic source \(id)")
+            }
+            SessionEventAdapter.apply(object, sessionKey: "session-a", delta: &delta,
+                                      details: &details, counters: &counters)
+            let key = InvocationKey(sessionKey: "session-a",
+                                    callDigest: SessionEventAdapter.digest(sessionKey: "session-a", toolCallId: id))
+            let invocation = try XCTUnwrap(delta.invocations[key], id)
+            XCTAssertTrue(invocation.startMetadataObserved, id)
+            XCTAssertEqual(invocation.startSelectionOrigin, expected, id)
+            XCTAssertEqual(invocation.startRecordModel, String(repeating: "界", count: 42),
+                           "Strip controls and preserve complete characters within 128 UTF-8 bytes")
+        }
     }
 
     func testSummaryReplacesEarlierModelsAndNeverMergesWithPerCallUsage() throws {

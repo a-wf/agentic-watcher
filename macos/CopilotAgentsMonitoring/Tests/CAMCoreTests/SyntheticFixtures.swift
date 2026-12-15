@@ -135,6 +135,31 @@ func syntheticCursor(offset: Int64 = 10) -> SourceCursor {
 
 let syntheticCursorKey = CursorKey(kind: .sessionEvents, relativePath: "session-a/events.jsonl")
 
+// Released v7 invocations layout (unchanged in v3–v7), before the optional
+// provenance columns were added without changing the version marker.
+let releasedV7InvocationsSQL = """
+CREATE TABLE invocations(
+    session_key TEXT NOT NULL, call_digest TEXT NOT NULL,
+    agent_name TEXT, display_name TEXT, model TEXT,
+    starts INTEGER NOT NULL DEFAULT 0, completions INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
+    started_at REAL, ended_at REAL,
+    self_total_tokens INTEGER, duration_ms INTEGER,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY(session_key, call_digest));
+"""
+
+func restoreReleasedV7InvocationLayout(_ db: SQLiteDatabase) throws {
+    try db.execute("""
+    ALTER TABLE invocations RENAME TO invocations_seed;
+    \(releasedV7InvocationsSQL)
+    INSERT INTO invocations(session_key, call_digest, agent_name, display_name, model, starts, completions, failures,
+                            started_at, ended_at, self_total_tokens, duration_ms, updated_at)
+    SELECT session_key, call_digest, agent_name, display_name, model, starts, completions, failures,
+           started_at, ended_at, self_total_tokens, duration_ms, updated_at FROM invocations_seed;
+    DROP TABLE invocations_seed;
+    """)
+}
+
 func usageTotals(input: Int64? = 100, output: Int64? = 20) -> UsageTotals {
     var totals = UsageTotals()
     totals.facts = 1

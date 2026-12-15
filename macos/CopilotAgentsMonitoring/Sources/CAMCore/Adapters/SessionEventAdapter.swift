@@ -124,6 +124,16 @@ enum SessionEventAdapter {
             invocation.agentName = invocation.agentName ?? JSONFields.label(data["agentName"])
             invocation.displayName = invocation.displayName ?? JSONFields.label(data["agentDisplayName"])
             invocation.startedModel = invocation.startedModel ?? JSONFields.label(data["model"])
+            if !invocation.startMetadataObserved {
+                invocation.startMetadataObserved = true
+                invocation.startRecordModel = JSONFields.label(data["model"])
+                if let source = data["modelSelectionSource"] {
+                    // Store only recognized values or an unknown sentinel,
+                    // never arbitrary source text from the event.
+                    invocation.startSelectionOrigin = (source as? String)
+                        .flatMap(ModelSelectionOrigin.init(rawValue:)) ?? .unknown
+                }
+            }
             if let timestamp, invocation.startedAt.map({ timestamp < $0 }) ?? true { invocation.startedAt = timestamp }
             invocation.spawnObserved = invocation.spawnObserved || spawnObserved
             delta.invocations[key] = invocation
