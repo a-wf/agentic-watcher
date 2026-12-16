@@ -263,6 +263,8 @@ final class ReleaseUpdatesTests: XCTestCase {
         let overlongZeroEightTwoLabel = maximumZeroEightTwoLabel + "a"
         let maximumZeroEightThreeLabel = "0.8.3-" + String(repeating: "a", count: 122)
         let overlongZeroEightThreeLabel = maximumZeroEightThreeLabel + "a"
+        let maximumZeroNineLabel = "0.9.0-" + String(repeating: "a", count: 122)
+        let overlongZeroNineLabel = maximumZeroNineLabel + "a"
         XCTAssertEqual(maximumZeroFourLabel.utf8.count, 128)
         XCTAssertEqual(overlongZeroFourLabel.utf8.count, 129)
         XCTAssertEqual(maximumZeroFiveLabel.utf8.count, 128)
@@ -291,9 +293,11 @@ final class ReleaseUpdatesTests: XCTestCase {
         XCTAssertEqual(overlongZeroEightTwoLabel.utf8.count, 129)
         XCTAssertEqual(maximumZeroEightThreeLabel.utf8.count, 128)
         XCTAssertEqual(overlongZeroEightThreeLabel.utf8.count, 129)
+        XCTAssertEqual(maximumZeroNineLabel.utf8.count, 128)
+        XCTAssertEqual(overlongZeroNineLabel.utf8.count, 129)
         let advertisedCores = [
             "0.5.1", "0.6.0", "0.7.0", "0.7.1", "0.7.2", "0.7.3", "0.7.4", "0.7.5",
-            "0.8.0", "0.8.1", "0.8.2", "0.8.3"
+            "0.8.0", "0.8.1", "0.8.2", "0.8.3", "0.9.0"
         ]
         for (name, boundary) in scripts {
             let source = try String(contentsOf: package.appendingPathComponent("scripts/\(name)"), encoding: .utf8)
@@ -347,7 +351,8 @@ final class ReleaseUpdatesTests: XCTestCase {
                 "0.8.0", "0.8.0-rc.1", "0.8.0-0", "0.8.0-rc.01a", maximumZeroEightLabel,
                 "0.8.1", "0.8.1-rc.1", "0.8.1-0", "0.8.1-rc.01a", maximumZeroEightOneLabel,
                 "0.8.2", "0.8.2-rc.1", "0.8.2-0", "0.8.2-rc.01a", maximumZeroEightTwoLabel,
-                "0.8.3", "0.8.3-rc.1", "0.8.3-0", "0.8.3-rc.01a", maximumZeroEightThreeLabel
+                "0.8.3", "0.8.3-rc.1", "0.8.3-0", "0.8.3-rc.01a", maximumZeroEightThreeLabel,
+                "0.9.0", "0.9.0-rc.1", "0.9.0-0", "0.9.0-rc.01a", maximumZeroNineLabel
             ] {
                 let result = try run(arguments(label))
                 let core = String(label.prefix(5))
@@ -384,7 +389,7 @@ final class ReleaseUpdatesTests: XCTestCase {
                 "0.7.04", "v0.7.4", "0.7.4+build", "0.7.4-rc.01", "0.7.4-β", overlongZeroSevenFourLabel,
                 "0.7.6", "0.7.6-rc.1", "0.7.05", "v0.7.5", "0.7.5+build", "0.7.5-rc.1+build",
                 "0.7.5-", "0.7.5-rc.01", "0.7.5-rc..1", "0.7.5-β", "0.7.5\n", overlongZeroSevenFiveLabel,
-                "0.8.4", "0.8.4-rc.1", "0.9.0", "0.8.00", "0.8.01", "v0.8.0", "v0.8.1",
+                "0.8.4", "0.8.4-rc.1", "0.8.00", "0.8.01", "v0.8.0", "v0.8.1",
                 "0.8.0+build.1", "0.8.1+build.1", "0.8.1-rc.01", "0.8.1-rc..1", "0.8.1-β",
                 "0.8.0-rc.1+build.1", "0.8.0-", "0.8.0-rc.01",
                 "0.8.0-rc..1", "0.8.0-β", "0.8.0\n", overlongZeroEightLabel,
@@ -394,7 +399,10 @@ final class ReleaseUpdatesTests: XCTestCase {
                 "0.8.2\n", overlongZeroEightTwoLabel,
                 "0.8.03", "v0.8.3", "0.8.3+build.1", "0.8.3-rc.1+build.1",
                 "0.8.3-", "0.8.3-rc.01", "0.8.3-rc..1", "0.8.3-β",
-                "0.8.3\n", overlongZeroEightThreeLabel
+                "0.8.3\n", overlongZeroEightThreeLabel,
+                "0.9.1", "0.9.1-rc.1", "0.10.0", "0.10.0-rc.1",
+                "0.09.0", "0.9.00", "v0.9.0", "0.9.0+build.1", "0.9.0-rc.1+build.1",
+                "0.9.0-", "0.9.0-rc.01", "0.9.0-rc..1", "0.9.0-β", "0.9.0\n", overlongZeroNineLabel
             ] {
                 let result = try run(arguments(label))
                 XCTAssertEqual(result.0, 1, "\(name) must reject \(label): \(result.1)")

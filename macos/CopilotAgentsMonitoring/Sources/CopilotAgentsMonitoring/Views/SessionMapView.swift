@@ -141,7 +141,28 @@ private struct SessionMapBoard: View {
         var cancelled = false
     }
 
-    private var limit: CGFloat { SessionMapLayout.zoomLimit(for: map.networks.count) }
+    /// What the camera and moved nodes belong to: the drawn sessions, and
+    /// the isolated one (nil: the overview).
+    private struct CameraScope: Equatable {
+        let sessions: [String]
+        let isolated: String?
+    }
+
+    /// The overview's camera and moved nodes, kept while one network is
+    /// isolated so that returning restores the overview as it was left.
+    private struct SavedOverview {
+        var viewport: SessionMapViewport
+        let placements: SessionMapPlacements
+        let sessions: [String]
+    }
+
+    @State private var overview: SavedOverview?
+
+    private var scope: CameraScope {
+        CameraScope(sessions: map.selection.sessionSlots, isolated: map.selection.isolatedID)
+    }
+
+    private var limit: CGFloat { SessionMapLayout.zoomLimit(for: map.shownIndices.count) }
     /// Parallax and the orbit are motion; Reduce Motion keeps the plane.
     private var depth: Bool { dimension == .spatial && !reduceMotion }
 
@@ -182,6 +203,18 @@ private struct SessionMapBoard: View {
                     .highPriorityGesture(dragGesture(size, layout: layout))
                 Divider().overlay(Theme.stroke)
                 HStack(spacing: 6) {
+                    if map.isIsolated {
+                        Button {
+                            selection.showAll()
+                        } label: {
+                            Label(L("All sessions"), systemImage: "chevron.backward")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help(L("Show every session's network again"))
+                        .accessibilityHint(L("Show every session's network again"))
+                    }
                     readout
                         .accessibilityElement(children: .combine)
                         .accessibilityAdjustableAction { direction in
@@ -198,7 +231,7 @@ private struct SessionMapBoard: View {
                             placements = SessionMapPlacements()
                             dragLock = nil
                         } label: {
-                            Label(L("Fit all networks"), systemImage: "viewfinder")
+                            Label(map.isIsolated ? L("Fit network") : L("Fit all networks"), systemImage: "viewfinder")
                         }
                         .buttonStyle(.borderless)
                         .controlSize(.small)
@@ -212,7 +245,13 @@ private struct SessionMapBoard: View {
                 if !enabled { hover = nil }
             }
             .onChange(of: map.focusedIndex) { [old = map.focusedIndex] index in
+                // Isolation keeps its own camera, which always turns around the
+                // isolated network; the saved overview camera stays as it was.
+                guard !map.isIsolated else { return }
                 rebaseOrbit(from: old, to: index, in: size)
+            }
+            .onChange(of: scope) { [old = scope] new in
+                rescope(from: old, to: new, in: size)
             }
             .onChange(of: map.selection.agentSlots) { [old = map.selection.agentSlots] slots in
                 if let id = dragLock?.node?.node.sessionID, old[id] != slots[id] {
@@ -228,16 +267,65 @@ private struct SessionMapBoard: View {
             }
         }
         .frame(height: height + 54)
-        .onChange(of: depth) { _ in viewport = viewport.flattened() }
+        .onChange(of: depth) { _ in
+            viewport = viewport.flattened()
+            overview?.viewport = overview?.viewport.flattened() ?? SessionMapViewport()
+        }
         .onDisappear { hover = nil; pointer = nil; dragLock = nil }
         .onChange(of: visibleHeight > 0) { visible in
-            if !visible { viewport = SessionMapViewport(); pointer = nil; placements = SessionMapPlacements(); dragLock = nil }
+            if !visible {
+                viewport = SessionMapViewport(); pointer = nil; placements = SessionMapPlacements(); dragLock = nil
+                overview = nil
+            }
         }
-        .onChange(of: map.selection.sessionSlots) { _ in
-            viewport = SessionMapViewport()
-            placements = SessionMapPlacements()
-            dragLock?.cancelled = true
-            hover = nil
+    }
+
+    /// Entering isolation saves the overview's camera and moved nodes and
+    /// starts the isolated network fitted; returning restores them (fitted
+    /// instead if the drawn sessions changed meanwhile). A change of the
+    /// drawn sessions resets the overview as before; an isolated network's
+    /// own placement does not depend on the others, so it keeps its camera.
+    private func rescope(from old: CameraScope, to new: CameraScope, in size: CGSize) {
+        dragLock?.cancelled = true
+        hover = nil
+        if old.isolated != new.isolated {
+            if new.isolated != nil {
+                if old.isolated == nil {
+                    overview = old.sessions == new.sessions
+                        ? SavedOverview(viewport: viewport, placements: placements, sessions: new.sessions) : nil
+                } else if old.sessions != new.sessions {
+                    overview = nil
+                }
+                viewport = SessionMapViewport()
+                placements = SessionMapPlacements()
+            } else {
+                if let saved = overview, saved.sessions == new.sessions {
+                    viewport = saved.viewport
+                    placements = saved.placements
+                    // Agents may have joined or left the hidden networks while
+                    // isolated: replay the saved drops against the overview as
+                    // it is now (obstructed or missing ones fall back), exactly
+                    // as a membership change does. `map` is this update's
+                    // overview, so the same-update agent-slot handler, before or
+                    // after, reconciles the same state to the same result.
+                    if !moved.isEmpty {
+                        placements.reconcile(in: SessionMapLayout(map: map, size: size, viewport: SessionMapViewport()))
+                    }
+                    // Turn later twists around the focused network, without moving anything.
+                    rebaseOrbit(from: map.focusedIndex, to: map.focusedIndex, in: size)
+                } else {
+                    viewport = SessionMapViewport()
+                    placements = SessionMapPlacements()
+                }
+                overview = nil
+            }
+        } else if old.sessions != new.sessions {
+            if new.isolated == nil {
+                viewport = SessionMapViewport()
+                placements = SessionMapPlacements()
+            } else {
+                overview = nil
+            }
         }
     }
 
@@ -274,18 +362,21 @@ private struct SessionMapBoard: View {
         let selectedModel = session.latestSelectedModel.map { L("Selected model (observed): {0}", $0) }
         let help = [title, session.key, evidence.description, selectedModel, summary, issues]
             .compactMap { $0 }.joined(separator: "\n")
-        let hint = focused ? L("Toggle session details") : L("Focus this session")
+        // In the overview a session shows only its own network; isolated,
+        // only that network is drawn and its session toggles details.
+        let isolated = map.isIsolated
+        let hint = isolated ? L("Toggle session details") : L("Show only this session's network")
         return target(slot, bounds: bounds, help: help, hint: hint) {
-            if focused {
+            if isolated {
                 selection.inspect(slot.id)
             } else {
-                selection.focus(session.key)
+                selection.isolate(session.key)
             }
         } caption: { rect in
             VStack(spacing: 1) {
                 HStack(spacing: 4) {
                     Image(systemName: focused ? "scope" : "square.fill")
-                        .foregroundStyle(SessionMapDrawing.tint(at: slot.index))
+                        .foregroundStyle(SessionMapDrawing.tint(for: session.key))
                         .imageScale(.small)
                     Text(verbatim: title)
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
@@ -503,16 +594,17 @@ private struct SessionMapBoard: View {
         }
     }
 
+    /// Indices are into `map.networks`; hub points follow what the map
+    /// shows (the layout's pivot falls back the same way when hidden).
     private func rebaseOrbit(from old: Int, to index: Int, in size: CGSize) {
-        let from = viewport.pivot ?? old
-        let count = map.networks.count
+        let from = viewport.pivot.flatMap { map.shows($0) ? $0 : nil } ?? old
         let offset = moved[SessionMapNode(sessionID: map.networks[index].id)] ?? .zero
         guard from != index || viewport.pivotOffset != offset else { return }
         viewport = viewport.rebased(
             pivot: index, offset: offset,
-            from: SessionMapLayout.hubPoint(from, count: count, size: size, viewport: viewport,
+            from: SessionMapLayout.hubPoint(network: from, in: map, size: size, viewport: viewport,
                                             moved: viewport.pivotOffset),
-            to: SessionMapLayout.hubPoint(index, count: count, size: size, viewport: viewport, moved: offset)
+            to: SessionMapLayout.hubPoint(network: index, in: map, size: size, viewport: viewport, moved: offset)
         )
     }
 

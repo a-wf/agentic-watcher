@@ -289,12 +289,17 @@ struct SessionMapLayout {
     ) {
         let bounds = CGRect(origin: .zero, size: size)
         self.bounds = bounds
-        let count = map.networks.count
+        // Only the shown networks take cells (one, filling the map, when
+        // isolated); each slot keeps its stable index into `map.networks`.
+        let shown = map.shownIndices
+        let count = shown.count
+        let positions = Dictionary(uniqueKeysWithValues: shown.enumerated().map { ($1, $0) })
         let projecting = depth && viewport.hasDepth
         let movedSessions = Set(moved.keys.map(\.sessionID))
         var visible = [Cluster]()
-        for (index, network) in map.networks.enumerated() {
-            let (frame, header) = Self.cell(index, count: count, size: size, viewport: viewport)
+        for (position, index) in shown.enumerated() {
+            let network = map.networks[index]
+            let (frame, header) = Self.cell(position, count: count, size: size, viewport: viewport)
             // Cull after projecting: a network beside the panel may turn into view.
             guard projecting || frame.intersects(bounds) || movedSessions.contains(network.id) else { continue }
             var cluster = Self.cluster(network, index: index, frame: frame, header: header, bounds: bounds,
@@ -317,11 +322,22 @@ struct SessionMapLayout {
             clusters = visible
             return
         }
-        let pivot = viewport.pivot.flatMap { (0..<count).contains($0) ? $0 : nil } ?? map.focusedIndex
+        let pivot = viewport.pivot.flatMap { positions[$0] } ?? positions[map.focusedIndex] ?? 0
         // The pivot follows a dragged hub only when the board rebases the
         // viewport (on release), so the scene never swims during a drag.
-        clusters = Self.project(visible, count: count, pivot: pivot, size: size, viewport: viewport,
-                                pivotShift: viewport.pivotOffset)
+        clusters = Self.project(visible, count: count, positions: positions, pivot: pivot, size: size,
+                                viewport: viewport, pivotShift: viewport.pivotOffset)
+    }
+
+    /// `hubPoint` for a network by its index into `map.networks`, placed as
+    /// the map currently shows it (nil when isolation hides it).
+    static func hubPoint(
+        network index: Int, in map: SessionMapContent, size: CGSize, viewport: SessionMapViewport,
+        moved: CGSize? = nil
+    ) -> Point3? {
+        let shown = map.shownIndices
+        guard let position = shown.firstIndex(of: index) else { return nil }
+        return hubPoint(position, count: shown.count, size: size, viewport: viewport, moved: moved)
     }
 
     /// The frontmost node target or caption at a point, in drawing order.
@@ -390,7 +406,8 @@ struct SessionMapLayout {
 
     /// The content-space position of a network's hub (including any
     /// `moved` offset) under the camera's parallax, before the orbit. Used
-    /// to move the orbit pivot.
+    /// to move the orbit pivot. `index` is the position among the `count`
+    /// shown networks (the network index in the overview).
     static func hubPoint(
         _ index: Int, count: Int, size: CGSize, viewport: SessionMapViewport, moved: CGSize? = nil
     ) -> Point3? {
@@ -409,10 +426,11 @@ struct SessionMapLayout {
 
     /// Content -> parallax -> orbit about the pivot -> perspective -> the
     /// planar zoom and pan. Each slot keeps its stable index; only the
-    /// screen geometry and drawing order change.
+    /// screen geometry and drawing order change. `pivot` and the values of
+    /// `positions` (keyed by network index) are positions among the shown.
     private static func project(
-        _ clusters: [Cluster], count: Int, pivot: Int, size: CGSize, viewport v: SessionMapViewport,
-        pivotShift: CGSize?
+        _ clusters: [Cluster], count: Int, positions: [Int: Int], pivot: Int, size: CGSize,
+        viewport v: SessionMapViewport, pivotShift: CGSize?
     ) -> [Cluster] {
         let bounds = CGRect(origin: .zero, size: size)
         let mid = CGPoint(x: size.width / 2, y: size.height / 2)
@@ -451,7 +469,7 @@ struct SessionMapLayout {
 
         var projected = [Cluster]()
         for cluster in clusters {
-            let hubDepth = networkDepth(cluster.hub.index, count: count)
+            let hubDepth = networkDepth(positions[cluster.hub.index] ?? 0, count: count)
             let hub = place(cluster.hub, depth: hubDepth)
             let agents = cluster.agents.map { agent in
                 place(agent, depth: agentDepth(hub: hubDepth, rise: agent.rise, unit: unit))

@@ -17,10 +17,26 @@ struct SessionMapSelection: Equatable {
     var focusedID: String?
     var agentSlots: [String: [String]] = [:]
     var detailID: String?
+    /// The one main session whose network is shown alone, by the user's
+    /// explicit choice; nil shows the overview of every network. Isolation
+    /// always focuses that session.
+    var isolatedID: String?
 
     mutating func focus(_ id: String) {
         focusedID = id
         detailID = nil
+    }
+
+    /// Shows only this session's network (keeping its details if it was
+    /// already focused).
+    mutating func isolate(_ id: String) {
+        if focusedID != id { focus(id) }
+        isolatedID = id
+    }
+
+    /// Returns to the overview; focus and details stay.
+    mutating func showAll() {
+        isolatedID = nil
     }
 
     mutating func inspect(_ node: SessionMapNode) {
@@ -42,12 +58,24 @@ struct SessionMapNetwork: Identifiable {
     let issueCount: Int
 }
 
-/// Focus controls inspection, never which networks or agents are drawn.
+/// Focus controls inspection, never which agents are drawn. Networks are
+/// all drawn in the overview; isolation (an explicit choice) draws only the
+/// isolated network. `networks` always holds every network, so indices
+/// (and the session colors keyed on them) never change with isolation.
 struct SessionMapContent {
     let selection: SessionMapSelection
     let networks: [SessionMapNetwork]
     let focusedIndex: Int
+    /// The network shown alone, if any; it is always the focused one.
+    let isolatedIndex: Int?
     var focused: SessionMapNetwork { networks[focusedIndex] }
+    var isIsolated: Bool { isolatedIndex != nil }
+    /// Indices of the networks drawn, in layout order.
+    var shownIndices: [Int] { isolatedIndex.map { [$0] } ?? Array(networks.indices) }
+
+    func shows(_ index: Int) -> Bool {
+        isolatedIndex.map { $0 == index } ?? networks.indices.contains(index)
+    }
 
     init?(
         sessions: [SessionSnapshot], selection: SessionMapSelection,
@@ -57,7 +85,10 @@ struct SessionMapContent {
         var next = selection
         let ordered = Self.inSlots(sessions, previous: next.sessionSlots)
         next.sessionSlots = ordered.map(\.key)
-        focusedIndex = ordered.firstIndex { $0.key == next.focusedID } ?? 0
+        // A session that left the map ends its isolation (back to overview).
+        isolatedIndex = next.isolatedID.flatMap { id in ordered.firstIndex { $0.key == id } }
+        if isolatedIndex == nil { next.isolatedID = nil }
+        focusedIndex = isolatedIndex ?? ordered.firstIndex { $0.key == next.focusedID } ?? 0
         let focus = ordered[focusedIndex]
         if next.focusedID != focus.key { next.focus(focus.key) }
         next.agentSlots = [:]

@@ -148,6 +148,79 @@ final class SessionMapTests: XCTestCase {
         }
     }
 
+    func testIsolatingAMainSessionAndReturningRestoresOverviewTargetsAndKeepsItsDetail() throws {
+        let sessions = overviewSessions([2, 2, 2])
+        let other = SessionMapNode(sessionID: sessions[0].key, agentID: "call-0")
+        let hub = SessionMapNode(sessionID: sessions[2].key)
+        let agent = SessionMapNode(sessionID: hub.sessionID, agentID: "call-0")
+        var selection = SessionMapSelection()
+        selection.inspect(other)
+        let overview = try project(sessions, selection)
+        let before = fittedLayout(overview)
+        XCTAssertEqual(overview.selection.detailID, other.agentID)
+        XCTAssertEqual(before.node(at: try slot(other, in: before).center)?.id, other)
+
+        selection = overview.selection
+        selection.isolate(hub.sessionID)
+        let isolated = try project(Array(sessions.reversed()), selection)
+        XCTAssertEqual(isolated.focused.id, hub.sessionID)
+        XCTAssertNil(isolated.selection.detailID, "A shared call ID must not carry over from another network")
+        let layout = fittedLayout(isolated)
+        let cluster = try XCTUnwrap(layout.clusters.first)
+        XCTAssertEqual(layout.clusters.map(\.id), [hub.sessionID])
+        XCTAssertEqual(cluster.hub.index, isolated.networks.firstIndex { $0.id == hub.sessionID })
+        XCTAssertEqual(cluster.hub.index, try slot(hub, in: before).index, "Keep the original network index")
+        XCTAssertGreaterThan(cluster.hub.size, try slot(hub, in: before).size)
+        XCTAssertEqual(cluster.agents.map(\.id), [agent, SessionMapNode(sessionID: hub.sessionID, agentID: "call-1")])
+        XCTAssertNil(layout.slot(other))
+        XCTAssertNotEqual(layout.node(at: try slot(other, in: before).center)?.id, other)
+        XCTAssertEqual(layout.node(at: cluster.hub.center)?.id, hub)
+        XCTAssertEqual(layout.node(at: try slot(agent, in: layout).center)?.id, agent)
+
+        selection = isolated.selection
+        selection.inspect(hub)
+        XCTAssertEqual(try project(sessions, selection).selection.detailID, hub.sessionID)
+        selection.inspect(hub)
+        XCTAssertNil(try project(sessions, selection).selection.detailID)
+        selection.inspect(agent)
+        selection.showAll()
+        let returned = try project(Array(sessions.reversed()), selection)
+        XCTAssertFalse(returned.isIsolated)
+        XCTAssertEqual(returned.focused.id, hub.sessionID)
+        XCTAssertEqual(returned.selection.detailID, agent.agentID)
+        let restored = fittedLayout(returned)
+        XCTAssertEqual(restored.clusters.map(\.id), before.clusters.map(\.id))
+        let originalSlots = before.clusters.flatMap { [$0.hub] + $0.agents }
+        let restoredSlots = restored.clusters.flatMap { [$0.hub] + $0.agents }
+        XCTAssertEqual(restoredSlots.map(\.id), originalSlots.map(\.id))
+        XCTAssertEqual(restoredSlots.map(\.hit), originalSlots.map(\.hit))
+        XCTAssertEqual(restoredSlots.map(\.label), originalSlots.map(\.label))
+    }
+
+    func testIsolationFollowsTheSessionAcrossSlotChangesAndEndsWhenItLeaves() throws {
+        let sessions = overviewSessions([1, 1, 1])
+        let target = sessions[2]
+        let agent = SessionMapNode(sessionID: target.key, agentID: "call-0")
+        var selection = try project(sessions).selection
+        selection.isolate(target.key)
+        selection.inspect(agent)
+        let original = try project(sessions, selection)
+        let shifted = try project([target, sessions[0]], original.selection)
+        XCTAssertNotEqual(shifted.isolatedIndex, original.isolatedIndex, "Removing a preceding network moves the slot")
+        XCTAssertEqual(fittedLayout(shifted).clusters.map(\.id), [target.key])
+        XCTAssertEqual(shifted.selection.detailID, agent.agentID)
+
+        let remaining = Array(sessions.prefix(2))
+        let fallback = try project(remaining, shifted.selection)
+        XCTAssertFalse(fallback.isIsolated)
+        XCTAssertEqual(fittedLayout(fallback).clusters.map(\.id), remaining.map(\.key))
+        XCTAssertTrue(fallback.focused.agents.contains { $0.id == agent.agentID })
+        XCTAssertNil(fallback.selection.detailID, "The fallback must not inspect its similarly named child")
+        let reappeared = try project(sessions, fallback.selection)
+        XCTAssertFalse(reappeared.isIsolated, "An old isolation must not resume automatically")
+        XCTAssertEqual(fittedLayout(reappeared).clusters.count, sessions.count)
+    }
+
     func testReturningBeamIsScopedToItsNetworkEvenWhenAnotherNetworkIsSelected() throws {
         let existing = invocation("shared-call", .open, start: -1)
         let a = session("a", agents: [existing])
@@ -654,6 +727,60 @@ final class SessionMapTests: XCTestCase {
         XCTAssertEqual(narrower.node(at: try XCTUnwrap(narrower.slot(agent.id)).center)?.id, agent.id)
     }
 
+    func testReturningToOverviewReconcilesSavedDropsAfterAHiddenAgentArrives() throws {
+        let shown = session("shown")
+        let hidden = session("hidden")
+        let arrival = invocation("arrival", .open, start: 1)
+        let refreshed = [shown, session(hidden.key, last: 1, agents: [arrival])]
+        let shownHub = SessionMapNode(sessionID: shown.key)
+        let hiddenHub = SessionMapNode(sessionID: hidden.key)
+        let newAgent = SessionMapNode(sessionID: hidden.key, agentID: arrival.id)
+
+        let overview = try project([shown, hidden])
+        let fit = fittedLayout(overview)
+        let size = fit.bounds.size
+        var selection = overview.selection
+        selection.isolate(shown.key)
+        let isolated = try project([shown, hidden], selection)
+        let updated = try project(refreshed, isolated.selection, at: 1)
+        XCTAssertEqual(fittedLayout(updated).clusters.map(\.id), [shown.key])
+        XCTAssertNotEqual(updated.selection.agentSlots, isolated.selection.agentSlots)
+        selection = updated.selection
+        selection.showAll()
+        let returned = try project(refreshed, selection, at: 1)
+        XCTAssertEqual(returned.selection.sessionSlots, overview.selection.sessionSlots)
+        XCTAssertEqual(returned.selection.agentSlots, updated.selection.agentSlots,
+                       "Returning need not trigger another agent-slot update")
+
+        let returnedFit = fittedLayout(returned)
+        let obstruction = try slot(newAgent, in: returnedFit).center
+        let hiddenRest = try slot(hiddenHub, in: fit).center
+        let unaffected = CGSize(width: 12, height: 14)
+        let initialOffsets = [
+            hiddenHub: CGSize(width: obstruction.x - hiddenRest.x, height: obstruction.y - hiddenRest.y),
+            shownHub: unaffected
+        ]
+        let edited = SessionMapLayout(map: overview, size: size, viewport: SessionMapViewport(), moved: initialOffsets)
+        var saved = SessionMapPlacements()
+        for (id, offset) in initialOffsets {
+            let drop = try slot(id, in: edited)
+            XCTAssertTrue(fit.bounds.contains(drop.hit) && edited.isClear(id, captionsFrom: fit))
+            saved.record(drop, offset: offset)
+        }
+        let stale = SessionMapLayout(map: returned, size: size, viewport: SessionMapViewport(), moved: saved.offsets)
+        XCTAssertFalse(stale.isClear(hiddenHub), "Direct replay would overlap the new agent's target")
+
+        // Exercise the placement replay without depending on SwiftUI callback ordering.
+        saved.reconcile(in: returnedFit)
+        XCTAssertEqual(saved.offsets, [shownHub: unaffected], "Only the obstructed drop should be discarded")
+        let restored = SessionMapLayout(map: returned, size: size, viewport: SessionMapViewport(), moved: saved.offsets)
+        assertSamePoint(try slot(shownHub, in: restored).center, try slot(shownHub, in: edited).center,
+                        "A clear overview drop stays where the user left it")
+        assertSamePoint(try slot(hiddenHub, in: restored).center, try slot(hiddenHub, in: returnedFit).center,
+                        "The obstructed hub returns to its natural placement")
+        XCTAssertEqual(restored.node(at: obstruction)?.id, newAgent)
+    }
+
     func testOrbitRebasesOntoTheDraggedHubAtReleaseWithoutMovingTheScene() throws {
         let map = try project(overviewSessions([7]))
         let fit = fittedLayout(map)
@@ -924,6 +1051,48 @@ final class SessionMapTests: XCTestCase {
         }
     }
 
+    func testAnIsolatedNonFirstNetworkUsesSingleNetworkGeometryForSpatialOrbit() throws {
+        let sessions = overviewSessions([1, 2, 4])
+        let target = sessions[2]
+        var selection = try project(sessions).selection
+        selection.isolate(target.key)
+        let isolated = try project(sessions, selection)
+        let only = try project([target])
+        let size = fittedLayout(isolated).bounds.size
+        let hub = SessionMapNode(sessionID: target.key)
+        let agent = SessionMapNode(sessionID: target.key, agentID: "call-0")
+        let activeOffset = CGSize(width: 5, height: -7)
+        let moved = [hub: activeOffset, agent: CGSize(width: 8, height: 4)]
+        let fit = SessionMapViewport()
+        let anchor = try slot(hub, in: fittedLayout(isolated)).center
+        let camera = fit.zoomed(by: 1.2, around: anchor, in: size, limit: 6)
+            .panned(by: CGSize(width: 24, height: -14), in: size, depth: true)
+        let pivot = try XCTUnwrap(SessionMapLayout.hubPoint(network: isolated.focusedIndex, in: isolated,
+                                                           size: size, viewport: camera, moved: activeOffset))
+        let onlyPivot = try XCTUnwrap(SessionMapLayout.hubPoint(network: only.focusedIndex, in: only,
+                                                               size: size, viewport: camera, moved: activeOffset))
+        XCTAssertEqual(pivot, onlyPivot)
+        XCTAssertNil(SessionMapLayout.hubPoint(network: 0, in: isolated, size: size, viewport: camera))
+
+        let base = camera.rebased(pivot: isolated.focusedIndex, offset: activeOffset, from: pivot, to: pivot)
+        let before = SessionMapLayout(map: isolated, size: size, viewport: base, depth: true, moved: moved)
+        let turned = SessionMapLayout(map: isolated, size: size, viewport: base.rotated(by: 0.35),
+                                      depth: true, moved: moved)
+        let onlyTurned = camera.rebased(pivot: only.focusedIndex, offset: activeOffset, from: onlyPivot, to: onlyPivot)
+            .rotated(by: 0.35)
+        let expected = SessionMapLayout(map: only, size: size, viewport: onlyTurned, depth: true, moved: moved)
+        XCTAssertEqual(turned.clusters.map(\.id), [target.key])
+        assertSamePoint(try slot(hub, in: turned).center, try slot(hub, in: before).center,
+                        "Orbit stays anchored to the dragged hub at the nonzero network index")
+        XCTAssertNotEqual(try slot(agent, in: turned).center, try slot(agent, in: before).center)
+        for id in [hub] + target.invocations.map({ SessionMapNode(sessionID: target.key, agentID: $0.id) }) {
+            let actualSlot = try slot(id, in: turned)
+            let singleSlot = try slot(id, in: expected)
+            assertSamePoint(actualSlot.center, singleSlot.center, "Isolation must use the whole board for \(id)")
+            XCTAssertEqual(actualSlot.depth, singleSlot.depth, accuracy: 0.001)
+        }
+    }
+
     func testProjectingBeforeCullingCanBringAnOffscreenNetworkIntoView() throws {
         let map = try project(overviewSessions([7, 7, 7, 7]))
         let fit = fittedLayout(map)
@@ -1061,7 +1230,8 @@ final class SessionMapTests: XCTestCase {
         let open = invocation("open", .open, name: "coder")
         let working = invocation("close", .open, ordinal: 2, name: "tester")
         let closed = invocation(working.id, .failed, start: -1, end: 2, ordinal: 2, name: "tester")
-        let network = session("beam-study", agents: [open, closed])
+        // Use a violet session key now that color is not set by the first slot.
+        let network = session("beam-study-1", agents: [open, closed])
         let map = try project([network], at: 2.5)
         let fit = fittedLayout(map)
         let size = fit.bounds.size
@@ -1148,7 +1318,7 @@ final class SessionMapTests: XCTestCase {
     @MainActor
     func testCanvasSuppressesLinkLightWithoutMotionWithoutLivePassOrBeforeCatchUp() throws {
         let worker = invocation("worker", .open)
-        let live = session("network", agents: [worker])
+        let live = session("beam-study-1", agents: [worker])
         let map = try project([live])
         let fit = fittedLayout(map)
         let cluster = try XCTUnwrap(fit.clusters.first)
@@ -1329,10 +1499,79 @@ final class SessionMapTests: XCTestCase {
     }
 
     @MainActor
+    func testRenderedHubColorsFollowSessionIdentityAcrossIsolationReorderAndReopen() throws {
+        let a = session("synthetic-colored-a")
+        let b = session("synthetic-colored-b")
+        let newcomer = session("synthetic-colored-new")
+        let original = try project([a, b])
+        let reordered = try project([b, a])
+        var selection = original.selection
+        selection.isolate(b.key)
+        let isolated = try project([a, b], selection)
+        selection.showAll()
+        let returned = try project([b, newcomer, a], selection)
+        let reopenedB = session(b.key, title: "Renamed after reopening", last: 4, shutdown: 1, reopenedAt: 3)
+        let reopened = try project([newcomer, a, reopenedB], at: 4)
+        XCTAssertEqual([original, reordered, isolated, returned, reopened].map { map in
+            map.networks.firstIndex { $0.id == b.key }
+        }, [1, 0, 1, 1, 2], "The color comparison must actually cross different indices")
+
+        func hubColors(_ map: SessionMapContent) throws -> [String: [Double]] {
+            let layout = fittedLayout(map)
+            let image = try stationaryDrawing(map, .flat, .session, width: layout.bounds.width, colorMode: .nonLinear)
+            return try Dictionary(uniqueKeysWithValues: layout.clusters.map {
+                ($0.id, try patchRGB(image, at: $0.hub.center, radius: 2))
+            })
+        }
+        let baseline = try hubColors(original)
+        let initialA = try XCTUnwrap(baseline[a.key])
+        let initialB = try XCTUnwrap(baseline[b.key])
+        XCTAssertGreaterThan(initialA.max() ?? 0, 128, "Sample the drawn core, not an empty area")
+        XCTAssertGreaterThan(initialB.max() ?? 0, 128)
+        XCTAssertNotEqual(initialA, initialB, "Distinct palette entries must not all render the same color")
+        for map in [reordered, isolated, returned, reopened] {
+            let actual = try hubColors(map)
+            XCTAssertEqual(actual[b.key], initialB)
+            XCTAssertEqual(actual[a.key], map.isIsolated ? nil : initialA)
+        }
+    }
+
+    func testSessionPaletteAgreesInFreshProcess() throws {
+        let probe = "AW_TEST_EXPECTED_SESSION_PALETTE"
+        let environment = ProcessInfo.processInfo.environment
+        let keys = (0..<32).map { "synthetic-palette-\($0)" } + ["synthetic-会话"]
+        let colors = keys.map { String(SessionMapDrawing.paletteIndex(for: $0)) }.joined(separator: ",")
+        let verified = "Verified synthetic session palette in fresh process"
+        if let expected = environment[probe] {
+            XCTAssertEqual(colors, expected, "The same session keys must keep their palette entries across processes")
+            print(verified)
+            return
+        }
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        child.arguments = ["xctest", "-XCTest", "\(NSStringFromClass(Self.self))/\(String(#function).dropLast(2))",
+                           Bundle(for: Self.self).bundleURL.path]
+        // Pass no credentials, app settings, or deterministic hash seed to the child.
+        var childEnvironment = [probe: colors, "PATH": "/usr/bin:/bin"]
+        childEnvironment["DEVELOPER_DIR"] = environment["DEVELOPER_DIR"]
+        child.environment = childEnvironment
+        let output = Pipe()
+        child.standardOutput = output
+        child.standardError = output
+        try child.run()
+        let log = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        child.waitUntilExit()
+        XCTAssertEqual(child.terminationStatus, 0, log)
+        XCTAssertTrue(log.contains(verified), "The child must run the selected palette check:\n\(log)")
+    }
+
+    @MainActor
     func testTerminalCubeColorsRenderInBothSpatialPalettesButLeaveFlatArtworkUnchanged() throws {
         let width: CGFloat = 440
         let focused = session("focused")
-        let original = try project([focused, session("other", agents: [invocation("worker", .open, name: "coder")])])
+        // The positive control needs a green shell as well as a green coder core.
+        let activeNetwork = "session-1"
+        let original = try project([focused, session(activeNetwork, agents: [invocation("worker", .open, name: "coder")])])
         let slot = try XCTUnwrap(fittedLayout(original, width: width).clusters.last?.agents.first)
         let center = slot.center
         // A 16×16 pixel interior patch at 2×, away from the outer halo and bond.
@@ -1350,7 +1589,7 @@ final class SessionMapTests: XCTestCase {
                      following: Bool = false) throws -> CGImage {
             let agent = invocation("worker", state, start: -10, end: state == .open ? nil : -5, name: "coder",
                                    followUp: following ? followUp(resume: -2) : nil)
-            let map = try project([focused, session("other", agents: [agent])])
+            let map = try project([focused, session(activeNetwork, agents: [agent])])
             XCTAssertEqual(map.networks.last?.agents.map(\.id), [agent.id])
             return try stationaryDrawing(map, dimension, color, width: width,
                                          colorMode: dimension == .flat ? .nonLinear : .extendedLinear)

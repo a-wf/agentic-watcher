@@ -138,8 +138,22 @@ struct SessionMapDrawing: View {
         Shell(tint: Color(red: 0.76, green: 0.88, blue: 0.42), glass: Color(red: 0.36, green: 0.74, blue: 0.11))
     ]
 
-    static func tint(at index: Int) -> Color {
-        palette[index % palette.count].tint
+    /// A session's palette entry, from its key alone (the session directory
+    /// name): never its position, so ordering, isolation, refreshes, reopening
+    /// and restarts keep its color. FNV-1a with a final mix, the same in every
+    /// process (unlike `Hasher`). A fixed mapping, not an allocation: any two
+    /// sessions can share a color, whatever the number shown.
+    static func paletteIndex(for sessionKey: String) -> Int {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in sessionKey.utf8 { hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3 }
+        hash ^= hash >> 33
+        hash = hash &* 0xff51_afd7_ed55_8ccd
+        hash ^= hash >> 33
+        return Int(hash % UInt64(palette.count))
+    }
+
+    static func tint(for sessionKey: String) -> Color {
+        palette[paletteIndex(for: sessionKey)].tint
     }
 
     var body: some View {
@@ -176,7 +190,7 @@ struct SessionMapDrawing: View {
             for cluster in layout.clusters {
                 let slot = cluster.hub
                 let network = map.networks[slot.index]
-                let hubColor = Self.palette[slot.index % Self.palette.count]
+                let hubColor = Self.palette[Self.paletteIndex(for: network.id)]
                 let hub = mark(slot, time: time)
                 let activity = animate && livePass != nil && network.session.readState == .caughtUp
                     ? signals[cluster.id] : nil
