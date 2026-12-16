@@ -10,9 +10,11 @@ import SwiftUI
 struct PanelView: View {
     static let contentWidth: CGFloat = 468
     static let contentHeight: CGFloat = 660
+    static let agentsViewport = "agents-viewport"
 
     @ObservedObject var model: AppModel
     let isPinned: Bool
+    let isPopoverVisible: Bool
     let togglePin: () -> Void
     @State private var showCoverage = false
     @State private var showSettings = false
@@ -26,7 +28,10 @@ struct PanelView: View {
             Divider().overlay(Theme.stroke)
             switch model.panelTab {
             case .agents:
-                agentsContent
+                GeometryReader { viewport in
+                    agentsContent(visibleHeight: isPopoverVisible ? viewport.size.height : 0)
+                }
+                .coordinateSpace(name: Self.agentsViewport)
                 Divider().overlay(Theme.stroke)
                 FooterBar(model: model, openSettings: openSettings)
             case .tokens:
@@ -50,12 +55,12 @@ struct PanelView: View {
         if model.panelTab != .agents { model.panelTab = .agents }
     }
 
-    private var agentsContent: some View {
+    private func agentsContent(visibleHeight: CGFloat) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     if let snapshot = model.snapshot {
-                        SessionsSection(model: model, snapshot: snapshot)
+                        SessionsSection(model: model, snapshot: snapshot, visibleHeight: visibleHeight)
                         // Usage-record accounting: projections of the same
                         // frame as the header and the Tokens tab.
                         // Re-filtered on the header's 1 s clock, so a

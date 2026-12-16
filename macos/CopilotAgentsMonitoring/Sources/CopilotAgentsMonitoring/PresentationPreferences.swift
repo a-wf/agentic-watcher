@@ -189,6 +189,8 @@ enum PresentationPreferences {
     /// Completed sub-agent order (CAMCore `CompletedSubagentSort`), one
     /// global choice; absent or unknown loads as newest first.
     static let completedSubagentSortKey = "completedSubagentSort.v1"
+    static let sessionMapDimensionKey = "sessionMapDimension.v1"
+    static let sessionMapColorKey = "sessionMapColor.v1"
     /// Read failures remain failures in collector history. Only stable
     /// session/invocation identities are stored here, never session payloads.
     static let readFailuresKey = "readFailures.v1"

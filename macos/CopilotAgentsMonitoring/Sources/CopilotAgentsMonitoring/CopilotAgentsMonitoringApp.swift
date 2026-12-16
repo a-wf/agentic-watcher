@@ -98,6 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 private final class PopoverPresentation: ObservableObject {
     @Published var isPinned = false
+    @Published var isVisible = false
 }
 
 /// This wrapper observes pin changes without replacing the hosted PanelView,
@@ -114,7 +115,7 @@ private struct PopoverPanel: View {
     let togglePin: () -> Void
 
     var body: some View {
-        PanelView(model: model, isPinned: presentation.isPinned, togglePin: togglePin)
+        PanelView(model: model, isPinned: presentation.isPinned, isPopoverVisible: presentation.isVisible, togglePin: togglePin)
             .environmentObject(pets)
             .environmentObject(floatingPet)
             .environmentObject(expressions)
@@ -417,7 +418,7 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
     }
 
     func popoverDidShow(_ notification: Notification) {
-        // The pet animates only while the popover is shown.
+        presentation.isVisible = true
         pets.setPopoverVisible(true)
         removeEscapeMonitor()
         // Local only: never observes another app's keyboard. A Tokens detail
@@ -444,6 +445,7 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
     }
 
     private func resetClosedPresentation() {
+        presentation.isVisible = false
         pets.setPopoverVisible(false)
         removeEscapeMonitor()
         removeAnchorPanel()
@@ -461,6 +463,7 @@ private final class StatusPopoverController: NSObject, NSPopoverDelegate {
     }
 
     func shutdown() {
+        presentation.isVisible = false
         pets.setPopoverVisible(false)
         popover.close()
         removeEscapeMonitor()

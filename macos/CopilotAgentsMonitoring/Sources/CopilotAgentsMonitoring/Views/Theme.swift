@@ -129,11 +129,17 @@ struct SectionTitle: View {
     var trailing: String?
 
     var body: some View {
+        withAccessory { EmptyView() }
+    }
+
+    func withAccessory<Accessory: View>(@ViewBuilder _ accessory: () -> Accessory) -> some View {
         HStack {
             Text(text.uppercased())
                 .font(.system(size: 10, weight: .semibold, design: .rounded))
                 .tracking(0.8)
                 .foregroundStyle(Theme.textTertiary)
+                .accessibilityAddTraits(.isHeader)
+            accessory()
             Spacer()
             if let trailing {
                 Text(verbatim: trailing)
@@ -141,7 +147,6 @@ struct SectionTitle: View {
                     .foregroundStyle(Theme.textTertiary)
             }
         }
-        .accessibilityAddTraits(.isHeader)
     }
 }
 

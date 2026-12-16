@@ -4,6 +4,7 @@ import SwiftUI
 struct SessionsSection: View {
     @ObservedObject var model: AppModel
     let snapshot: MonitorSnapshot
+    let visibleHeight: CGFloat
     @State private var showEarlier = false
 
     var body: some View {
@@ -12,6 +13,9 @@ struct SessionsSection: View {
                 text: L("Sessions"),
                 trailing: sectionTrailing
             )
+            .withAccessory {
+                SessionMapButton(isShowing: $model.showsSessionMap)
+            }
             if snapshot.sessions.isEmpty {
                 Card {
                     Text(emptyText)
@@ -20,6 +24,9 @@ struct SessionsSection: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             } else {
+                if model.showsSessionMap {
+                    SessionMapControls(dimension: $model.sessionMapDimension, color: $model.sessionMapColor)
+                }
                 // The usual 5 s cadence, plus a redraw just after each
                 // observer overlay's own deadline, so no observer evidence
                 // stays visible past its validity.
@@ -38,11 +45,13 @@ struct SessionsSection: View {
                                 .font(.system(size: 11, design: .rounded))
                                 .foregroundStyle(Theme.textSecondary)
                         }
-                        sessionCards(groups.openOrRecent, now: context.date)
+                        sessionContent(groups.openOrRecent, now: context.date)
                         if !groups.earlier.isEmpty {
                             DisclosureGroup(isExpanded: $showEarlier) {
-                                sessionCards(groups.earlier, now: context.date)
-                                    .padding(.top, 6)
+                                if showEarlier {
+                                    sessionContent(groups.earlier, now: context.date)
+                                        .padding(.top, 6)
+                                }
                             } label: {
                                 Text(verbatim: L("Earlier sessions ({0})", groups.earlier.count))
                                     .font(.system(size: 11, weight: .medium, design: .rounded))
@@ -51,6 +60,23 @@ struct SessionsSection: View {
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func sessionContent(_ sessions: [SessionSnapshot], now: Date) -> some View {
+        if model.showsSessionMap {
+            if !sessions.isEmpty {
+                SessionMapView(
+                    sessions: sessions, now: now, generatedAt: snapshot.generatedAt,
+                    visibleHeight: visibleHeight, backfilling: snapshot.backfillInProgress,
+                    dimension: model.sessionMapDimension, color: model.sessionMapColor,
+                    completedSort: model.completedSubagentSort, readFailures: model.readFailures,
+                    observerFreshness: model.petEvidenceWindow.seconds
+                )
+            }
+        } else {
+            sessionCards(sessions, now: now)
         }
     }
 
@@ -108,6 +134,48 @@ struct SessionsSection: View {
             return L("Session log folder not found at ~/.copilot/session-state/. Start a local Copilot session that writes there, then use Scan now.")
         case let status:
             return L("Session root {0}. Check Sources & coverage below.", LD(status.displayText))
+        }
+    }
+}
+
+/// Same read qualifier on a list card and a map node. It describes the log
+/// rather than the recorded session lifecycle or the observer feed.
+struct SessionReadNote {
+    let text: String
+    let symbol: String
+    let tint: Color
+    var help: String?
+
+    init?(_ state: SessionReadState) {
+        switch state {
+        case .caughtUp: return nil
+        case .pendingTail:
+            text = L("partial last record")
+            symbol = "ellipsis"
+            tint = Theme.textTertiary
+            help = L("The file ends without a newline; that record is parsed once it is complete.")
+        case .backfilling(let remaining):
+            text = L("backfilling {0}", Format.bytes(remaining))
+            symbol = "arrow.down.circle"
+            tint = Theme.warning
+        case .skippingOversizeRecord:
+            text = L("skipping oversize record")
+            symbol = "scissors"
+            tint = Theme.warning
+        case .unreadable(let reason):
+            text = LD(reason.displayText)
+            symbol = "exclamationmark.triangle"
+            tint = Theme.failure
+        case .sourceNotPresent:
+            text = L("history only")
+            symbol = "archivebox"
+            tint = Theme.textTertiary
+            help = L("The session's event log was not found in this scan; stored aggregates are shown.")
+        case .notListedThisPass:
+            text = L("not scanned (listing limit)")
+            symbol = "list.bullet.indent"
+            tint = Theme.warning
+            help = L("The session directory listing was incomplete this scan; stored aggregates are shown and the read position is kept.")
         }
     }
 }
@@ -344,24 +412,9 @@ struct SessionCard: View {
 
     @ViewBuilder
     private var readStateChip: some View {
-        switch session.readState {
-        case .caughtUp:
-            EmptyView()
-        case .pendingTail:
-            Chip(text: L("partial last record"), symbol: "ellipsis", tint: Theme.textTertiary)
-                .help(L("The file ends without a newline; that record is parsed once it is complete."))
-        case .backfilling(let remaining):
-            Chip(text: L("backfilling {0}", Format.bytes(remaining)), symbol: "arrow.down.circle", tint: Theme.warning)
-        case .skippingOversizeRecord:
-            Chip(text: L("skipping oversize record"), symbol: "scissors", tint: Theme.warning)
-        case .unreadable(let reason):
-            Chip(text: LD(reason.displayText), symbol: "exclamationmark.triangle", tint: Theme.failure)
-        case .sourceNotPresent:
-            Chip(text: L("history only"), symbol: "archivebox", tint: Theme.textTertiary)
-                .help(L("The session's event log was not found in this scan; stored aggregates are shown."))
-        case .notListedThisPass:
-            Chip(text: L("not scanned (listing limit)"), symbol: "list.bullet.indent", tint: Theme.warning)
-                .help(L("The session directory listing was incomplete this scan; stored aggregates are shown and the read position is kept."))
+        if let note = SessionReadNote(session.readState) {
+            let chip = Chip(text: note.text, symbol: note.symbol, tint: note.tint)
+            if let help = note.help { chip.help(help) } else { chip }
         }
     }
 

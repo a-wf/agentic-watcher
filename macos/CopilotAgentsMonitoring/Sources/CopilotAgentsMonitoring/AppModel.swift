@@ -141,6 +141,24 @@ final class AppModel: ObservableObject {
 
     // MARK: Agents tab presentation
 
+    @Published var showsSessionMap = false
+    @Published var sessionMapDimension = PresentationPreferences.loadChoice(
+        PresentationPreferences.sessionMapDimensionKey, fallback: SessionMapDimension.flat
+    ) {
+        didSet {
+            guard sessionMapDimension != oldValue else { return }
+            PresentationPreferences.saveChoice(sessionMapDimension, key: PresentationPreferences.sessionMapDimensionKey)
+        }
+    }
+    @Published var sessionMapColor = PresentationPreferences.loadChoice(
+        PresentationPreferences.sessionMapColorKey, fallback: SessionMapColor.role
+    ) {
+        didSet {
+            guard sessionMapColor != oldValue else { return }
+            PresentationPreferences.saveChoice(sessionMapColor, key: PresentationPreferences.sessionMapColorKey)
+        }
+    }
+
     /// Local acknowledgements affect presentation only, not lifecycle or counts.
     @Published var readFailures: Set<ReadFailureIdentity> = PresentationPreferences.loadReadFailures() {
         didSet {
